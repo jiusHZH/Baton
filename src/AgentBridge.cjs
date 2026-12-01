@@ -28,7 +28,8 @@ const ALIASES = {
 const ALIAS_GUIDE = 'Workspace agent families: ' + AGENTS.filter(agent => ALIASES[agent])
     .map(agent => `${ALIASES[agent].join(' / ')} → ${LABEL[agent]}`).join(', ') + '.';
 const OPEN_TIMEOUT = 45000;
-const TURN_TIMEOUT = 20 * 60 * 1000;
+const TURN_IDLE_TIMEOUT = 30 * 60 * 1000;
+const TURN_MAX_TIMEOUT = 0; // 0 = no absolute cap; rely on 30m idle-activity timeout
 const DEFAULT_WATCHDOG_MS = 15 * 60 * 1000;
 const MAIN_REVIEW_TIMEOUT = 35000;
 const FILE_HANDOFF = 'For file work, send the absolute path, the requested action, and only the necessary pointers (for example section or line numbers). Read the file locally if needed. Do not paste or retype an entire article, document, or source file into a peer request or reply. Return concise findings and the output path. If the peer cannot access the file, report the blocker and ask for a shared path.';
@@ -56,7 +57,7 @@ const REMOTE_MCP_INLINE = [
     'const port=Number(process.env.BATON_MCP_PORT||process.env.RELAYPANE_MCP_PORT),token=process.env.BATON_MCP_TOKEN||process.env.RELAYPANE_MCP_TOKEN,room=process.env.BATON_MCP_ROOM||process.env.RELAYPANE_MCP_ROOM,source=process.env.BATON_MCP_AGENT||process.env.RELAYPANE_MCP_AGENT;',
     'const tools=JSON.parse(process.env.BATON_MCP_TOOLS||process.env.RELAYPANE_MCP_TOOLS||"[]");',
     'const out=m=>process.stdout.write(JSON.stringify({jsonrpc:"2.0",...m})+"\\n");',
-    'const call=p=>new Promise((res,rej)=>{const b=JSON.stringify(p);const req=http.request({hostname:"127.0.0.1",port,path:"/call",method:"POST",timeout:1245000,headers:{authorization:"Bearer "+token,"content-type":"application/json","content-length":Buffer.byteLength(b)}},r=>{if(r.statusCode!==200){r.resume();return rej(new Error("HTTP "+r.statusCode));}let d="";r.setEncoding("utf8");r.on("data",c=>d+=c);r.once("error",rej);r.once("end",()=>{try{res(JSON.parse(d));}catch(e){rej(e);}});});req.once("timeout",()=>req.destroy(new Error("MCP timeout")));req.once("error",rej);req.end(b);});',
+    'const call=p=>new Promise((res,rej)=>{const b=JSON.stringify(p);const req=http.request({hostname:"127.0.0.1",port,path:"/call",method:"POST",timeout:0,headers:{authorization:"Bearer "+token,"content-type":"application/json","content-length":Buffer.byteLength(b)}},r=>{if(r.statusCode!==200){r.resume();return rej(new Error("HTTP "+r.statusCode));}let d="";r.setEncoding("utf8");r.on("data",c=>d+=c);r.once("error",rej);r.once("end",()=>{try{res(JSON.parse(d));}catch(e){rej(e);}});});req.once("error",rej);req.end(b);});',
     'rl.createInterface({input:process.stdin,crlfDelay:Infinity}).on("line",async l=>{let m;try{m=JSON.parse(l.replace(/^\\ufeff/,""));}catch{return;}if(m?.id==null)return;try{let r;if(m.method==="initialize"){const k=["2024-11-05","2025-03-26","2025-06-18","2025-11-25"];r={protocolVersion:k.includes(m.params?.protocolVersion)?m.params.protocolVersion:k.at(-1),capabilities:{tools:{}},serverInfo:{name:"local-collaboration",version:"2.0.0"}};}else if(m.method==="ping")r={};else if(m.method==="tools/list")r={tools};else if(m.method==="tools/call")r=await call({room,source,name:m.params?.name,args:m.params?.arguments});else{out({id:m.id,error:{code:-32601,message:"Unsupported MCP method"}});return;}out({id:m.id,result:r});}catch(e){out({id:m.id,result:{isError:true,content:[{type:"text",text:String(e?.message||e)}]}});}});'
 ].join('');
 
@@ -986,11 +987,14 @@ class RpcPeer {
         if (this.closed || this.closing) return Promise.reject(new Error('Agent 连接已关闭。'));
         const id = this.nextId++;
         return new Promise((resolve, reject) => {
-            const timer = setTimeout(() => {
+            const timer = timeout && timeout > 0 ? setTimeout(() => {
                 this.pending.delete(id);
                 reject(new Error(`${method} 超时。`));
-            }, timeout);
-            this.pending.set(id, { resolve: value => { clearTimeout(timer); resolve(value); }, reject: error => { clearTimeout(timer); reject(error); } });
+            }, timeout) : null;
+            this.pending.set(id, {
+                resolve: value => { if (timer) clearTimeout(timer); resolve(value); },
+                reject: error => { if (timer) clearTimeout(timer); reject(error); }
+            });
             this.send({ id, method, params });
         });
     }
@@ -1293,6 +1297,8 @@ class AgentSession {
         this.definition = resolver(this.pane, workspace, mcp);
         this.balanceFetcher = extras.fetchDeepSeekBalance || fetchDeepSeekBalance;
         this.reviewerMode = extras.reviewerMode === true;
+        this.idleTimeoutMs = typeof extras.idleTimeoutMs === 'number' && extras.idleTimeoutMs > 0 ? extras.idleTimeoutMs : TURN_IDLE_TIMEOUT;
+        this.maxTimeoutMs = typeof extras.maxTimeoutMs === 'number' && extras.maxTimeoutMs > 0 ? extras.maxTimeoutMs : TURN_MAX_TIMEOUT;
         this.accountInfo = null;
         this.rateLimits = null;
         this.tokenUsage = null;
@@ -1665,10 +1671,14 @@ class AgentSession {
         }
         input.push({ type: 'text', text });
         this.turn = turn;
+        const guard = this.createTurnTimeout(turn, codex ? 'Codex' : (LABEL[this.agent] || 'Agent'));
         try {
-            if (codex) await this.promptCodex(input, turn);
+            if (codex) await this.promptCodex(input, turn, guard);
             else {
-                const response = await this.peer.call('session/prompt', { sessionId: this.sessionId, prompt: input }, this.reviewerMode ? MAIN_REVIEW_TIMEOUT : TURN_TIMEOUT);
+                const rpcTimeout = this.reviewerMode ? MAIN_REVIEW_TIMEOUT + 5000 : (this.maxTimeoutMs > 0 ? this.maxTimeoutMs + 5000 : 0);
+                const callPromise = this.peer.call('session/prompt', { sessionId: this.sessionId, prompt: input }, rpcTimeout);
+                callPromise.catch(() => {});
+                const response = await Promise.race([callPromise, guard.promise]);
                 this.acceptTurn(turn);
                 if (response?.stopReason !== 'end_turn') throw new Error(response?.stopReason === 'cancelled' ? '已停止。' : `Agent 本轮结束状态：${response?.stopReason || '未知'}`);
             }
@@ -1685,8 +1695,59 @@ class AgentSession {
             this.handler('presentation', { progress: messages.filter(message => !final.includes(message)).map(message => message.text).join('\n\n') });
             return reply;
         } finally {
+            guard.clear();
             this.turn = null;
         }
+    }
+
+    createTurnTimeout(turn, label) {
+        const idleMs = this.reviewerMode ? MAIN_REVIEW_TIMEOUT : this.idleTimeoutMs;
+        const maxMs = this.reviewerMode ? MAIN_REVIEW_TIMEOUT : this.maxTimeoutMs;
+        let idleTimer = null;
+        let maxTimer = null;
+        let settled = false;
+        let rejectGuard = () => {};
+
+        const clear = () => {
+            settled = true;
+            if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+            if (maxTimer) { clearTimeout(maxTimer); maxTimer = null; }
+            turn.touch = null;
+        };
+
+        const trip = reason => {
+            if (settled) return;
+            clear();
+            if (this.definition.protocol === 'acp') this.peer?.notify('session/cancel', { sessionId: this.sessionId });
+            else if (turn.id) this.peer?.call('turn/interrupt', { threadId: this.sessionId, turnId: turn.id }, 3000).catch(() => {});
+            const err = new Error(reason);
+            rejectGuard(err);
+            turn.reject?.(err);
+        };
+
+        const armIdle = () => {
+            if (settled) return;
+            if (idleTimer) clearTimeout(idleTimer);
+            idleTimer = setTimeout(() => {
+                const idleLabel = idleMs >= 60000 ? `${Math.round(idleMs / 60000)} 分钟` : `${idleMs}ms`;
+                trip(`${label} 连续 ${idleLabel} 无输出或活动，已判定回复超时。`);
+            }, idleMs);
+            idleTimer.unref?.();
+        };
+
+        const promise = new Promise((_, reject) => { rejectGuard = reject; });
+        promise.catch(() => {});
+        turn.touch = armIdle;
+        armIdle();
+        if (maxMs > 0) {
+            maxTimer = setTimeout(() => {
+                const maxLabel = maxMs >= 3600000 ? `${Math.round((maxMs / 3600000) * 10) / 10} 小时`
+                    : maxMs >= 60000 ? `${Math.round(maxMs / 60000)} 分钟` : `${maxMs}ms`;
+                trip(`${label} 单轮运行已超过 ${maxLabel} 绝对上限，已自动回复超时停止。`);
+            }, maxMs);
+            maxTimer.unref?.();
+        }
+        return { promise, clear };
     }
 
     acceptTurn(turn) {
@@ -1695,33 +1756,30 @@ class AgentSession {
         this.handler('accepted', { sessionId: this.sessionId });
     }
 
-    async promptCodex(input, turn) {
-        let timer;
+    async promptCodex(input, turn, guard) {
         const finished = new Promise((resolve, reject) => {
             turn.resolve = resolve;
             turn.reject = reject;
-            timer = setTimeout(() => reject(new Error('Codex 回复超时。')), this.reviewerMode ? MAIN_REVIEW_TIMEOUT : TURN_TIMEOUT);
         });
         finished.catch(() => {});
-        try {
-            const { approvalMode, ...wireOptions } = turn.options || {};
-            const started = await this.peer.call('turn/start', { threadId: this.sessionId,
-                input: input.map(block => ({ ...block, text_elements: [] })), ...wireOptions });
-            turn.id = started.turn?.id;
-            if (turn.id) {
-                const { model, effort, permissions, approvalPolicy, collaborationMode } = wireOptions;
-                this.codexDefaults = { ...this.codexDefaults,
-                    ...(model ? { model } : {}),
-                    ...(effort ? { reasoningEffort: effort } : {}),
-                    ...(permissions ? { activePermissionProfile: { id: permissions } } : {}),
-                    ...(approvalPolicy ? { approvalPolicy } : {}),
-                    ...(collaborationMode ? { collaborationMode } : {})
-                };
-                this.acceptTurn(turn);
-            }
-            if (turn.cancelled && turn.id) await this.peer.call('turn/interrupt', { threadId: this.sessionId, turnId: turn.id });
-            await finished;
-        } finally { clearTimeout(timer); }
+        const { approvalMode, ...wireOptions } = turn.options || {};
+        const started = await this.peer.call('turn/start', { threadId: this.sessionId,
+            input: input.map(block => ({ ...block, text_elements: [] })), ...wireOptions });
+        turn.id = started.turn?.id;
+        turn.touch?.();
+        if (turn.id) {
+            const { model, effort, permissions, approvalPolicy, collaborationMode } = wireOptions;
+            this.codexDefaults = { ...this.codexDefaults,
+                ...(model ? { model } : {}),
+                ...(effort ? { reasoningEffort: effort } : {}),
+                ...(permissions ? { activePermissionProfile: { id: permissions } } : {}),
+                ...(approvalPolicy ? { approvalPolicy } : {}),
+                ...(collaborationMode ? { collaborationMode } : {})
+            };
+            this.acceptTurn(turn);
+        }
+        if (turn.cancelled && turn.id) await this.peer.call('turn/interrupt', { threadId: this.sessionId, turnId: turn.id });
+        await Promise.race([finished, guard.promise]);
     }
 
     async steer(text) {
@@ -1770,6 +1828,7 @@ class AgentSession {
             }
             if (method === 'thread/tokenUsage/updated' && (!params.threadId || params.threadId === this.sessionId)) {
                 this.tokenUsage = params.tokenUsage || params.usage || params;
+                this.turn?.touch?.();
                 this.handler('telemetry', { quota: formatCodexQuota(this.rateLimits, this.tokenUsage, this.accountInfo) });
                 return;
             }
@@ -1786,6 +1845,7 @@ class AgentSession {
         if (!turn) return;
         if (this.definition.protocol === 'acp') {
             if (method !== 'session/update' || params.sessionId !== this.sessionId) return;
+            turn.touch?.();
             this.acceptTurn(turn);
             const item = params.update;
             if (item?.sessionUpdate === 'agent_thought_chunk') { this.emitLiveStatus(turn, 'thinking', '思考中…'); return; }
@@ -1820,6 +1880,7 @@ class AgentSession {
             }
         } else {
             if (params.threadId !== this.sessionId || (turn.id && params.turnId && params.turnId !== turn.id)) return;
+            turn.touch?.();
             if (method === 'item/reasoning/textDelta') { this.emitLiveStatus(turn, 'thinking', '思考中…'); return; }
             if (method === 'item/started' && params.item) {
                 const info = this.describeCodexItem(params.item);
@@ -1853,6 +1914,7 @@ class AgentSession {
 
     async serverRequest(method, params) {
         if (!this.turn) throw new Error('没有对应的活动会话。');
+        this.turn.touch?.();
         const active = !this.turn.cancelled;
         const approvalMode = normalizeApprovalMode(this.turn.options?.approvalMode ?? this.turn.options?.approvalPolicy);
 
@@ -1878,6 +1940,7 @@ class AgentSession {
                 });
             }
             const chosen = allow ? allowOption : denyOption;
+            this.turn?.touch?.();
             return { outcome: chosen ? { outcome: 'selected', optionId: chosen.optionId } : { outcome: 'cancelled' } };
         }
 
@@ -1891,6 +1954,7 @@ class AgentSession {
                 text: safeError(params.command || params.reason || (isCmd ? 'Codex 请求执行命令' : 'Codex 请求修改文件')),
                 detail: [params.cwd, params.grantRoot, params.networkApprovalContext?.host].filter(Boolean).join('\n')
             }));
+            this.turn?.touch?.();
             return { decision: allow ? 'accept' : 'decline' };
         }
         if (method === 'item/permissions/requestApproval') {
@@ -1901,6 +1965,7 @@ class AgentSession {
                     text: safeError(params.reason || 'Codex 请求额外权限'),
                     detail: JSON.stringify(requested, null, 2).slice(0, 1800)
                 }));
+            this.turn?.touch?.();
             return { permissions: allow ? requested : {}, scope: 'turn' };
         }
         if (method === 'mcpServer/elicitation/request') return { action: 'decline', content: null };
@@ -3206,7 +3271,7 @@ function callBroker(endpoint, packet) {
     const body = JSON.stringify(packet);
     return new Promise((resolve, reject) => {
         const request = http.request({
-            hostname: '127.0.0.1', port, path: '/call', method: 'POST', timeout: TURN_TIMEOUT + OPEN_TIMEOUT,
+            hostname: '127.0.0.1', port, path: '/call', method: 'POST', timeout: 0,
             headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) }
         }, response => {
             if (response.statusCode !== 200) {
@@ -3371,5 +3436,7 @@ module.exports = {
     posixQuote,
     normalizeApprovalMode,
     parseReviewDecision,
-    testSshConnection
+    testSshConnection,
+    TURN_IDLE_TIMEOUT,
+    TURN_MAX_TIMEOUT
 };

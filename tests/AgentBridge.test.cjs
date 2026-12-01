@@ -27,7 +27,9 @@ const {
     parseSshConfigText,
     discoverSshConfigHosts,
     parseReviewDecision,
-    normalizeApprovalMode
+    normalizeApprovalMode,
+    TURN_IDLE_TIMEOUT,
+    TURN_MAX_TIMEOUT
 } = require('../src/AgentBridge.cjs');
 
 function wire(protocol, agent, main) {
@@ -785,5 +787,42 @@ if (process.argv[2] === 'wire') {
         assert.equal(mainPrompts.length, 3);
         assert.match(mainPrompts[2], /长耗时实验最终完成/);
         coordinator.close();
+    });
+
+    test('turn timeout renews indefinitely on streaming activity (30m idle default, no absolute cap)', async () => {
+        assert.equal(TURN_IDLE_TIMEOUT, 30 * 60 * 1000);
+        assert.equal(TURN_MAX_TIMEOUT, 0);
+
+        const makeMockSession = (idleTimeoutMs) => {
+            const ws = { id: '88000000000000000000000000000000', main: 'codex', directory: os.tmpdir(), panes: [{ id: 'codex', agent: 'Codex', name: 'Codex', isMain: true }] };
+            const session = new AgentSession(ws.panes[0], ws, () => {}, null, () => ({ protocol: 'codex', command: 'mock', args: [], cwd: os.tmpdir(), agentDirectory: os.tmpdir() }), { idleTimeoutMs });
+            session.sessionId = 'thread-1';
+            session.peer = {
+                closed: false,
+                closing: false,
+                async call(method) {
+                    if (method === 'turn/start') return { turn: { id: 'turn-1' } };
+                    return {};
+                },
+                notify() {}
+            };
+            return session;
+        };
+
+        // 1. Active streaming renews idle timer well past idleTimeoutMs with no absolute cap
+        const activeSession = makeMockSession(80);
+        assert.equal(activeSession.maxTimeoutMs, 0);
+        const activePromise = activeSession.prompt('long task', null, null, {});
+        for (let i = 0; i < 6; i++) {
+            await new Promise(r => setTimeout(r, 35));
+            activeSession.event('item/reasoning/textDelta', { threadId: 'thread-1', turnId: 'turn-1', delta: 'thinking...' });
+        }
+        activeSession.event('item/agentMessage/delta', { threadId: 'thread-1', turnId: 'turn-1', itemId: 'm1', delta: 'done after 210ms' });
+        activeSession.event('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } });
+        assert.equal(await activePromise, 'done after 210ms');
+
+        // 2. Complete silence triggers idle timeout
+        const idleSession = makeMockSession(70);
+        await assert.rejects(() => idleSession.prompt('silent task', null, null, {}), /连续 .* 无输出或活动/);
     });
 }
