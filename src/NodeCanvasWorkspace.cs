@@ -451,7 +451,7 @@ namespace CollaborationChatPreview
                 bool overBlank = e.OriginalSource == viewportSurface || e.OriginalSource == worldRoot || e.OriginalSource == nodeLayer || e.OriginalSource == edgeLayer;
                 if (ctrl || overBlank || zoom < 0.62)
                 {
-                    double factor = e.Delta > 0 ? 1.12 : (1.0 / 1.12);
+                    double factor = e.Delta > 0 ? 1.08 : (1.0 / 1.08);
                     Point mouseScreen = e.GetPosition(viewportSurface);
                     ZoomAtPoint(zoom * factor, mouseScreen);
                     e.Handled = true;
@@ -711,10 +711,29 @@ namespace CollaborationChatPreview
             var frame = new Grid();
             frame.Children.Add(shadowHost);
 
-            var rightResize = MakeResizeThumb(Cursors.SizeWE, HorizontalAlignment.Right, VerticalAlignment.Stretch, 7, double.NaN);
-            var bottomResize = MakeResizeThumb(Cursors.SizeNS, HorizontalAlignment.Stretch, VerticalAlignment.Bottom, double.NaN, 7);
-            var cornerResize = MakeResizeThumb(Cursors.SizeNWSE, HorizontalAlignment.Right, VerticalAlignment.Bottom, 13, 13);
+            var rightResize = MakeResizeThumb(Cursors.SizeWE, HorizontalAlignment.Right, VerticalAlignment.Stretch, 8, double.NaN);
+            var bottomResize = MakeResizeThumb(Cursors.SizeNS, HorizontalAlignment.Stretch, VerticalAlignment.Bottom, double.NaN, 8);
+            var cornerResize = MakeResizeThumb(Cursors.SizeNWSE, HorizontalAlignment.Right, VerticalAlignment.Bottom, 16, 16);
 
+            var cornerGrip = new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse("M 11,4 L 4,11 M 11,8 L 8,11"),
+                StrokeThickness = 1.4,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                Width = 14,
+                Height = 14,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, 3, 3),
+                Opacity = 0.45,
+                IsHitTestVisible = false
+            };
+            cornerGrip.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "MutedBrush");
+            cornerResize.MouseEnter += (s, e) => cornerGrip.Opacity = 0.95;
+            cornerResize.MouseLeave += (s, e) => cornerGrip.Opacity = 0.45;
+
+            frame.Children.Add(cornerGrip);
             frame.Children.Add(rightResize);
             frame.Children.Add(bottomResize);
             frame.Children.Add(cornerResize);
@@ -840,14 +859,20 @@ namespace CollaborationChatPreview
 
         private void WireGhostResize(NodeEntry entry, Thumb thumb, bool resizeWidth, bool resizeHeight)
         {
+            Point startScreen = new Point();
+            double startW = 0;
+            double startH = 0;
             double ghostW = 0;
             double ghostH = 0;
             thumb.DragStarted += (s, e) =>
             {
                 if (entry.Pane.IsCollapsed && resizeHeight && !resizeWidth) return;
                 Rect current = GetNodeRect(entry);
-                ghostW = current.Width;
-                ghostH = current.Height;
+                startScreen = Mouse.GetPosition(viewportSurface);
+                startW = current.Width;
+                startH = current.Height;
+                ghostW = startW;
+                ghostH = startH;
                 Canvas.SetLeft(ghostBorder, current.X);
                 Canvas.SetTop(ghostBorder, current.Y);
                 ghostBorder.Width = ghostW;
@@ -858,8 +883,12 @@ namespace CollaborationChatPreview
             thumb.DragDelta += (s, e) =>
             {
                 if (ghostBorder.Visibility != Visibility.Visible) return;
-                if (resizeWidth) ghostW = Math.Max(MinNodeWidth, Math.Min(1200, ghostW + e.HorizontalChange));
-                if (resizeHeight && !entry.Pane.IsCollapsed) ghostH = Math.Max(MinNodeHeight, Math.Min(1100, ghostH + e.VerticalChange));
+                Point currScreen = Mouse.GetPosition(viewportSurface);
+                double safeZoom = zoom > 0.05 ? zoom : 1.0;
+                if (resizeWidth)
+                    ghostW = Math.Max(MinNodeWidth, Math.Min(1400, startW + (currScreen.X - startScreen.X) / safeZoom));
+                if (resizeHeight && !entry.Pane.IsCollapsed)
+                    ghostH = Math.Max(MinNodeHeight, Math.Min(1200, startH + (currScreen.Y - startScreen.Y) / safeZoom));
                 ghostBorder.Width = ghostW;
                 ghostBorder.Height = ghostH;
             };

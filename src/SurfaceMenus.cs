@@ -133,6 +133,8 @@ namespace CollaborationChatPreview
                 Clip = new RectangleGeometry(new Rect(0, 0, size, size), radius, radius)
             };
             icon.Child = VectorBrandGlyph(agent, size);
+            if (agent == AgentKind.Codex || agent == AgentKind.Antigravity || agent == AgentKind.WorkBuddy)
+                SetNativeIcon(icon, agent, size);
             return icon;
         }
 
@@ -256,6 +258,22 @@ namespace CollaborationChatPreview
             };
         }
 
+        private static void ApplyNativeImage(Border badge, ImageSource image, double size)
+        {
+            badge.SetResourceReference(Border.BackgroundProperty, "InputBrush");
+            var img = new Image
+            {
+                Source = image,
+                Width = Math.Max(14, size - 6),
+                Height = Math.Max(14, size - 6),
+                Stretch = Stretch.Uniform,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+            badge.Child = img;
+        }
+
         private static async void SetNativeIcon(Border badge, AgentKind agent, double size)
         {
             Task<ImageSource> load;
@@ -286,23 +304,14 @@ namespace CollaborationChatPreview
                 });
                 IconSources.Add(agent, load);
             }
+            if (load.IsCompleted && !load.IsFaulted && !load.IsCanceled && load.Result != null)
+            {
+                ApplyNativeImage(badge, load.Result, size);
+                return;
+            }
             ImageSource image = await load.ConfigureAwait(false);
             if (image == null || badge.Dispatcher.HasShutdownStarted) return;
-            await badge.Dispatcher.InvokeAsync(() =>
-            {
-                badge.SetResourceReference(Border.BackgroundProperty, "InputBrush");
-                var img = new Image
-                {
-                    Source = image,
-                    Width = Math.Max(14, size - 6),
-                    Height = Math.Max(14, size - 6),
-                    Stretch = Stretch.Uniform,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center
-                };
-                RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
-                badge.Child = img;
-            });
+            await badge.Dispatcher.InvokeAsync(() => ApplyNativeImage(badge, image, size));
         }
 
         public static FrameworkElement AgentRow(AgentKind agent, string trailing = null, bool available = true)
