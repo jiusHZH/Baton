@@ -25,19 +25,35 @@ namespace CollaborationChatPreview
         private static void Main()
         {
             bool firstInstance;
-            using (var singleInstance = new Mutex(true, @"Local\RelayPaneCustom", out firstInstance))
+            using (var singleInstance = new Mutex(true, @"Local\Baton", out firstInstance))
             {
                 if (!firstInstance)
                 {
-                    MessageBox.Show("RelayPane Custom 已经打开。", "RelayPane Custom", MessageBoxButton.OK, MessageBoxImage.Information);
+                    MessageBox.Show("Baton 已经打开。", "Baton", MessageBoxButton.OK, MessageBoxImage.Information);
                     return;
                 }
 
                 AppContext.SetSwitch("Switch.System.Windows.DoNotScaleForDpiChanges", false);
                 string localData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                var store = new StateStore(Path.Combine(localData, "RelayPaneCustom"));
+                string dataDir = Path.Combine(localData, "Baton");
+                MigrateLegacyHistoryIfNeeded(Path.Combine(localData, "RelayPaneCustom"), dataDir);
+                var store = new StateStore(dataDir);
                 new Application().Run(new ChatWindow(store));
             }
+        }
+
+        private static void MigrateLegacyHistoryIfNeeded(string legacyDir, string targetDir)
+        {
+            try
+            {
+                string targetHistory = Path.Combine(targetDir, "history.json");
+                string legacyHistory = Path.Combine(legacyDir, "history.json");
+                if (File.Exists(targetHistory) || !File.Exists(legacyHistory)) return;
+                Directory.CreateDirectory(targetDir);
+                File.Copy(legacyHistory, targetHistory, false);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
     }
 
@@ -70,7 +86,7 @@ namespace CollaborationChatPreview
             EmbeddedLibraries.Initialize();
             this.store = store;
             state = store.Load();
-            Title = "RelayPane Custom";
+            Title = "Baton";
             FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
             FontSize = 13;
             MinWidth = 640;
@@ -81,7 +97,7 @@ namespace CollaborationChatPreview
             SetResourceReference(BackgroundProperty, "StageBrush");
 
             var assembly = typeof(ChatWindow).Assembly;
-            using (Stream iconStream = assembly.GetManifestResourceStream("RelayPane.ico"))
+            using (Stream iconStream = assembly.GetManifestResourceStream("Baton.ico"))
                 Icon = BitmapFrame.Create(iconStream, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
             using (Stream layout = assembly.GetManifestResourceStream("Preview.xaml"))
                 view = (Grid)XamlReader.Load(layout);

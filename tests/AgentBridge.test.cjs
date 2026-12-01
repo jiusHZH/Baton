@@ -24,6 +24,8 @@ const {
     formatCodexQuota,
     formatAcpQuota,
     validateSshConfig,
+    parseSshConfigText,
+    discoverSshConfigHosts,
     parseReviewDecision,
     normalizeApprovalMode
 } = require('../src/AgentBridge.cjs');
@@ -202,7 +204,7 @@ if (process.argv[2] === 'wire') {
     });
 
     test('Git worktree lifecycle: create -> edit -> status/diff -> merge -> remove on real temp repo', async () => {
-        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'relaypane-wt-e2e-'));
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-wt-e2e-'));
         const repoDir = path.join(root, 'demo-repo');
         fs.mkdirSync(repoDir, { recursive: true });
         try {
@@ -215,7 +217,7 @@ if (process.argv[2] === 'wire') {
 
             const created = await worktreeCreate(repoDir, 'codex-2', 'Codex', null);
             assert.ok(fs.existsSync(created.worktreePath));
-            assert.match(created.branch, /^relaypane\/codex-codex-2-/);
+            assert.match(created.branch, /^baton\/codex-codex-2-/);
 
             // Modify file in isolated worktree; main repo remains untouched
             fs.writeFileSync(path.join(created.worktreePath, 'app.txt'), 'line 1\nline 2 from worktree\n');
@@ -248,7 +250,7 @@ if (process.argv[2] === 'wire') {
         assert.throws(() => validateSshConfig({ host: 'wsl', directory: 'C:\\proj' }), /Linux 绝对路径/);
         assert.throws(() => validateSshConfig({ host: 'wsl', port: '99999', directory: '/tmp' }), /端口/);
 
-        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relaypane-ssh-test-'));
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-ssh-test-'));
         const endpoint = path.join(tmpDir, 'endpoint.json');
         fs.writeFileSync(endpoint, JSON.stringify({ port: 43210, token: 'tok123456' }));
         const prevSsh = process.env.COLLAB_SSH;
@@ -260,19 +262,19 @@ if (process.argv[2] === 'wire') {
                 ssh: { host: 'wsl-ubuntu', port: '2222', directory: "/home/zihenghe/my'proj" },
                 panes: [
                     { id: 'antigravity', agent: 'Antigravity', name: 'Antigravity', isMain: true, useSsh: true },
-                    { id: 'codex-2', agent: 'Codex', name: 'Codex #2', isMain: false, useSsh: true, worktreePath: '/home/zihenghe/.relaypane-worktrees/proj-codex-2' }
+                    { id: 'codex-2', agent: 'Codex', name: 'Codex #2', isMain: false, useSsh: true, worktreePath: '/home/zihenghe/.baton-worktrees/proj-codex-2' }
                 ]
             };
             const peerCodex = recipe(ws.panes[1], ws, null);
             assert.equal(peerCodex.remote, true);
-            assert.equal(peerCodex.agentDirectory, '/home/zihenghe/.relaypane-worktrees/proj-codex-2');
+            assert.equal(peerCodex.agentDirectory, '/home/zihenghe/.baton-worktrees/proj-codex-2');
             assert.equal(peerCodex.args.includes('-R'), false);
 
             const mainAgy = recipe(ws.panes[0], ws, { name: 'local_collaboration', endpoint, room: room.id, source: 'antigravity' });
             assert.equal(mainAgy.remote, true);
             assert.ok(mainAgy.args.includes('-R') && mainAgy.args.includes('127.0.0.1:43210:127.0.0.1:43210'));
             assert.ok(mainAgy.remoteMcp && mainAgy.remoteMcp.command === 'node');
-            assert.ok(mainAgy.args.at(-1).includes('RELAYPANE_MCP_PORT=') && mainAgy.args.at(-1).includes('43210'));
+            assert.ok(mainAgy.args.at(-1).includes('BATON_MCP_PORT=') && mainAgy.args.at(-1).includes('43210'));
         } finally {
             if (prevSsh === undefined) delete process.env.COLLAB_SSH; else process.env.COLLAB_SSH = prevSsh;
             fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -370,7 +372,7 @@ if (process.argv[2] === 'wire') {
                 return {
                     data: [
                         { id: 't1', cwd: '/home/zihenghe/Jobin', updatedAt: 3000 },
-                        { id: 't2', cwd: '/home/zihenghe/.relaypane-worktrees/Jobin-codex-a1', updatedAt: 9999 }
+                        { id: 't2', cwd: '/home/zihenghe/.baton-worktrees/Jobin-codex-a1', updatedAt: 9999 }
                     ]
                 };
             }
@@ -512,5 +514,62 @@ if (process.argv[2] === 'wire') {
         assert.ok(spawnEv2);
         assert.equal(spawnEv2.requireConfirm, true);
         assert.equal(spawnEv2.modelHint, 'DeepSeek-V4.1 flash');
+    });
+
+    test('SSH config discovery parses hosts, Include globs, wildcards, and Host * defaults', () => {
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-ssh-cfg-'));
+        const sshDir = path.join(tmpRoot, '.ssh');
+        const extraDir = path.join(sshDir, 'config.d');
+        fs.mkdirSync(extraDir, { recursive: true });
+        try {
+            fs.writeFileSync(path.join(extraDir, 'lab.conf'), [
+                '# Included config',
+                'Host gpu-box gpu-backup',
+                '    HostName=10.10.0.8 # inline comment',
+                '    User "researcher"',
+                '    ProxyJump bastion',
+                ''
+            ].join('\n'));
+            const mainCfg = path.join(sshDir, 'config');
+            fs.writeFileSync(mainCfg, [
+                'Include config.d/*.conf',
+                '',
+                'Host wsl',
+                '    HostName 127.0.0.1',
+                '    Port 2222',
+                '    User zihenghe',
+                '',
+                'Host *.internal !bad.internal',
+                '    User corp',
+                '',
+                'Host *',
+                '    Port 2200',
+                '    IdentityFile ~/.ssh/id_ed25519',
+                ''
+            ].join('\n'));
+
+            const hosts = discoverSshConfigHosts(mainCfg, { HOME: tmpRoot });
+            assert.deepEqual(hosts.map(h => h.alias), ['gpu-box', 'gpu-backup', 'wsl']);
+
+            const gpu = hosts.find(h => h.alias === 'gpu-box');
+            assert.equal(gpu.hostName, '10.10.0.8');
+            assert.equal(gpu.user, 'researcher');
+            assert.equal(gpu.port, '2200'); // inherited from Host *
+            assert.equal(gpu.proxyJump, 'bastion');
+            assert.equal(gpu.identityFile, '~/.ssh/id_ed25519');
+
+            const wsl = hosts.find(h => h.alias === 'wsl');
+            assert.equal(wsl.hostName, '127.0.0.1');
+            assert.equal(wsl.port, '2222'); // specific Host wins over Host *
+            assert.equal(wsl.user, 'zihenghe');
+
+            const parsed = parseSshConfigText('Host prod\n  HostName %h.example.com\n  User deploy\n');
+            assert.equal(parsed.length, 1);
+            assert.equal(parsed[0].hostName, 'prod.example.com');
+            assert.deepEqual(validateSshConfig({ host: 'wsl', directory: '' }, { allowEmptyDirectory: true }),
+                { host: 'wsl', port: null, directory: '' });
+        } finally {
+            fs.rmSync(tmpRoot, { recursive: true, force: true });
+        }
     });
 }

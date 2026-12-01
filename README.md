@@ -28,10 +28,10 @@
 
 ### 3. 同种 Harness 并发多开 + Git Worktree 文件隔离
 - **自由并发**：支持主副 Agent 选择同一类 Harness（例如 1 个主 Antigravity + 多个副 Antigravity / Codex，最多 6 个并发窗格）。
-- **Git Worktree 隔离与 Diff 审阅**：可一键（或由主控在代码任务时自动）为并发副窗格在 `.relaypane-worktrees/` 创建独立 Git 分支与工作目录，彻底避免多个 Agent 修改同一文件打架；内置红绿 Diff 审阅、一键合并与分支清理弹窗，未合并的 Worktree 窗格不会被主控误关。
+- **Git Worktree 隔离与 Diff 审阅**：可一键（或由主控在代码任务时自动）为并发副窗格在 `.baton-worktrees/` 创建独立 Git 分支与工作目录，彻底避免多个 Agent 修改同一文件打架；内置红绿 Diff 审阅、一键合并与分支清理弹窗，未合并的 Worktree 窗格不会被主控误关。
 
 ### 4. Windows + WSL2 / SSH 混合协作
-- **原生 SSH / WSL 支持**：通过 Windows OpenSSH（`ssh -T`）连接 WSL2 或远程 Linux 主机上的 Harness，自动建立 `-R` 反向本地隧道让远端主控同样无缝调用本机 MCP 协作。
+- **原生 SSH / WSL 支持**：通过 Windows OpenSSH（`ssh -T`）连接 WSL2 或远程 Linux 主机上的 Harness，自动识别 `~/.ssh/config`（含 `Include` 与系统级 `ssh_config`）中已配置的主机别名，同时完整保留手动自定义 Host / 端口配置；自动建立 `-R` 反向本地隧道让远端主控同样无缝调用本机 MCP 协作。
 - **智能工作区继承与项目自动发现**：副窗格默认继承主窗格工作区，也支持单窗格独立切换本机目录或 WSL 路径；自动从历史对话与 Codex `thread/list` 聚合常用项目清单；派活时自动区分 `chat`（日常问答）与 `project`（项目工程）路由。
 
 ### 5. 三档审批权限 + 实时状态/模型/额度观测
@@ -67,28 +67,35 @@
 # 1. 运行自动化单元测试（Node.js 内置 test runner）
 node --test tests/AgentBridge.test.cjs
 
-# 2. 编译生成单文件 Windows 桌面程序 bin/RelayPane.exe
+# 2. 编译生成单文件 Windows 桌面程序 bin/Baton.exe
 powershell -NoProfile -ExecutionPolicy Bypass -File Build.ps1
 
 # 3. 启动程序
-.\bin\RelayPane.exe
+.\bin\Baton.exe
 ```
 
-> 首次编译时 `scripts/RestoreMarkdown.ps1` 会自动拉取并缓存 Markdig Markdown 渲染依赖到 `bin/markdown/`。运行数据与会话历史保存在 `%LocalAppData%\RelayPaneCustom\`，与原版 RelayPane 完全隔离。
+在 WSL2 中也可以直接通过 Windows Interop 编译到同目录下的 `bin/Baton.exe`：
+
+```bash
+./scripts/build-wsl.sh
+```
+
+> 首次编译时 `scripts/RestoreMarkdown.ps1` 会自动拉取并缓存 Markdig Markdown 渲染依赖到 `bin/markdown/`。运行数据与会话历史保存在 `%LocalAppData%\Baton\`（首次启动时若存在旧版 `%LocalAppData%\RelayPaneCustom\history.json` 会自动兼容迁移），与原版 RelayPane 完全隔离。
 
 ---
 
 ## 项目结构
 
 ```text
-RelayPane-Custom/
+Baton/
 ├── Build.ps1                      # .NET 4.8 WPF 一键编译脚本（嵌入桥接脚本与资源）
 ├── assets/
-│   ├── RelayPane.ico              # 蓝色系多尺寸应用图标
+│   ├── Baton.ico                  # 蓝色系多尺寸应用图标
 │   └── deepseek.png               # 透明底 DeepSeek 图标资源
 ├── docs/
 │   └── MarkdownNotices.txt        # Markdig 第三方开源声明
 ├── scripts/
+│   ├── build-wsl.sh               # WSL2 下直连 Windows csc.exe 的一键编译脚本
 │   ├── RestoreMarkdown.ps1        # Markdig 依赖拉取与 SHA-256 校验脚本
 │   └── Package-Windows.ps1        # Windows 发行打包脚本
 ├── src/
@@ -98,6 +105,7 @@ RelayPane-Custom/
 │   ├── SplitWorkspace.cs          # 可拖拽分屏 / 网格布局引擎（GridSplitter）
 │   ├── ChatLive.cs                # 桥接通信、自动连接、动态拉起/收起与 Worktree 联动
 │   ├── OrchestratorPolicyDialog.cs# 个性化兵种偏好与动态调度策略弹窗
+│   ├── SshConfigDiscovery.cs      # 自动识别 ~/.ssh/config 与系统 OpenSSH 主机配置
 │   ├── SshConfigDialog.cs         # SSH / WSL 远程配置与连通性测试弹窗
 │   ├── WorktreeDiffDialog.cs      # Git Worktree Diff 审阅、合并与清理弹窗
 │   ├── StateStore.cs              # 本地 JSON 持久化状态与策略模型

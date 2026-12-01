@@ -16,7 +16,7 @@ namespace CollaborationChatPreview
         private readonly HashSet<string> pendingConnections = new HashSet<string>(StringComparer.Ordinal);
         private readonly Dictionary<string, string> paneConnectionRuns = new Dictionary<string, string>(StringComparer.Ordinal);
         private readonly Dictionary<string, ConnectionResult> connectionResults = new Dictionary<string, ConnectionResult>(StringComparer.Ordinal);
-        private readonly Dictionary<string, Action<bool, string>> sshTestCallbacks = new Dictionary<string, Action<bool, string>>(StringComparer.Ordinal);
+        private readonly Dictionary<string, Action<bool, string, string>> sshTestCallbacks = new Dictionary<string, Action<bool, string, string>>(StringComparer.Ordinal);
         private readonly Dictionary<string, Action<bool, IDictionary<string, object>>> worktreeCallbacks = new Dictionary<string, Action<bool, IDictionary<string, object>>>(StringComparer.Ordinal);
         private LiveBridge bridge;
         private Button connectButton;
@@ -109,16 +109,32 @@ namespace CollaborationChatPreview
                 sshButton.Content = "🌐 SSH · " + ssh.Host;
                 sshButton.ToolTip = "SSH / WSL 目标：" + ssh.Host +
                     (string.IsNullOrEmpty(ssh.Port) ? "" : ":" + ssh.Port) +
-                    "\n远端目录：" + ssh.Directory + "\n点击修改或测试连接";
+                    "\n远端目录：" + ssh.Directory + "\n点击修改、切换 ~/.ssh/config 主机或测试连接";
             }
             else
             {
-                sshButton.Content = "🌐 SSH / WSL";
-                sshButton.ToolTip = "配置 SSH / WSL 远程主机与项目路径";
+                List<DiscoveredSshHost> discovered = SshConfigDiscovery.DiscoverFromEnvironment();
+                if (discovered.Count > 0)
+                {
+                    string preview = string.Join("、", discovered.Take(3).Select(h => h.Alias));
+                    if (discovered.Count > 3) preview += " 等";
+                    sshButton.Content = "🌐 SSH / WSL (" + discovered.Count + ")";
+                    sshButton.ToolTip = "已自动识别本机 ~/.ssh/config 中的 " + discovered.Count + " 个主机：" + preview + "\n点击一键选用或自定义 SSH / WSL 配置";
+                }
+                else
+                {
+                    sshButton.Content = "🌐 SSH / WSL";
+                    sshButton.ToolTip = "配置 SSH / WSL 远程主机与项目路径";
+                }
             }
         }
 
         private void OpenSshConfigDialog()
+        {
+            OpenSshConfigDialog(null);
+        }
+
+        private void OpenSshConfigDialog(string preselectHost)
         {
             bool busy = liveTurns.Count != 0 || pendingAgentSettings.Count != 0 || connectionRun != null;
             bool canApplyAll = !busy && workspace.Panes.All(pane => string.IsNullOrEmpty(pane.SessionId));
@@ -144,7 +160,7 @@ namespace CollaborationChatPreview
                     {
                         sshTestCallbacks.Remove(runId);
                         if (!IsBridgeError(error)) throw;
-                        callback(false, error.Message);
+                        callback(false, error.Message, null);
                     }
                 },
                 (saved, applyAll) =>
@@ -171,7 +187,8 @@ namespace CollaborationChatPreview
                     SyncVisibleAgents();
                     SetStatus(stored == null ? "已清除 SSH / WSL 配置" : "SSH / WSL 已保存 · " + stored.Host + ":" + stored.Directory);
                     ScheduleAutoConnect();
-                });
+                },
+                preselectHost);
             dialog.Show();
         }
 
@@ -232,7 +249,7 @@ namespace CollaborationChatPreview
                 return;
             }
             if (!SurfaceDialog.Confirm(this, "为 " + pane.Name + " 创建独立 Git Worktree？",
-                "将在仓库同级的 .relaypane-worktrees 目录切出独立分支，彻底避免多个并发 Agent 修改同一个文件时发生冲突。",
+                "将在仓库同级的 .baton-worktrees 目录切出独立分支，彻底避免多个并发 Agent 修改同一个文件时发生冲突。",
                 "基准仓库：" + baseDir + (pane.Data.UseSsh ? " (SSH/WSL)" : " (本机 Windows)"),
                 "创建隔离分支", "取消")) return;
 
@@ -330,8 +347,10 @@ namespace CollaborationChatPreview
             {
                 if (string.IsNullOrWhiteSpace(dir)) return;
                 string cleaned = dir.Trim();
-                if (cleaned.IndexOf("RelayPaneCustom\\workspaces\\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                if (cleaned.IndexOf("Baton\\workspaces\\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cleaned.IndexOf("RelayPaneCustom\\workspaces\\", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     cleaned.IndexOf("CollaborationChatPreview\\workspaces\\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cleaned.IndexOf(".baton-worktrees", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     cleaned.IndexOf(".relaypane-worktrees", StringComparison.OrdinalIgnoreCase) >= 0) return;
                 string host = useSsh ? (sshHost ?? "") : "";
                 string key = useSsh ? "ssh:" + host + ":" + cleaned : "local:" + cleaned.ToLowerInvariant();
@@ -462,6 +481,29 @@ namespace CollaborationChatPreview
                         string label = target.Name + "  (" + target.Path + ")";
                         bool selected = string.Equals(effectiveDir, target.Path, pane.Data.UseSsh ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase);
                         AddMenuItem(menu, label, () => SetPaneDirectory(pane, target.Path), selected);
+                    }
+                }
+                List<DiscoveredSshHost> discoveredHosts = SshConfigDiscovery.DiscoverFromEnvironment();
+                if (discoveredHosts.Count > 0)
+                {
+                    menu.Items.Add(new Separator());
+                    menu.Items.Add(new MenuItem { Header = "自动识别的 ~/.ssh/config 主机", IsEnabled = false });
+                    foreach (DiscoveredSshHost host in discoveredHosts.Take(6))
+                    {
+                        DiscoveredSshHost targetHost = host;
+                        bool selectedHost = pane.Data.UseSsh && ssh != null && string.Equals(ssh.Host, targetHost.Alias, StringComparison.OrdinalIgnoreCase);
+                        AddMenuItem(menu, targetHost.DisplayLabel(), () =>
+                        {
+                            SshConfig latest = EffectiveSsh();
+                            if (latest != null && latest.IsConfigured && string.Equals(latest.Host, targetHost.Alias, StringComparison.OrdinalIgnoreCase))
+                            {
+                                SetPaneRuntime(pane, true);
+                                return;
+                            }
+                            OpenSshConfigDialog(targetHost.Alias);
+                            latest = EffectiveSsh();
+                            if (latest != null && latest.IsConfigured) SetPaneRuntime(pane, true);
+                        }, selectedHost);
                     }
                 }
                 menu.Items.Add(new Separator());
@@ -879,7 +921,7 @@ namespace CollaborationChatPreview
         {
             if (workspace.ProjectDirectory != null) return workspace.ProjectDirectory;
             string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "RelayPaneCustom", "workspaces", workspace.Id);
+                "Baton", "workspaces", workspace.Id);
             Directory.CreateDirectory(directory);
             return directory;
         }
@@ -1157,11 +1199,11 @@ namespace CollaborationChatPreview
             if (type == "sshTestResult")
             {
                 string runId = Read(packet, "run");
-                Action<bool, string> callback;
+                Action<bool, string, string> callback;
                 if (runId != null && sshTestCallbacks.TryGetValue(runId, out callback))
                 {
                     sshTestCallbacks.Remove(runId);
-                    callback(ReadFlag(packet, "ok"), Read(packet, "text"));
+                    callback(ReadFlag(packet, "ok"), Read(packet, "text"), Read(packet, "detectedDirectory"));
                 }
                 return;
             }
@@ -1544,7 +1586,7 @@ namespace CollaborationChatPreview
         private void BridgeOffline(string detail = null)
         {
             string suffix = string.IsNullOrWhiteSpace(detail) ? "" : " (" + detail + ")";
-            foreach (var pending in sshTestCallbacks.Values.ToArray()) pending(false, "本机桥接进程已中断" + suffix);
+            foreach (var pending in sshTestCallbacks.Values.ToArray()) pending(false, "本机桥接进程已中断" + suffix, null);
             sshTestCallbacks.Clear();
             foreach (var pending in worktreeCallbacks.Values.ToArray()) pending(false, new Dictionary<string, object> { { "text", "本机桥接进程已中断" + suffix } });
             worktreeCallbacks.Clear();

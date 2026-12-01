@@ -5,7 +5,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if ([string]::IsNullOrWhiteSpace($OutputPath)) {
-    $OutputPath = Join-Path $PSScriptRoot 'bin/RelayPane.exe'
+    $OutputPath = Join-Path $PSScriptRoot 'bin/Baton.exe'
 }
 $framework = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319'
 $compiler = Join-Path $framework 'csc.exe'
@@ -26,8 +26,8 @@ $arguments = @(
     ("/reference:" + (Join-Path $framework 'System.Windows.Forms.dll')),
     ("/reference:" + (Join-Path $framework 'System.Drawing.dll')),
     ("/win32manifest:" + (Join-Path $PSScriptRoot 'src/Preview.manifest')),
-    ("/win32icon:" + (Join-Path $PSScriptRoot 'assets/RelayPane.ico')),
-    ("/resource:" + (Join-Path $PSScriptRoot 'assets/RelayPane.ico') + ',RelayPane.ico'),
+    ("/win32icon:" + (Join-Path $PSScriptRoot 'assets/Baton.ico')),
+    ("/resource:" + (Join-Path $PSScriptRoot 'assets/Baton.ico') + ',Baton.ico'),
     ("/resource:" + (Join-Path $PSScriptRoot 'assets/deepseek.png') + ',DeepSeek.png'),
     ("/resource:" + (Join-Path $PSScriptRoot 'src/Preview.xaml') + ',Preview.xaml'),
     ("/resource:" + (Join-Path $PSScriptRoot 'src/Pane.xaml') + ',Pane.xaml'),
@@ -47,6 +47,7 @@ $arguments = @(
     (Join-Path $PSScriptRoot 'src/ChatClipboard.cs'),
     (Join-Path $PSScriptRoot 'src/SurfaceMenus.cs'),
     (Join-Path $PSScriptRoot 'src/SurfaceDialog.cs'),
+    (Join-Path $PSScriptRoot 'src/SshConfigDiscovery.cs'),
     (Join-Path $PSScriptRoot 'src/SshConfigDialog.cs'),
     (Join-Path $PSScriptRoot 'src/OrchestratorPolicyDialog.cs'),
     (Join-Path $PSScriptRoot 'src/WorktreeDiffDialog.cs'),

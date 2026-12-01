@@ -24,7 +24,7 @@ namespace CollaborationChatPreview
         {
             this.dispatcher = dispatcher;
             this.receive = receive;
-            directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RelayPaneCustom", "bridge");
+            directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Baton", "bridge");
         }
 
         public string LastStderr()

@@ -220,9 +220,11 @@ namespace CollaborationChatPreview
         {
             if (Data.HasWorktree)
             {
-                string shortBranch = Data.WorktreeBranch.StartsWith("relaypane/", StringComparison.Ordinal)
-                    ? Data.WorktreeBranch.Substring("relaypane/".Length)
-                    : Data.WorktreeBranch;
+                string shortBranch = Data.WorktreeBranch.StartsWith("baton/", StringComparison.Ordinal)
+                    ? Data.WorktreeBranch.Substring("baton/".Length)
+                    : Data.WorktreeBranch.StartsWith("relaypane/", StringComparison.Ordinal)
+                        ? Data.WorktreeBranch.Substring("relaypane/".Length)
+                        : Data.WorktreeBranch;
                 worktreeCaption.Text = "🌿 " + shortBranch;
                 WorktreeButton.SetResourceReference(Control.ForegroundProperty, "CompleteBrush");
                 WorktreeButton.ToolTip = "已开启 Git Worktree 独立分支隔离\n分支: " + Data.WorktreeBranch

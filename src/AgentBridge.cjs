@@ -52,8 +52,8 @@ const TOOL_KIND_NAMES = {
 
 const REMOTE_MCP_INLINE = [
     'const http=require("node:http"),rl=require("node:readline");',
-    'const port=Number(process.env.RELAYPANE_MCP_PORT),token=process.env.RELAYPANE_MCP_TOKEN,room=process.env.RELAYPANE_MCP_ROOM,source=process.env.RELAYPANE_MCP_AGENT;',
-    'const tools=JSON.parse(process.env.RELAYPANE_MCP_TOOLS||"[]");',
+    'const port=Number(process.env.BATON_MCP_PORT||process.env.RELAYPANE_MCP_PORT),token=process.env.BATON_MCP_TOKEN||process.env.RELAYPANE_MCP_TOKEN,room=process.env.BATON_MCP_ROOM||process.env.RELAYPANE_MCP_ROOM,source=process.env.BATON_MCP_AGENT||process.env.RELAYPANE_MCP_AGENT;',
+    'const tools=JSON.parse(process.env.BATON_MCP_TOOLS||process.env.RELAYPANE_MCP_TOOLS||"[]");',
     'const out=m=>process.stdout.write(JSON.stringify({jsonrpc:"2.0",...m})+"\\n");',
     'const call=p=>new Promise((res,rej)=>{const b=JSON.stringify(p);const req=http.request({hostname:"127.0.0.1",port,path:"/call",method:"POST",timeout:1245000,headers:{authorization:"Bearer "+token,"content-type":"application/json","content-length":Buffer.byteLength(b)}},r=>{if(r.statusCode!==200){r.resume();return rej(new Error("HTTP "+r.statusCode));}let d="";r.setEncoding("utf8");r.on("data",c=>d+=c);r.once("error",rej);r.once("end",()=>{try{res(JSON.parse(d));}catch(e){rej(e);}});});req.once("timeout",()=>req.destroy(new Error("MCP timeout")));req.once("error",rej);req.end(b);});',
     'rl.createInterface({input:process.stdin,crlfDelay:Infinity}).on("line",async l=>{let m;try{m=JSON.parse(l.replace(/^\\ufeff/,""));}catch{return;}if(m?.id==null)return;try{let r;if(m.method==="initialize"){const k=["2024-11-05","2025-03-26","2025-06-18","2025-11-25"];r={protocolVersion:k.includes(m.params?.protocolVersion)?m.params.protocolVersion:k.at(-1),capabilities:{tools:{}},serverInfo:{name:"local-collaboration",version:"2.0.0"}};}else if(m.method==="ping")r={};else if(m.method==="tools/list")r={tools};else if(m.method==="tools/call")r=await call({room,source,name:m.params?.name,args:m.params?.arguments});else{out({id:m.id,error:{code:-32601,message:"Unsupported MCP method"}});return;}out({id:m.id,result:r});}catch(e){out({id:m.id,result:{isError:true,content:[{type:"text",text:String(e?.message||e)}]}});}});'
@@ -70,15 +70,19 @@ function normalizeApprovalMode(value) {
     return 'manual';
 }
 
-function validateSshConfig(ssh) {
+function validateSshConfig(ssh, options = {}) {
     if (!ssh || typeof ssh !== 'object') throw new Error('未配置 SSH / WSL 连接信息。');
     const host = typeof ssh.host === 'string' ? ssh.host.trim() : '';
     const directory = typeof ssh.directory === 'string' ? ssh.directory.trim() : '';
     const portRaw = ssh.port == null ? '' : String(ssh.port).trim();
     if (!host || host.startsWith('-') || /[\s\r\n\u0000"'`$;&|<>]/.test(host))
         throw new Error('SSH 主机名无效（请填写主机地址或 ~/.ssh/config 中的 Host 别名）。');
-    if (!directory || !directory.startsWith('/') || /[\r\n\u0000]/.test(directory))
+    if (directory) {
+        if (!directory.startsWith('/') || /[\r\n\u0000]/.test(directory))
+            throw new Error('SSH / WSL 远端项目目录必须是完整 Linux 绝对路径（以 / 开头）。');
+    } else if (!options.allowEmptyDirectory) {
         throw new Error('SSH / WSL 远端项目目录必须是完整 Linux 绝对路径（以 / 开头）。');
+    }
     let port = null;
     if (portRaw) {
         if (!/^\d{1,5}$/.test(portRaw) || Number(portRaw) < 1 || Number(portRaw) > 65535)
@@ -88,18 +92,226 @@ function validateSshConfig(ssh) {
     return { host, port, directory };
 }
 
+function stripSshComment(line) {
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"') inQuotes = !inQuotes;
+        else if (ch === '#' && !inQuotes) return line.slice(0, i);
+    }
+    return line;
+}
+
+function splitSshTokens(value) {
+    const tokens = [];
+    let i = 0;
+    while (i < value.length) {
+        while (i < value.length && /\s/.test(value[i])) i++;
+        if (i >= value.length) break;
+        if (value[i] === '"') {
+            i++;
+            const start = i;
+            while (i < value.length && value[i] !== '"') i++;
+            tokens.push(value.slice(start, i));
+            if (i < value.length && value[i] === '"') i++;
+        } else {
+            const start = i;
+            while (i < value.length && !/\s/.test(value[i])) i++;
+            tokens.push(value.slice(start, i));
+        }
+    }
+    return tokens;
+}
+
+function unquoteSshValue(value) {
+    const trimmed = String(value || '').trim();
+    if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"'))
+        return trimmed.slice(1, -1).trim();
+    return trimmed;
+}
+
+function wildcardMatchHost(alias, pattern) {
+    if (pattern === '*') return true;
+    if (!pattern.includes('*') && !pattern.includes('?'))
+        return alias.toLowerCase() === pattern.toLowerCase();
+    const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+    return new RegExp(`^${escaped}$`, 'i').test(alias);
+}
+
+function matchesSshBlock(alias, patterns) {
+    let positive = false;
+    for (const pattern of patterns) {
+        if (!pattern) continue;
+        const negated = pattern.startsWith('!');
+        const body = negated ? pattern.slice(1) : pattern;
+        if (!body) continue;
+        if (wildcardMatchHost(alias, body)) {
+            if (negated) return false;
+            positive = true;
+        }
+    }
+    return positive;
+}
+
+function resolveSshBlocks(blocks) {
+    const aliases = [];
+    const seen = new Set();
+    const sourceByAlias = new Map();
+    for (const block of blocks) {
+        for (const pattern of block.patterns) {
+            if (!pattern || pattern.startsWith('!') || pattern.startsWith('-') || pattern.includes('*') || pattern.includes('?')) continue;
+            const key = pattern.toLowerCase();
+            if (!seen.has(key)) {
+                seen.add(key);
+                aliases.push(pattern);
+                sourceByAlias.set(key, block.sourcePath || '~/.ssh/config');
+            }
+        }
+    }
+    return aliases.map(alias => {
+        const entry = {
+            alias,
+            hostName: '',
+            user: '',
+            port: '',
+            identityFile: '',
+            proxyJump: '',
+            sourcePath: sourceByAlias.get(alias.toLowerCase()) || '~/.ssh/config'
+        };
+        for (const block of blocks) {
+            if (!matchesSshBlock(alias, block.patterns)) continue;
+            if (!entry.hostName && block.hostName) entry.hostName = block.hostName.replace(/%h/g, alias);
+            if (!entry.user && block.user) entry.user = block.user;
+            if (!entry.port && block.port) entry.port = block.port;
+            if (!entry.identityFile && block.identityFile) entry.identityFile = block.identityFile;
+            if (!entry.proxyJump && block.proxyJump) entry.proxyJump = block.proxyJump;
+        }
+        return entry;
+    });
+}
+
+function parseSshConfigLines(text, sourcePath, sshRootDir, blocks, visited, depth, env) {
+    let current = null;
+    let inMatch = false;
+    for (const rawLine of String(text || '').split(/\r?\n/)) {
+        const line = stripSshComment(rawLine).trim();
+        if (!line) continue;
+        const match = line.match(/^([^\s=]+)(?:\s*=\s*|\s+)(.*)$/);
+        if (!match) continue;
+        const key = match[1].toLowerCase();
+        const rawValue = match[2].trim();
+        if (!rawValue) continue;
+        if (key === 'include') {
+            if (sshRootDir && depth < 8) {
+                const homeDir = env.USERPROFILE || env.HOME || '';
+                for (const token of splitSshTokens(rawValue)) {
+                    let target = unquoteSshValue(token);
+                    if (!target) continue;
+                    if ((target.startsWith('~/') || target.startsWith('~\\')) && homeDir)
+                        target = path.join(homeDir, target.slice(2));
+                    else if (!path.isAbsolute(target))
+                        target = path.join(sshRootDir, target);
+                    if (target.includes('*') || target.includes('?')) {
+                        const dir = path.dirname(target);
+                        const base = path.basename(target);
+                        try {
+                            if (fs.existsSync(dir)) {
+                                for (const name of fs.readdirSync(dir).sort()) {
+                                    if (wildcardMatchHost(name, base)) {
+                                        const candidate = path.join(dir, name);
+                                        if (isFile(candidate)) parseSshConfigFile(candidate, sshRootDir, blocks, visited, depth + 1, env);
+                                    }
+                                }
+                            }
+                        } catch {}
+                    } else if (isFile(target)) {
+                        parseSshConfigFile(target, sshRootDir, blocks, visited, depth + 1, env);
+                    }
+                }
+            }
+            continue;
+        }
+        if (key === 'host') {
+            inMatch = false;
+            const patterns = splitSshTokens(rawValue);
+            current = patterns.length ? { patterns, sourcePath } : null;
+            if (current) blocks.push(current);
+            continue;
+        }
+        if (key === 'match') {
+            inMatch = true;
+            current = null;
+            continue;
+        }
+        if (inMatch || !current) continue;
+        const cleanValue = unquoteSshValue(rawValue);
+        if (!cleanValue) continue;
+        if (key === 'hostname' && !current.hostName) current.hostName = cleanValue;
+        else if (key === 'user' && !current.user) current.user = cleanValue;
+        else if (key === 'port' && !current.port) current.port = cleanValue;
+        else if (key === 'identityfile' && !current.identityFile) current.identityFile = cleanValue;
+        else if (key === 'proxyjump' && !current.proxyJump) current.proxyJump = cleanValue;
+    }
+}
+
+function parseSshConfigFile(filePath, sshRootDir, blocks, visited, depth, env) {
+    if (!filePath || depth > 8) return;
+    const full = path.resolve(filePath);
+    const key = process.platform === 'win32' ? full.toLowerCase() : full;
+    if (visited.has(key) || !isFile(full)) return;
+    visited.add(key);
+    try {
+        const text = fs.readFileSync(full, 'utf8');
+        parseSshConfigLines(text, full, sshRootDir || path.dirname(full), blocks, visited, depth, env);
+    } catch {}
+}
+
+function parseSshConfigText(text, sourcePath = '~/.ssh/config') {
+    const blocks = [];
+    parseSshConfigLines(text, sourcePath, null, blocks, new Set(), 0, process.env);
+    return resolveSshBlocks(blocks);
+}
+
+function discoverSshConfigHosts(configPaths = null, env = process.env) {
+    const blocks = [];
+    const visited = new Set();
+    const homeDir = env.USERPROFILE || env.HOME || '';
+    const defaults = [];
+    if (homeDir) defaults.push(path.join(homeDir, '.ssh', 'config'));
+    if (env.ProgramData) defaults.push(path.join(env.ProgramData, 'ssh', 'ssh_config'));
+    const targets = Array.isArray(configPaths) ? configPaths : (typeof configPaths === 'string' ? [configPaths] : defaults);
+    for (const filePath of targets) {
+        if (filePath) parseSshConfigFile(filePath, path.dirname(path.resolve(filePath)), blocks, visited, 0, env);
+    }
+    return resolveSshBlocks(blocks);
+}
+
 function sshPath(env = process.env) {
-    return installedPath('ssh.exe', [
+    if (process.platform === 'win32') {
+        return installedPath('ssh.exe', [
+            env.COLLAB_SSH,
+            path.join(env.SystemRoot || 'C:\\Windows', 'System32', 'OpenSSH', 'ssh.exe')
+        ], env);
+    }
+    return installedPath('ssh', [
         env.COLLAB_SSH,
-        path.join(env.SystemRoot || 'C:\\Windows', 'System32', 'OpenSSH', 'ssh.exe')
+        '/usr/bin/ssh',
+        '/usr/local/bin/ssh'
     ], env);
 }
 
 function gitPath(env = process.env) {
-    return installedPath('git.exe', [
+    if (process.platform === 'win32') {
+        return installedPath('git.exe', [
+            env.COLLAB_GIT,
+            'C:\\Program Files\\Git\\cmd\\git.exe',
+            'C:\\Program Files\\Git\\bin\\git.exe'
+        ], env);
+    }
+    return installedPath('git', [
         env.COLLAB_GIT,
-        'C:\\Program Files\\Git\\cmd\\git.exe',
-        'C:\\Program Files\\Git\\bin\\git.exe'
+        '/usr/bin/git',
+        '/usr/local/bin/git'
     ], env);
 }
 
@@ -142,7 +354,7 @@ function runGit(baseDir, gitArgs, sshConfig = null, env = process.env) {
         return runProcess(sshExe, args, { env });
     }
     const gitExe = gitPath(env);
-    if (!gitExe) return Promise.reject(new Error('本机未检测到 git.exe，无法使用 Git Worktree。'));
+    if (!gitExe) return Promise.reject(new Error('本机未检测到 git，无法使用 Git Worktree。'));
     return runProcess(gitExe, ['-C', baseDir, ...gitArgs], { env });
 }
 
@@ -162,13 +374,13 @@ async function worktreeCreate(baseDir, paneId, agent, sshConfig = null, env = pr
     }
     const suffix = randomBytes(2).toString('hex');
     const slug = sanitizeSlug(`${agent}-${paneId}`);
-    const branch = `relaypane/${slug}-${suffix}`;
+    const branch = `baton/${slug}-${suffix}`;
     let worktreeDir;
     if (sshConfig) {
         const cleanRoot = repoRoot.replace(/\/+$/, '');
         const parent = path.posix.dirname(cleanRoot);
         const repoName = path.posix.basename(cleanRoot) || 'repo';
-        const container = path.posix.join(parent, '.relaypane-worktrees');
+        const container = path.posix.join(parent, '.baton-worktrees');
         worktreeDir = path.posix.join(container, `${repoName}-${slug}-${suffix}`);
         const sshExe = sshPath(env);
         const ssh = validateSshConfig({ ...sshConfig, directory: repoRoot });
@@ -180,7 +392,7 @@ async function worktreeCreate(baseDir, paneId, agent, sshConfig = null, env = pr
         const cleanRoot = repoRoot.replace(/[\\/]+$/, '');
         const parent = path.dirname(cleanRoot);
         const repoName = path.basename(cleanRoot) || 'repo';
-        const container = path.join(parent, '.relaypane-worktrees');
+        const container = path.join(parent, '.baton-worktrees');
         fs.mkdirSync(container, { recursive: true });
         worktreeDir = path.join(container, `${repoName}-${slug}-${suffix}`);
     }
@@ -227,9 +439,9 @@ async function worktreeMerge(baseDir, worktreePath, branch, sshConfig = null, en
         const addRes = await runGit(worktreePath, ['add', '-A'], sshConfig, env);
         if (addRes.code !== 0) throw new Error(`暂存 Worktree 变更失败：${safeError(addRes.stderr)}`);
         const commitRes = await runGit(worktreePath, [
-            '-c', 'user.name=RelayPane',
-            '-c', 'user.email=relaypane@local',
-            'commit', '-m', `RelayPane worktree merge (${branch})`
+            '-c', 'user.name=Baton',
+            '-c', 'user.email=baton@local',
+            'commit', '-m', `Baton worktree merge (${branch})`
         ], sshConfig, env);
         if (commitRes.code !== 0) throw new Error(`提交 Worktree 变更失败：${safeError(commitRes.stderr || commitRes.stdout)}`);
     }
@@ -901,11 +1113,11 @@ function buildSshRecipe(pane, workspace, mcp, env) {
         if (broker?.port && broker?.token) {
             args.push('-R', `127.0.0.1:${broker.port}:127.0.0.1:${broker.port}`);
             exports.push(
-                `export RELAYPANE_MCP_PORT=${posixQuote(String(broker.port))}`,
-                `export RELAYPANE_MCP_TOKEN=${posixQuote(broker.token)}`,
-                `export RELAYPANE_MCP_ROOM=${posixQuote(mcp.room)}`,
-                `export RELAYPANE_MCP_AGENT=${posixQuote(mcp.source)}`,
-                `export RELAYPANE_MCP_TOOLS=${posixQuote(JSON.stringify(TOOL_LIST))}`
+                `export BATON_MCP_PORT=${posixQuote(String(broker.port))}`,
+                `export BATON_MCP_TOKEN=${posixQuote(broker.token)}`,
+                `export BATON_MCP_ROOM=${posixQuote(mcp.room)}`,
+                `export BATON_MCP_AGENT=${posixQuote(mcp.source)}`,
+                `export BATON_MCP_TOOLS=${posixQuote(JSON.stringify(TOOL_LIST))}`
             );
             remoteMcpConfig = { name: 'local_collaboration', command: 'node', args: ['-e', REMOTE_MCP_INLINE], env: [] };
         }
@@ -978,13 +1190,16 @@ function recipe(paneOrAgent, workspace, mcp) {
 function testSshConnection(sshRaw, env = process.env) {
     return new Promise(resolve => {
         let ssh;
-        try { ssh = validateSshConfig(sshRaw); }
+        try { ssh = validateSshConfig(sshRaw, { allowEmptyDirectory: true }); }
         catch (error) { resolve({ ok: false, text: safeError(error) }); return; }
         const sshExe = sshPath(env);
-        if (!sshExe) { resolve({ ok: false, text: '找不到本机 OpenSSH 客户端（ssh.exe）。' }); return; }
+        if (!sshExe) { resolve({ ok: false, text: '找不到本机 OpenSSH 客户端（ssh）。' }); return; }
 
         const checkScript = [
-            `if [ -d ${posixQuote(ssh.directory)} ]; then echo "DIR_OK"; else echo "DIR_MISSING"; fi`,
+            'printf "HOME_DIR:%s\\n" "$HOME"',
+            ssh.directory
+                ? `if [ -d ${posixQuote(ssh.directory)} ]; then echo "DIR_OK"; else echo "DIR_MISSING"; fi`
+                : 'echo "DIR_AUTO"',
             'for c in codex agy dsh codebuddy node git; do if command -v "$c" >/dev/null 2>&1; then echo "BIN:$c"; fi; done'
         ].join('; ');
         const args = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'StrictHostKeyChecking=accept-new'];
@@ -1008,14 +1223,25 @@ function testSshConnection(sshRaw, env = process.env) {
                 return;
             }
             const lines = out.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+            const homeLine = lines.find(l => l.startsWith('HOME_DIR:'));
+            const detectedDirectory = homeLine ? homeLine.slice('HOME_DIR:'.length).trim() : '';
             const dirOk = lines.includes('DIR_OK');
+            const dirAuto = lines.includes('DIR_AUTO');
             const bins = lines.filter(l => l.startsWith('BIN:')).map(l => l.slice(4));
             const binSummary = bins.length ? `已检测到命令：${bins.join('、')}` : '未在远端 PATH 中检测到 codex / agy / dsh / codebuddy / node / git';
-            if (!dirOk) {
-                resolve({ ok: false, text: `SSH 已连上 ${ssh.host}，但远端目录不存在：${ssh.directory}\n${binSummary}` });
+            if (dirAuto) {
+                resolve({
+                    ok: true,
+                    detectedDirectory,
+                    text: `SSH 已连接 ${ssh.host}${detectedDirectory ? `，已自动探测远端主目录：${detectedDirectory}` : ''}。\n${binSummary}`
+                });
                 return;
             }
-            resolve({ ok: true, text: `SSH 已连接 ${ssh.host}，远端目录有效。\n${binSummary}` });
+            if (!dirOk) {
+                resolve({ ok: false, detectedDirectory, text: `SSH 已连上 ${ssh.host}，但远端目录不存在：${ssh.directory}\n${binSummary}` });
+                return;
+            }
+            resolve({ ok: true, detectedDirectory, text: `SSH 已连接 ${ssh.host}，远端目录有效。\n${binSummary}` });
         });
     });
 }
@@ -1114,7 +1340,7 @@ class AgentSession {
     }
 
     async openCodex(oldSessionId) {
-        await this.peer.call('initialize', { clientInfo: { name: 'relaypane-custom', version: '2.0.0' }, capabilities: { experimentalApi: true } });
+        await this.peer.call('initialize', { clientInfo: { name: 'baton', version: '2.0.0' }, capabilities: { experimentalApi: true } });
         this.peer.notify('initialized', {});
         const instructions = this.reviewerMode
             ? 'You are a strict, read-only security approval reviewer. Never run commands or edit files. Reply ONLY with valid JSON: {"allow": true/false, "reason": "concise Chinese explanation"}.'
@@ -1126,7 +1352,7 @@ class AgentSession {
         };
         const result = oldSessionId
             ? await this.peer.call('thread/resume', { ...opts, threadId: oldSessionId, excludeTurns: true })
-            : await this.peer.call('thread/start', { ...opts, serviceName: 'relaypane-custom' });
+            : await this.peer.call('thread/start', { ...opts, serviceName: 'baton' });
         this.codexDefaults = result;
         return result.thread?.id;
     }
@@ -1173,8 +1399,8 @@ class AgentSession {
             for (const item of items) {
                 const cwd = typeof item?.cwd === 'string' ? item.cwd.trim() : '';
                 if (!cwd) continue;
-                if (/[\\/](?:RelayPaneCustom|CollaborationChatPreview)[\\/]workspaces[\\/]/i.test(cwd) ||
-                    /[\\/]\.relaypane-worktrees[\\/]/i.test(cwd)) continue;
+                if (/[\\/](?:Baton|RelayPaneCustom|CollaborationChatPreview)[\\/]workspaces[\\/]/i.test(cwd) ||
+                    /[\\/]\.(?:baton|relaypane)-worktrees[\\/]/i.test(cwd)) continue;
                 const ts = Number(item.updatedAt ?? item.updated_at ?? 0) || 0;
                 const key = this.definition.remote ? cwd : cwd.toLowerCase();
                 const prev = seen.get(key);
@@ -1199,7 +1425,7 @@ class AgentSession {
 
     async openAcp(oldSessionId) {
         const capabilities = await this.peer.call('initialize', { protocolVersion: 1, clientCapabilities: {},
-            clientInfo: { name: 'relaypane-custom', version: '2.0.0' } });
+            clientInfo: { name: 'baton', version: '2.0.0' } });
         const mcpEntry = this.reviewerMode ? null : (this.definition.remote ? this.definition.remoteMcp : this.mcp);
         const mcpServers = mcpEntry ? [{ name: mcpEntry.name, command: mcpEntry.command, args: mcpEntry.args, env: mcpEntry.env || [] }] : [];
         const params = { cwd: this.effectiveDirectory(), mcpServers };
@@ -2745,6 +2971,9 @@ function runHost(endpoint) {
             else if (packet.type === 'testSsh') {
                 void testSshConnection(packet.ssh).then(result => emit({ type: 'sshTestResult', run: packet.id, ...result }));
             }
+            else if (packet.type === 'listSshHosts') {
+                emit({ type: 'sshHostsResult', run: packet.id, hosts: discoverSshConfigHosts() });
+            }
             else if (packet.type === 'detectAgents') detectInstallations(emit, packet.id);
             else if (packet.type === 'agentSettings') host.agentSettings(packet);
             else if (packet.type === 'approvalDecision') host.approvalDecision(packet.id, packet.allow);
@@ -2790,6 +3019,8 @@ module.exports = {
     formatCodexQuota,
     formatAcpQuota,
     validateSshConfig,
+    parseSshConfigText,
+    discoverSshConfigHosts,
     posixQuote,
     normalizeApprovalMode,
     parseReviewDecision,

@@ -1,5 +1,6 @@
 # Build outputs & downloaded NuGet cache
 bin/
+build/
 dist/
 obj/
 *.exe
@@ -8,6 +9,7 @@ obj/
 *.zip
 
 # Local runtime & temporary worktrees
+.baton-worktrees/
 .relaypane-worktrees/
 *.log
 *.tmp
