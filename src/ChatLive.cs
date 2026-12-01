@@ -24,6 +24,7 @@ namespace CollaborationChatPreview
         private Button sshButton;
         private Button policyButton;
         private string connectionRun;
+        private int activeAsyncJobsCount;
 
         private sealed class ConnectionResult
         {
@@ -236,7 +237,8 @@ namespace CollaborationChatPreview
 
             var relevant = (pane.Messages ?? new List<ChatMessage>())
                 .Where(m => m != null && !string.IsNullOrWhiteSpace(m.Text)
-                    && m.Speaker != "协作工具" && m.Speaker != "连接状态" && m.Speaker != "审批记录" && m.Speaker != "主 Agent 审批")
+                    && m.Speaker != "协作工具" && m.Speaker != "协作工具 · 自动唤醒"
+                    && m.Speaker != "连接状态" && m.Speaker != "审批记录" && m.Speaker != "主 Agent 审批")
                 .ToList();
             int start = Math.Max(0, relevant.Count - 8);
             int budget = 3400;
@@ -700,6 +702,9 @@ namespace CollaborationChatPreview
             CollaborationExchange recent = LastExchange(paneId);
             string state = recent == null ? null : recent.Status;
             if (liveTurns.ContainsKey(paneId) || state == "sending" || state == "running") pane.SetActivity("运行中", "TransferBrush");
+            else if (pane.Data.IsMain && activeAsyncJobsCount > 0)
+                pane.SetActivity("💤 休眠等 " + activeAsyncJobsCount + " 副", "TransferBrush",
+                    "主控当前处于零额度休眠状态，等待 " + activeAsyncJobsCount + " 个后台异步副 Agent 完工后由宿主自动唤醒（零轮询开销）");
             else if (pendingConnections.Contains(paneId)) pane.SetActivity("检测中", "TransferBrush");
             else if (connectionResults.ContainsKey(paneId))
             {
@@ -1311,6 +1316,17 @@ namespace CollaborationChatPreview
                 return;
             }
             if (type == "link") { ReceiveLink(paneId, run, Read(packet, "phase"), text); return; }
+            if (type == "asyncJobs")
+            {
+                activeAsyncJobsCount = ReadInt(packet, "runningCount");
+                if (MainPane != null && !liveTurns.ContainsKey(MainPane.Id))
+                {
+                    UpdateActivity(MainPane.Id);
+                    if (activeAsyncJobsCount > 0)
+                        SetStatus("💤 主控零额度休眠中 · 等待 " + activeAsyncJobsCount + " 个后台副 Agent 完工后自动唤醒");
+                }
+                return;
+            }
             object remaining;
             if (packet.TryGetValue("remaining", out remaining) && remaining is int)
             {
@@ -1351,13 +1367,25 @@ namespace CollaborationChatPreview
                 connectionResults.Remove(paneId);
                 UpdateConnectButton();
                 pane.SetBusy(true);
-                pane.SetActivity("连接中", "TransferBrush");
-                pane.StartRunStatus(source == null ? "连接并准备中…" : "收到主控派发，准备中…");
+                bool isSystemWake = ReadFlag(packet, "systemWake");
+                pane.SetActivity(isSystemWake ? "自动唤醒" : "连接中", "TransferBrush");
+                pane.StartRunStatus(isSystemWake
+                    ? "后台副 Agent 已有进展，正在自动唤醒主控…"
+                    : (source == null ? "连接并准备中…" : "收到主控派发，准备中…"));
                 if (!ReadFlag(packet, "queued"))
                 {
-                    PaneView mainView = FindPaneById(MainPane.Id);
-                    string speaker = source == null ? null : (mainView == null ? "主控" : mainView.Name) + " → " + pane.Name;
-                    Append(pane, text, speaker, true);
+                    if (isSystemWake)
+                    {
+                        string wakeNotice = Read(packet, "displaySummary") ?? "后台异步副 Agent 任务已完成，已自动唤醒主控继续审阅。";
+                        Append(pane, wakeNotice, "协作工具 · 自动唤醒", false);
+                        SetStatus(wakeNotice);
+                    }
+                    else
+                    {
+                        PaneView mainView = FindPaneById(MainPane.Id);
+                        string speaker = source == null ? null : (mainView == null ? "主控" : mainView.Name) + " → " + pane.Name;
+                        Append(pane, text, speaker, true);
+                    }
                 }
                 return;
             }
@@ -1411,15 +1439,25 @@ namespace CollaborationChatPreview
                 pane.FinishStream(text, success, Read(packet, "progress"));
                 pane.SetBusy(pendingFollowups.Contains(paneId));
                 pane.FinishRunStatus(success, cancelled, success ? null : text);
-                if (success) pane.SetActivity(pendingFollowups.Contains(paneId) ? "等待续发" : "已回复",
-                    pendingFollowups.Contains(paneId) ? "TransferBrush" : "CompleteBrush");
+                if (success)
+                {
+                    if (pane.Data.IsMain && activeAsyncJobsCount > 0 && !pendingFollowups.Contains(paneId))
+                        pane.SetActivity("💤 休眠等 " + activeAsyncJobsCount + " 副", "TransferBrush",
+                            "主控当前处于零额度休眠状态，等待 " + activeAsyncJobsCount + " 个后台异步副 Agent 完工后由宿主自动唤醒（零轮询开销）");
+                    else
+                        pane.SetActivity(pendingFollowups.Contains(paneId) ? "等待续发" : "已回复",
+                            pendingFollowups.Contains(paneId) ? "TransferBrush" : "CompleteBrush");
+                }
                 else
                 {
                     pane.SetActivity(cancelled ? "已停止" : "失败", "AttentionBrush");
                     Append(pane, text, "连接状态", false);
                 }
-                SetStatus(liveTurns.Count != 0 ? "Agent 正在并发处理请求" :
-                    pendingFollowups.Count != 0 ? "追加消息等待续发" : success ? "回复已完成" : text);
+                SetStatus(liveTurns.Count != 0
+                    ? (activeAsyncJobsCount > 0 && !liveTurns.ContainsKey(MainPane.Id)
+                        ? "💤 主控零额度休眠中 · 等待 " + activeAsyncJobsCount + " 个后台副 Agent 完工后自动唤醒"
+                        : "Agent 正在并发处理请求")
+                    : pendingFollowups.Count != 0 ? "追加消息等待续发" : success ? "回复已完成" : text);
                 Persist();
             }
         }
@@ -1690,6 +1728,7 @@ namespace CollaborationChatPreview
             }
             liveTurns.Clear();
             pendingFollowups.Clear();
+            activeAsyncJobsCount = 0;
             UpdateConnectButton();
             SetStatus("本机 Agent 连接已中断" + suffix);
             Persist();

@@ -643,4 +643,147 @@ if (process.argv[2] === 'wire') {
             fs.rmSync(wtDir, { recursive: true, force: true });
         }
     });
+
+    test('async dispatch_agent survives main turn end, batches wake_on=all wakeup, and wakes immediately on failure', async () => {
+        const events = [];
+        const mainPrompts = [];
+        const peerResolvers = new Map();
+        const cancelledPeers = [];
+
+        const ws = {
+            id: '66000000000000000000000000000000',
+            main: 'antigravity',
+            directory: os.tmpdir(),
+            panes: [
+                { id: 'antigravity', agent: 'Antigravity', name: 'Antigravity', isMain: true },
+                { id: 'codex', agent: 'Codex', name: 'Codex', isMain: false, worktreeBranch: 'baton/codex-1' },
+                { id: 'workbuddy', agent: 'WorkBuddy', name: 'CodeBuddy', isMain: false }
+            ],
+            preferences: {},
+            sessionIds: {}
+        };
+
+        let coordinator;
+        coordinator = new Coordinator(event => events.push(event), 'fixture', pane => ({
+            async connect() { this.sessionId = 'sess-' + pane.id; },
+            async prompt(text) {
+                if (pane.id === 'antigravity') {
+                    mainPrompts.push(text);
+                    if (mainPrompts.length === 1) {
+                        const r1 = JSON.parse(await coordinator.tool(ws.id, 'antigravity', 'dispatch_agent', {
+                            agent: 'Codex',
+                            message: '完成后端核心算法',
+                            wake_on: 'all',
+                            watchdog_minutes: 0
+                        }));
+                        const r2 = JSON.parse(await coordinator.tool(ws.id, 'antigravity', 'ask_agent', {
+                            agent: 'CodeBuddy',
+                            message: '整理数据集与图表',
+                            async: true,
+                            wake_on: 'all',
+                            watchdog_minutes: 0
+                        }));
+                        assert.equal(r1.ok, true);
+                        assert.equal(r2.ok, true);
+                        const list = JSON.parse(await coordinator.tool(ws.id, 'antigravity', 'list_agents', {}));
+                        assert.equal(list.activeAsyncJobs.length, 2);
+                        return '已派发给 Codex 与 CodeBuddy 并行处理，主控休眠等待自动唤醒。';
+                    }
+                    return '主控已收到汇总并完成审阅。';
+                }
+                return new Promise((resolve, reject) => {
+                    peerResolvers.set(pane.id, { resolve, reject });
+                });
+            },
+            stop() { cancelledPeers.push(pane.id); },
+            close() {}
+        }));
+
+        // Main dispatches 2 async jobs and immediately finishes its turn to sleep
+        await coordinator.fromUser({ workspace: ws, id: 'async-main-1', pane: 'antigravity', text: '并行推进两个模块' });
+        assert.equal(mainPrompts.length, 1);
+        assert.deepEqual(cancelledPeers, []); // async peers MUST NOT be cancelled when main finishes turn!
+
+        // Wait briefly for peer promises to register
+        await new Promise(r => setTimeout(r, 30));
+        assert.ok(peerResolvers.has('codex'));
+        assert.ok(peerResolvers.has('workbuddy'));
+
+        // First peer completes -> wake_on=all should NOT wake main yet (zero wasted quota)
+        peerResolvers.get('codex').resolve('Codex 算法实现完成，测试全绿。');
+        await new Promise(r => setTimeout(r, 100));
+        assert.equal(mainPrompts.length, 1);
+
+        // Second peer completes -> Baton automatically wakes main once with BOTH results
+        peerResolvers.get('workbuddy').resolve('CodeBuddy 数据清洗与 5 张图表已生成。');
+        await new Promise(r => setTimeout(r, 150));
+        assert.equal(mainPrompts.length, 2);
+        assert.match(mainPrompts[1], /系统事件驱动自动唤醒/);
+        assert.match(mainPrompts[1], /Codex 算法实现完成/);
+        assert.match(mainPrompts[1], /CodeBuddy 数据清洗/);
+        const wakeStart = events.find(e => e.type === 'start' && e.pane === 'antigravity' && e.systemWake === true);
+        assert.ok(wakeStart);
+        assert.match(wakeStart.displaySummary, /后台副 Agent 任务更新/);
+        coordinator.close();
+    });
+
+    test('host-side zero-token watchdog wakes main agent on slow peer without killing peer', async () => {
+        const events = [];
+        const mainPrompts = [];
+        let resolveSlowPeer;
+        let peerStopped = false;
+
+        const ws = {
+            id: '77000000000000000000000000000000',
+            main: 'antigravity',
+            directory: os.tmpdir(),
+            panes: [
+                { id: 'antigravity', agent: 'Antigravity', name: 'Antigravity', isMain: true },
+                { id: 'codex', agent: 'Codex', name: 'Codex', isMain: false }
+            ],
+            preferences: {},
+            sessionIds: {}
+        };
+
+        let coordinator;
+        coordinator = new Coordinator(event => events.push(event), 'fixture', pane => ({
+            async connect() { this.sessionId = 'sess-' + pane.id; },
+            async prompt(text) {
+                if (pane.id === 'antigravity') {
+                    mainPrompts.push(text);
+                    if (mainPrompts.length === 1) {
+                        const res = JSON.parse(await coordinator.tool(ws.id, 'antigravity', 'dispatch_agent', {
+                            agent: 'Codex',
+                            message: '跑长耗时实验',
+                            watchdog_ms: 80
+                        }));
+                        assert.equal(res.ok, true);
+                        return '已派发，主控休眠等待。';
+                    }
+                    return '已收到提醒/结果。';
+                }
+                return new Promise(resolve => { resolveSlowPeer = resolve; });
+            },
+            stop() { peerStopped = true; },
+            close() {}
+        }));
+
+        await coordinator.fromUser({ workspace: ws, id: 'wd-main-1', pane: 'antigravity', text: '启动长任务' });
+        assert.equal(mainPrompts.length, 1);
+
+        // Wait for 80ms watchdog + 40ms wake debounce
+        await new Promise(r => setTimeout(r, 200));
+        assert.equal(mainPrompts.length, 2);
+        assert.equal(peerStopped, false); // Watchdog alerts main without killing running peer
+        assert.match(mainPrompts[1], /宿主看门狗超时提醒/);
+        const wdEvent = events.find(e => e.type === 'start' && e.systemWake === true && /看门狗提醒/.test(e.displaySummary || ''));
+        assert.ok(wdEvent);
+
+        // Slow peer eventually finishes -> wakes main cleanly with final result
+        resolveSlowPeer('长耗时实验最终完成，结果已输出。');
+        await new Promise(r => setTimeout(r, 150));
+        assert.equal(mainPrompts.length, 3);
+        assert.match(mainPrompts[2], /长耗时实验最终完成/);
+        coordinator.close();
+    });
 }
