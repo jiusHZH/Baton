@@ -21,6 +21,7 @@ namespace CollaborationChatPreview
         private LiveBridge bridge;
         private Button connectButton;
         private Button refreshQuotaButton;
+        private Button projectButton;
         private Button sshButton;
         private Button policyButton;
         private string connectionRun;
@@ -36,7 +37,8 @@ namespace CollaborationChatPreview
         private void InitializeLive()
         {
             bridge = new LiveBridge(Dispatcher, BridgeEvent);
-            Element<Button>("ProjectButton").Click += (sender, args) => ShowProjectMenu();
+            projectButton = Element<Button>("ProjectButton");
+            projectButton.Click += (sender, args) => ShowProjectMenu();
             sshButton = Element<Button>("SshButton");
             sshButton.Click += (sender, args) => OpenSshConfigDialog();
             policyButton = Element<Button>("PolicyButton");
@@ -58,11 +60,33 @@ namespace CollaborationChatPreview
             return state.Orchestrator;
         }
 
+        private void UpdateProjectButton()
+        {
+            if (projectButton == null || workspace == null) return;
+            string name = null;
+            string pathTip = null;
+            if (!string.IsNullOrWhiteSpace(workspace.ProjectDirectory))
+            {
+                name = ProjectFolderName(workspace.ProjectDirectory);
+                pathTip = "当前本机项目：" + workspace.ProjectDirectory;
+            }
+            else if (workspace.Ssh != null && workspace.Ssh.IsConfigured && !string.IsNullOrWhiteSpace(workspace.Ssh.Directory))
+            {
+                name = ProjectFolderName(workspace.Ssh.Directory);
+                pathTip = "当前远端项目：" + workspace.Ssh.Host + ":" + workspace.Ssh.Directory;
+            }
+            if (!string.IsNullOrWhiteSpace(name) && name.Length > 16) name = name.Substring(0, 15) + "…";
+            projectButton.Content = UiIcons.Label("folder", string.IsNullOrWhiteSpace(name) ? "项目" : name, 13,
+                string.IsNullOrWhiteSpace(name) ? null : "TransferBrush", true);
+            projectButton.ToolTip = (pathTip ?? "尚未指定项目目录（默认使用临时对话空间）") + "\n点击切换本机目录或自动发现的常用项目";
+        }
+
         private void UpdatePolicyButton()
         {
             if (policyButton == null) return;
             OrchestratorPolicy policy = EffectivePolicy();
-            policyButton.Content = policy.AutoSpawnEnabled ? "🎯 兵种策略 · 自动" : "🎯 兵种策略 · 手动";
+            policyButton.Content = UiIcons.Label("sliders", policy.AutoSpawnEnabled ? "兵种策略 · 自动" : "兵种策略 · 手动", 13,
+                policy.AutoSpawnEnabled ? "TransferBrush" : null);
             var lines = new List<string>
             {
                 policy.AutoSpawnEnabled
@@ -107,7 +131,7 @@ namespace CollaborationChatPreview
             SshConfig ssh = EffectiveSsh();
             if (ssh != null && ssh.IsConfigured)
             {
-                sshButton.Content = "🌐 SSH · " + ssh.Host;
+                sshButton.Content = UiIcons.Label("globe", "SSH · " + ssh.Host, 13, "TransferBrush");
                 sshButton.ToolTip = "SSH / WSL 目标：" + ssh.Host +
                     (string.IsNullOrEmpty(ssh.Port) ? "" : ":" + ssh.Port) +
                     "\n远端目录：" + ssh.Directory + "\n点击修改、切换 ~/.ssh/config 主机或测试连接";
@@ -119,12 +143,12 @@ namespace CollaborationChatPreview
                 {
                     string preview = string.Join("、", discovered.Take(3).Select(h => h.Alias));
                     if (discovered.Count > 3) preview += " 等";
-                    sshButton.Content = "🌐 SSH / WSL (" + discovered.Count + ")";
+                    sshButton.Content = UiIcons.Label("globe", "SSH / WSL (" + discovered.Count + ")", 13);
                     sshButton.ToolTip = "已自动识别本机 ~/.ssh/config 中的 " + discovered.Count + " 个主机：" + preview + "\n点击一键选用或自定义 SSH / WSL 配置";
                 }
                 else
                 {
-                    sshButton.Content = "🌐 SSH / WSL";
+                    sshButton.Content = UiIcons.Label("globe", "SSH / WSL", 13);
                     sshButton.ToolTip = "配置 SSH / WSL 远程主机与项目路径";
                 }
             }
@@ -290,7 +314,9 @@ namespace CollaborationChatPreview
             {
                 if (!ok)
                 {
-                    SetStatus("创建 Worktree 失败 · " + (Read(payload, "text") ?? "未知错误"));
+                    string err = "创建 Worktree 失败 · " + (Read(payload, "text") ?? "未知错误");
+                    SetStatus(err);
+                    ShowToast(err, "error");
                     return;
                 }
                 pane.Data.WorktreeBaseDir = Read(payload, "baseDir") ?? baseDir;
@@ -582,18 +608,16 @@ namespace CollaborationChatPreview
                 if (string.IsNullOrWhiteSpace(entered) || !entered.StartsWith("/", StringComparison.Ordinal))
                 {
                     SetStatus("远端路径必须是以 / 开头的 Linux 绝对路径。");
+                    ShowToast("远端路径必须是以 / 开头的 Linux 绝对路径。", "warn");
                     return;
                 }
                 SetPaneDirectory(pane, entered);
             }
             else
             {
-                using (var picker = new Forms.FolderBrowserDialog { Description = "选择 " + pane.Name + " 使用的本机工作区目录", ShowNewFolderButton = false })
-                {
-                    string current = EffectiveDirectoryForPane(pane.Data);
-                    if (!string.IsNullOrWhiteSpace(current) && Directory.Exists(current)) picker.SelectedPath = current;
-                    if (picker.ShowDialog() == Forms.DialogResult.OK) SetPaneDirectory(pane, picker.SelectedPath);
-                }
+                string current = EffectiveDirectoryForPane(pane.Data);
+                string picked = NativeFolderPicker.PickFolder(this, "选择 " + pane.Name + " 使用的本机工作区目录", current);
+                if (!string.IsNullOrWhiteSpace(picked)) SetPaneDirectory(pane, picked);
             }
         }
 
@@ -703,7 +727,7 @@ namespace CollaborationChatPreview
             string state = recent == null ? null : recent.Status;
             if (liveTurns.ContainsKey(paneId) || state == "sending" || state == "running") pane.SetActivity("运行中", "TransferBrush");
             else if (pane.Data.IsMain && activeAsyncJobsCount > 0)
-                pane.SetActivity("💤 休眠等 " + activeAsyncJobsCount + " 副", "TransferBrush",
+                pane.SetActivity("休眠等 " + activeAsyncJobsCount + " 副", "TransferBrush",
                     "主控当前处于零额度休眠状态，等待 " + activeAsyncJobsCount + " 个后台异步副 Agent 完工后由宿主自动唤醒（零轮询开销）");
             else if (pendingConnections.Contains(paneId)) pane.SetActivity("检测中", "TransferBrush");
             else if (connectionResults.ContainsKey(paneId))
@@ -734,7 +758,11 @@ namespace CollaborationChatPreview
             bool allConnected = readyPanes.Count > 0 && connectedCount == readyPanes.Count && !anyConnecting;
             connectButton.IsEnabled = MainPane.Agent != AgentKind.None && !anyConnecting && liveTurns.Count == 0
                 && pendingFollowups.Count == 0 && pendingAgentSettings.Count == 0;
-            connectButton.Content = anyConnecting ? "⚡ 连接中…" : allConnected ? "✓ 已连接" : connectionResults.Count == 0 ? "⚡ 一键连接" : "⚡ 重新连接";
+            connectButton.Content = anyConnecting
+                ? UiIcons.Label("zap", "连接中…", 13, "TransferBrush")
+                : allConnected
+                    ? UiIcons.Label("check", "已连接", 13, "CompleteBrush")
+                    : UiIcons.Label("zap", connectionResults.Count == 0 ? "一键连接" : "重新连接", 13);
             connectButton.ToolTip = MainPane.Agent == AgentKind.None ? "先选择主控 Agent" :
                 connectionResults.Count == 0 ? "打开对话或新增窗格时会自动后台连接；点击可手动重新检测全部窗格（不发消息）" : ConnectionSummary() + "\n\n点击重新检测连接";
             if (refreshQuotaButton != null)
@@ -948,6 +976,7 @@ namespace CollaborationChatPreview
                 if (!Directory.Exists(project.Path))
                 {
                     SetStatus("目录不存在：" + project.Path);
+                    ShowToast("目录不存在：" + project.Path, "warn");
                     return;
                 }
                 foreach (ChatPane pane in workspace.Panes)
@@ -958,11 +987,8 @@ namespace CollaborationChatPreview
 
         private void ChooseProjectDirectory()
         {
-            using (var picker = new Forms.FolderBrowserDialog { Description = "选择这次对话使用的本机项目目录", ShowNewFolderButton = false })
-            {
-                if (workspace.ProjectDirectory != null) picker.SelectedPath = workspace.ProjectDirectory;
-                if (picker.ShowDialog() == Forms.DialogResult.OK) SetProjectDirectory(picker.SelectedPath);
-            }
+            string picked = NativeFolderPicker.PickFolder(this, "选择这次对话使用的本机项目目录", workspace.ProjectDirectory);
+            if (!string.IsNullOrWhiteSpace(picked)) SetProjectDirectory(picked);
         }
 
         private void SetProjectDirectory(string directory)
@@ -971,6 +997,7 @@ namespace CollaborationChatPreview
             connectionResults.Clear();
             RefreshAllRuntimeCaptions();
             foreach (ChatPane pane in visiblePanes) UpdateActivity(pane.Id);
+            UpdateProjectButton();
             UpdateConnectButton();
             SetStatus(directory == null ? "本机连接" : "项目 · " + directory);
             RememberWorkspace();
@@ -1442,7 +1469,7 @@ namespace CollaborationChatPreview
                 if (success)
                 {
                     if (pane.Data.IsMain && activeAsyncJobsCount > 0 && !pendingFollowups.Contains(paneId))
-                        pane.SetActivity("💤 休眠等 " + activeAsyncJobsCount + " 副", "TransferBrush",
+                        pane.SetActivity("休眠等 " + activeAsyncJobsCount + " 副", "TransferBrush",
                             "主控当前处于零额度休眠状态，等待 " + activeAsyncJobsCount + " 个后台异步副 Agent 完工后由宿主自动唤醒（零轮询开销）");
                     else
                         pane.SetActivity(pendingFollowups.Contains(paneId) ? "等待续发" : "已回复",
@@ -1450,8 +1477,10 @@ namespace CollaborationChatPreview
                 }
                 else
                 {
-                    pane.SetActivity(cancelled ? "已停止" : "失败", "AttentionBrush");
+                    pane.SetActivity(cancelled ? "已停止" : "失败", cancelled ? "AttentionBrush" : "ErrorBrush");
                     Append(pane, text, "连接状态", false);
+                    if (!cancelled && !string.IsNullOrWhiteSpace(text))
+                        ShowToast(pane.Name + "：" + text, "error");
                 }
                 SetStatus(liveTurns.Count != 0
                     ? (activeAsyncJobsCount > 0 && !liveTurns.ContainsKey(MainPane.Id)

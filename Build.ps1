@@ -45,6 +45,8 @@ $arguments = @(
     (Join-Path $PSScriptRoot 'src/MarkdownFlow.cs'),
     (Join-Path $PSScriptRoot 'src/MessageBubble.cs'),
     (Join-Path $PSScriptRoot 'src/ChatClipboard.cs'),
+    (Join-Path $PSScriptRoot 'src/UiIcons.cs'),
+    (Join-Path $PSScriptRoot 'src/NativeFolderPicker.cs'),
     (Join-Path $PSScriptRoot 'src/SurfaceMenus.cs'),
     (Join-Path $PSScriptRoot 'src/SurfaceDialog.cs'),
     (Join-Path $PSScriptRoot 'src/SshConfigDiscovery.cs'),

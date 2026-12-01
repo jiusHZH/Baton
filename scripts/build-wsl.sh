@@ -93,6 +93,8 @@ trap 'rm -f "$RSP_LINUX"' EXIT
         "src/MarkdownFlow.cs"
         "src/MessageBubble.cs"
         "src/ChatClipboard.cs"
+        "src/UiIcons.cs"
+        "src/NativeFolderPicker.cs"
         "src/SurfaceMenus.cs"
         "src/SurfaceDialog.cs"
         "src/SshConfigDiscovery.cs"

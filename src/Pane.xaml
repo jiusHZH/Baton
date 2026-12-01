@@ -14,75 +14,86 @@
                 <Border x:Name="Grab" Background="Transparent" VerticalAlignment="Center">
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                         <ContentControl x:Name="ProviderIcon" Visibility="Collapsed" IsHitTestVisible="False" Focusable="False" Margin="0,0,8,0" VerticalAlignment="Center" />
-                        <TextBlock x:Name="Heading" FontSize="14.5" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                        <TextBlock x:Name="Heading" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
                         <Border x:Name="MainTag" Background="{DynamicResource AccentSubtleBrush}" BorderBrush="{DynamicResource MainOutlineBrush}" BorderThickness="1"
                                 CornerRadius="5" Margin="8,0,0,0" Padding="6,1.5" VerticalAlignment="Center">
-                            <TextBlock Text="主控" FontSize="10" FontWeight="SemiBold" Foreground="{DynamicResource AccentBrush}" />
+                            <TextBlock Text="主控" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource AccentBrush}" />
                         </Border>
                     </StackPanel>
                 </Border>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Border x:Name="ActivityBadge" Visibility="Collapsed" CornerRadius="5" Padding="6,2" Margin="0,0,4,0" Background="{DynamicResource ChipBrush}" VerticalAlignment="Center">
-                        <TextBlock x:Name="Activity" FontSize="10.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    <Border x:Name="ActivityBadge" Visibility="Collapsed" CornerRadius="6" Padding="7,2" Margin="0,0,4,0" Background="{DynamicResource ChipBrush}" VerticalAlignment="Center">
+                        <TextBlock x:Name="Activity" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
                     </Border>
-                    <Button x:Name="ExpandButton" Style="{DynamicResource QuietButton}" Visibility="Collapsed" Content="⤢" FontSize="13" MinWidth="28" MinHeight="26" Padding="4,0"
-                            AutomationProperties.Name="最大化或还原窗格" ToolTip="放大此窗格占满工作区（再次点击还原）" VerticalAlignment="Center" />
-                    <Button x:Name="PaneOptions" Style="{DynamicResource QuietButton}" Content="⋯" FontSize="16" MinWidth="28" MinHeight="26" Padding="4,0"
-                            AutomationProperties.Name="窗格菜单" ToolTip="重命名、互换位置或关闭窗格" VerticalAlignment="Center" />
+                    <Button x:Name="FoldButton" Style="{DynamicResource QuietButton}" Visibility="Collapsed" MinWidth="26" MinHeight="26" Padding="5,0"
+                            AutomationProperties.Name="折叠或展开节点卡片" ToolTip="折叠为精简摘要卡 / 展开完整对话" VerticalAlignment="Center" />
+                    <Button x:Name="ExpandButton" Style="{DynamicResource QuietButton}" Visibility="Collapsed" MinWidth="26" MinHeight="26" Padding="5,0"
+                            AutomationProperties.Name="最大化或还原窗格" ToolTip="放大此窗格占满工作区（再次点击或按 Esc 还原）" VerticalAlignment="Center" />
+                    <Button x:Name="PaneOptions" Style="{DynamicResource QuietButton}" MinWidth="26" MinHeight="26" Padding="5,0"
+                            AutomationProperties.Name="窗格菜单" ToolTip="重命名、调整位置或关闭窗格" VerticalAlignment="Center" />
                 </StackPanel>
             </Grid>
         </Border>
 
         <Border x:Name="TelemetryBar" Grid.Row="1" Visibility="Collapsed" Background="{DynamicResource SubHeaderBrush}"
-                BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1" Padding="9,6,9,5">
+                BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1" Padding="8,4,8,4">
             <StackPanel>
                 <WrapPanel Orientation="Horizontal">
-                    <Button x:Name="RuntimeButton" Style="{DynamicResource ChipButton}" Margin="0,0,5,4"
+                    <Button x:Name="RuntimeButton" Style="{DynamicResource InlineMetaButton}" Margin="0,0,4,2"
                             Foreground="{DynamicResource MutedBrush}" AutomationProperties.Name="运行环境与工作区">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <TextBlock x:Name="RuntimeCaption" Text="💻 本机" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="150" />
-                            <Path Data="M 0,1 L 3.4,4.4 L 6.8,1" Stroke="{DynamicResource MutedBrush}" StrokeThickness="1.35"
+                            <ContentControl x:Name="RuntimeIconHost" VerticalAlignment="Center" Margin="0,0,5,0" IsHitTestVisible="False" />
+                            <TextBlock x:Name="RuntimeCaption" Text="本机" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="150" />
+                            <Path Data="M 0,1 L 3.4,4.4 L 6.8,1" Stroke="{DynamicResource MutedBrush}" StrokeThickness="1.3"
                                   StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
-                                  VerticalAlignment="Center" Margin="5,1,0,0" SnapsToDevicePixels="False" />
+                                  VerticalAlignment="Center" Margin="4,1,0,0" SnapsToDevicePixels="False" />
                         </StackPanel>
                     </Button>
-                    <Button x:Name="WorktreeButton" Style="{DynamicResource ChipButton}" Margin="0,0,5,4"
+                    <Button x:Name="WorktreeButton" Style="{DynamicResource InlineMetaButton}" Margin="0,0,4,2"
                             Foreground="{DynamicResource MutedBrush}" AutomationProperties.Name="Git Worktree 隔离与 Diff 审阅"
                             ToolTip="为此窗格创建独立 Git Worktree 防止文件冲突，或查看 Diff 与合并">
-                        <TextBlock x:Name="WorktreeCaption" Text="🌿 隔离" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="150" />
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <ContentControl x:Name="WorktreeIconHost" VerticalAlignment="Center" Margin="0,0,5,0" IsHitTestVisible="False" />
+                            <TextBlock x:Name="WorktreeCaption" Text="隔离" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="150" />
+                        </StackPanel>
                     </Button>
-                    <Button x:Name="AgentSettingsButton" Style="{DynamicResource ChipButton}" Margin="0,0,5,4"
+                    <Button x:Name="AgentSettingsButton" Style="{DynamicResource InlineMetaButton}" Margin="0,0,4,2"
                             Foreground="{DynamicResource TextBrush}" AutomationProperties.Name="Agent 模型与设置"
                             ToolTipService.ShowOnDisabled="True">
                         <DockPanel LastChildFill="True" VerticalAlignment="Center">
-                            <Path DockPanel.Dock="Right" Data="M 0,1 L 3.4,4.4 L 6.8,1" Stroke="{DynamicResource MutedBrush}" StrokeThickness="1.35"
+                            <Path DockPanel.Dock="Right" Data="M 0,1 L 3.4,4.4 L 6.8,1" Stroke="{DynamicResource MutedBrush}" StrokeThickness="1.3"
                                   StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
-                                  VerticalAlignment="Center" Margin="5,1,0,0" SnapsToDevicePixels="False" />
+                                  VerticalAlignment="Center" Margin="4,1,0,0" SnapsToDevicePixels="False" />
+                            <ContentControl x:Name="SettingsIconHost" DockPanel.Dock="Left" VerticalAlignment="Center" Margin="0,0,5,0" IsHitTestVisible="False" />
                             <TextBlock x:Name="AgentSettingsCaption" Text="模型: 默认" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="175" />
                         </DockPanel>
                     </Button>
-                    <Button x:Name="ApprovalButton" Style="{DynamicResource ChipButton}" Margin="0,0,5,4"
+                    <Button x:Name="ApprovalButton" Style="{DynamicResource InlineMetaButton}" Margin="0,0,4,2"
                             Foreground="{DynamicResource TransferBrush}" AutomationProperties.Name="审批模式"
                             ToolTipService.ShowOnDisabled="True">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <ContentControl x:Name="ApprovalIconHost" VerticalAlignment="Center" Margin="0,0,5,0" IsHitTestVisible="False" />
                             <TextBlock x:Name="ApprovalCaption" Text="由我审" VerticalAlignment="Center" />
-                            <Path Data="M 0,1 L 3.4,4.4 L 6.8,1" Stroke="{DynamicResource MutedBrush}" StrokeThickness="1.35"
+                            <Path Data="M 0,1 L 3.4,4.4 L 6.8,1" Stroke="{DynamicResource MutedBrush}" StrokeThickness="1.3"
                                   StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
-                                  VerticalAlignment="Center" Margin="5,1,0,0" SnapsToDevicePixels="False" />
+                                  VerticalAlignment="Center" Margin="4,1,0,0" SnapsToDevicePixels="False" />
                         </StackPanel>
                     </Button>
-                    <Button x:Name="QuotaButton" Style="{DynamicResource ChipButton}" Margin="0,0,0,4"
+                    <Button x:Name="QuotaButton" Style="{DynamicResource InlineMetaButton}" Margin="0,0,0,2"
                             Foreground="{DynamicResource MutedBrush}" AutomationProperties.Name="余额与额度"
                             ToolTip="点击刷新此 Harness 的额度与模型信息">
-                        <TextBlock x:Name="QuotaCaption" Text="额度: 待连接" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="170" />
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <ContentControl x:Name="QuotaIconHost" VerticalAlignment="Center" Margin="0,0,5,0" IsHitTestVisible="False" />
+                            <TextBlock x:Name="QuotaCaption" Text="额度: 待连接" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="170" />
+                        </StackPanel>
                     </Button>
                 </WrapPanel>
-                <DockPanel x:Name="RunStatusRow" Margin="2,1,2,0" LastChildFill="True">
-                    <Ellipse x:Name="RunStatusDot" DockPanel.Dock="Left" Width="6.5" Height="6.5" Margin="0,0,6,0"
+                <DockPanel x:Name="RunStatusRow" Margin="5,2,4,1" LastChildFill="True">
+                    <Ellipse x:Name="RunStatusDot" DockPanel.Dock="Left" Width="7" Height="7" Margin="0,0,6,0"
                              VerticalAlignment="Center" Fill="{DynamicResource MutedBrush}" />
                     <TextBlock x:Name="RunTimerText" DockPanel.Dock="Right" FontFamily="Cascadia Code, Consolas, Microsoft YaHei UI"
-                               FontSize="10.5" Margin="8,0,0,0" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
-                    <TextBlock x:Name="RunStatusText" Text="就绪" FontSize="11" Foreground="{DynamicResource MutedBrush}"
+                               FontSize="10.8" Margin="8,0,0,0" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
+                    <TextBlock x:Name="RunStatusText" Text="就绪" FontSize="11.2" Foreground="{DynamicResource MutedBrush}"
                                TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
                 </DockPanel>
             </StackPanel>
@@ -90,29 +101,38 @@
 
         <Grid Grid.Row="2">
             <ScrollViewer x:Name="MessageScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
-                <StackPanel x:Name="Messages" Margin="15,13,15,6" />
+                <StackPanel x:Name="Messages" Margin="16,14,16,8" />
             </ScrollViewer>
-            <StackPanel x:Name="ChooseAgent" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="14">
-                <TextBlock Text="选择主控 Agent" FontSize="20" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" HorizontalAlignment="Center" />
-                <TextBlock Text="支持同种 Harness 并发多开 · 拖动窗格边界自由调大小" FontSize="12" Foreground="{DynamicResource MutedBrush}" HorizontalAlignment="Center" Margin="0,5,0,0" />
-                <UniformGrid x:Name="AgentChoices" Columns="2" Width="340" Margin="0,16,0,0" />
+            <Border x:Name="CollapsedSummary" Visibility="Collapsed" Padding="12,10" Background="Transparent">
+                <StackPanel VerticalAlignment="Center">
+                    <TextBlock x:Name="CollapsedStatusLine" Text="就绪" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" TextTrimming="CharacterEllipsis" />
+                    <TextBlock x:Name="CollapsedPreviewLine" Text="暂无对话消息" FontSize="11.5" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap" MaxHeight="36" TextTrimming="CharacterEllipsis" Margin="0,4,0,0" />
+                    <TextBlock x:Name="CollapsedMetaLine" Text="" FontSize="10.8" Foreground="{DynamicResource MutedBrush}" TextTrimming="CharacterEllipsis" Margin="0,6,0,0" />
+                </StackPanel>
+            </Border>
+            <StackPanel x:Name="ChooseAgent" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="20" MaxWidth="520">
+                <TextBlock Text="Baton" FontSize="26" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" HorizontalAlignment="Center" />
+                <TextBlock Text="选择一个主控 Agent 开始多智能体协同编排 · 支持节点画布与 Worktree 隔离" FontSize="12.5" Foreground="{DynamicResource MutedBrush}" HorizontalAlignment="Center" TextWrapping="Wrap" TextAlignment="Center" Margin="0,6,0,0" />
+                <UniformGrid x:Name="AgentChoices" Columns="2" MinWidth="360" MaxWidth="460" Margin="0,20,0,0" />
             </StackPanel>
-            <TextBlock x:Name="EmptyConversation" Text="发送消息开始协作 · 支持 @窗格名 直接点名派发" Foreground="{DynamicResource MutedBrush}"
-                       FontSize="12.5" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+            <StackPanel x:Name="EmptyConversation" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" Margin="16">
+                <TextBlock Text="发送消息开始协作" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" Opacity="0.72" HorizontalAlignment="Center" />
+                <TextBlock Text="支持 @窗格名 直接点名派发 · 双击窗格标题可快速重命名" Foreground="{DynamicResource MutedBrush}" FontSize="11.8" HorizontalAlignment="Center" Margin="0,5,0,0" />
+            </StackPanel>
         </Grid>
 
-        <Border x:Name="InputArea" Grid.Row="3" CornerRadius="10" Margin="10,4,10,10" Background="{DynamicResource InputBrush}"
+        <Border x:Name="InputArea" Grid.Row="3" CornerRadius="10" Margin="12,4,12,12" Background="{DynamicResource InputBrush}"
                 BorderBrush="{DynamicResource LineBrush}" BorderThickness="1" Padding="4">
             <Grid>
                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                <TextBox x:Name="Composer" AutomationProperties.Name="写消息" Style="{DynamicResource EditorTextBox}" MinHeight="38" MaxHeight="110" Padding="9,8,4,7"
+                <TextBox x:Name="Composer" AutomationProperties.Name="写消息" Style="{DynamicResource EditorTextBox}" MinHeight="38" MaxHeight="116" Padding="9,8,4,7"
                          BorderThickness="0" Background="Transparent" Foreground="{DynamicResource TextBrush}" CaretBrush="{DynamicResource TextBrush}"
                          AcceptsReturn="True" TextWrapping="Wrap" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto" />
-                <TextBlock x:Name="Placeholder" Text="写消息…" Foreground="{DynamicResource MutedBrush}" Margin="11,0,4,0" VerticalAlignment="Center" IsHitTestVisible="False" TextTrimming="CharacterEllipsis" />
+                <TextBlock x:Name="Placeholder" Text="写消息…" Foreground="{DynamicResource MutedBrush}" Margin="11,9,4,0" VerticalAlignment="Top" IsHitTestVisible="False" TextTrimming="CharacterEllipsis" />
                 <Button x:Name="SendButton" Grid.Column="1" Style="{DynamicResource AccentButton}" Content="发送" IsEnabled="False"
                         VerticalAlignment="Bottom" MinWidth="54" MinHeight="32" Margin="5,1,1,1" ToolTip="发送 (Enter) · 换行 (Shift+Enter)" />
-                <Button x:Name="StopButton" Grid.Column="2" Style="{DynamicResource AccentButton}" Content="停止" Visibility="Collapsed" AutomationProperties.Name="停止请求"
-                        VerticalAlignment="Bottom" MinWidth="46" MinHeight="32" Margin="3,1,1,1" ToolTip="停止本轮并取消排队消息" />
+                <Button x:Name="StopButton" Grid.Column="2" Style="{DynamicResource DangerButton}" Content="停止" Visibility="Collapsed" AutomationProperties.Name="停止请求"
+                        VerticalAlignment="Bottom" MinWidth="46" MinHeight="32" Margin="4,1,1,1" ToolTip="停止本轮并取消排队消息" />
             </Grid>
         </Border>
     </Grid>

@@ -71,7 +71,7 @@ namespace CollaborationChatPreview
                 Paragraph title = MakeParagraph(heading.Inline);
                 title.FontSize = (compact ? 13 : 15) + Math.Max(0, 3 - heading.Level) * (compact ? 1 : 2);
                 title.FontWeight = FontWeights.SemiBold;
-                title.Margin = new Thickness(0, 2, 0, compact ? 4 : 7);
+                title.Margin = new Thickness(0, compact ? 6 : 11, 0, compact ? 4 : 7);
                 return title;
             }
 
@@ -118,17 +118,21 @@ namespace CollaborationChatPreview
             return paragraph;
         }
 
-        private Paragraph MakeCodeBlock(string source)
+        private WpfBlock MakeCodeBlock(string source)
         {
+            string codeText = source.Replace("\r\n", "\n").TrimEnd('\r', '\n');
             var paragraph = new Paragraph
             {
-                FontFamily = mono, FontSize = compact ? 11 : 13,
+                FontFamily = mono,
+                FontSize = compact ? 11.5 : 12.5,
                 LineHeight = compact ? 16 : 19,
-                Padding = compact ? new Thickness(6, 4, 6, 4) : new Thickness(9, 6, 9, 6),
-                Margin = new Thickness(0, 0, 0, compact ? 5 : 9)
+                Padding = compact ? new Thickness(8, 6, 8, 6) : new Thickness(11, 8, 11, 8),
+                Margin = new Thickness(0, 2, 0, compact ? 6 : 10),
+                BorderThickness = new Thickness(1)
             };
             paragraph.SetResourceReference(TextElement.BackgroundProperty, "MarkdownCodeBrush");
-            string[] lines = source.Replace("\r\n", "\n").TrimEnd('\r', '\n').Split('\n');
+            paragraph.SetResourceReference(WpfBlock.BorderBrushProperty, "LineBrush");
+            string[] lines = codeText.Split('\n');
             for (int index = 0; index < lines.Length; index++)
             {
                 if (index != 0) paragraph.Inlines.Add(new LineBreak());
@@ -165,15 +169,17 @@ namespace CollaborationChatPreview
             for (int index = 0; index < width; index++) table.Columns.Add(new TableColumn { Width = new GridLength(1, GridUnitType.Star) });
             var group = new TableRowGroup();
             table.RowGroups.Add(group);
+            int rowIndex = 0;
             foreach (Md.TableRow entry in source.OfType<Md.TableRow>())
             {
                 var row = new TableRow();
+                double topBorder = rowIndex == 0 ? 1 : 0;
                 foreach (Md.TableCell node in entry.OfType<Md.TableCell>())
                 {
                     var cell = new TableCell
                     {
-                        Padding = new Thickness(7, 4, 7, 4),
-                        BorderThickness = new Thickness(1, 0, 0, 1),
+                        Padding = new Thickness(8, 5, 8, 5),
+                        BorderThickness = new Thickness(1, topBorder, 0, 1),
                         FontWeight = entry.IsHeader ? FontWeights.SemiBold : FontWeights.Normal
                     };
                     cell.SetResourceReference(TableCell.BorderBrushProperty, "MarkdownRuleBrush");
@@ -182,8 +188,9 @@ namespace CollaborationChatPreview
                     if (cell.Blocks.Count > 0) cell.Blocks.LastBlock.Margin = new Thickness(0);
                     row.Cells.Add(cell);
                 }
-                if (row.Cells.Count > 0) row.Cells[row.Cells.Count - 1].BorderThickness = new Thickness(1, 0, 1, 1);
+                if (row.Cells.Count > 0) row.Cells[row.Cells.Count - 1].BorderThickness = new Thickness(1, topBorder, 1, 1);
                 group.Rows.Add(row);
+                rowIndex++;
             }
             return table;
         }

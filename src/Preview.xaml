@@ -5,11 +5,12 @@
     <Grid.Resources>
         <Style TargetType="ScrollBar">
             <Setter Property="Width" Value="7" />
+            <Setter Property="MinWidth" Value="7" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ScrollBar">
                         <Grid Background="Transparent">
-                            <Track x:Name="PART_Track" IsDirectionReversed="True" Orientation="{TemplateBinding Orientation}"
+                            <Track x:Name="PART_Track" IsDirectionReversed="True" Orientation="Vertical"
                                    Minimum="{TemplateBinding Minimum}" Maximum="{TemplateBinding Maximum}" ViewportSize="{TemplateBinding ViewportSize}"
                                    Value="{Binding Value, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
                                 <Track.DecreaseRepeatButton>
@@ -19,7 +20,15 @@
                                     <Thumb Focusable="False">
                                         <Thumb.Template>
                                             <ControlTemplate TargetType="Thumb">
-                                                <Border Background="{DynamicResource ScrollThumbBrush}" Margin="1.5,3" CornerRadius="3" />
+                                                <Border x:Name="ThumbBar" Background="{DynamicResource ScrollThumbBrush}" Margin="1.5,3" CornerRadius="3" Opacity="0.72" />
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="ThumbBar" Property="Opacity" Value="1.0" />
+                                                    </Trigger>
+                                                    <Trigger Property="IsDragging" Value="True">
+                                                        <Setter TargetName="ThumbBar" Property="Opacity" Value="1.0" />
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
                                             </ControlTemplate>
                                         </Thumb.Template>
                                     </Thumb>
@@ -32,6 +41,49 @@
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
+            <Style.Triggers>
+                <Trigger Property="Orientation" Value="Horizontal">
+                    <Setter Property="Width" Value="Auto" />
+                    <Setter Property="MinWidth" Value="0" />
+                    <Setter Property="Height" Value="7" />
+                    <Setter Property="MinHeight" Value="7" />
+                    <Setter Property="Template">
+                        <Setter.Value>
+                            <ControlTemplate TargetType="ScrollBar">
+                                <Grid Background="Transparent">
+                                    <Track x:Name="PART_Track" IsDirectionReversed="False" Orientation="Horizontal"
+                                           Minimum="{TemplateBinding Minimum}" Maximum="{TemplateBinding Maximum}" ViewportSize="{TemplateBinding ViewportSize}"
+                                           Value="{Binding Value, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
+                                        <Track.DecreaseRepeatButton>
+                                            <RepeatButton Command="{x:Static ScrollBar.PageLeftCommand}" Opacity="0" Focusable="False" />
+                                        </Track.DecreaseRepeatButton>
+                                        <Track.Thumb>
+                                            <Thumb Focusable="False">
+                                                <Thumb.Template>
+                                                    <ControlTemplate TargetType="Thumb">
+                                                        <Border x:Name="ThumbBar" Background="{DynamicResource ScrollThumbBrush}" Margin="3,1.5" CornerRadius="3" Opacity="0.72" />
+                                                        <ControlTemplate.Triggers>
+                                                            <Trigger Property="IsMouseOver" Value="True">
+                                                                <Setter TargetName="ThumbBar" Property="Opacity" Value="1.0" />
+                                                            </Trigger>
+                                                            <Trigger Property="IsDragging" Value="True">
+                                                                <Setter TargetName="ThumbBar" Property="Opacity" Value="1.0" />
+                                                            </Trigger>
+                                                        </ControlTemplate.Triggers>
+                                                    </ControlTemplate>
+                                                </Thumb.Template>
+                                            </Thumb>
+                                        </Track.Thumb>
+                                        <Track.IncreaseRepeatButton>
+                                            <RepeatButton Command="{x:Static ScrollBar.PageRightCommand}" Opacity="0" Focusable="False" />
+                                        </Track.IncreaseRepeatButton>
+                                    </Track>
+                                </Grid>
+                            </ControlTemplate>
+                        </Setter.Value>
+                    </Setter>
+                </Trigger>
+            </Style.Triggers>
         </Style>
         <Style x:Key="PaneSplitter" TargetType="GridSplitter">
             <Setter Property="Background" Value="Transparent" />
@@ -56,15 +108,18 @@
         </Style>
         <Style x:Key="SurfaceMenu" TargetType="ContextMenu">
             <Setter Property="MinWidth" Value="214" />
-            <Setter Property="MaxWidth" Value="360" />
+            <Setter Property="MaxWidth" Value="380" />
             <Setter Property="FontSize" Value="13" />
             <Setter Property="HasDropShadow" Value="False" />
             <Setter Property="OverridesDefaultStyle" Value="True" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ContextMenu">
-                        <Border Background="{DynamicResource MenuBrush}" BorderBrush="{DynamicResource MenuLineBrush}"
-                                BorderThickness="1" CornerRadius="12" Padding="6" SnapsToDevicePixels="True">
+                        <Border Margin="8" Background="{DynamicResource MenuBrush}" BorderBrush="{DynamicResource MenuLineBrush}"
+                                BorderThickness="1" CornerRadius="11" Padding="6" SnapsToDevicePixels="True">
+                            <Border.Effect>
+                                <DropShadowEffect BlurRadius="14" ShadowDepth="3" Opacity="0.24" Color="#000000" />
+                            </Border.Effect>
                             <DockPanel KeyboardNavigation.DirectionalNavigation="Cycle">
                                 <ContentPresenter Content="{TemplateBinding Tag}" DockPanel.Dock="Top" />
                                 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" MaxHeight="380">
@@ -163,12 +218,13 @@
             </Setter>
         </Style>
         <Style x:Key="QuietButton" TargetType="Button">
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
             <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
             <Setter Property="Background" Value="Transparent" />
             <Setter Property="BorderBrush" Value="Transparent" />
             <Setter Property="BorderThickness" Value="1" />
             <Setter Property="Padding" Value="10,5" />
-            <Setter Property="MinHeight" Value="31" />
+            <Setter Property="MinHeight" Value="30" />
             <Setter Property="HorizontalContentAlignment" Value="Center" />
             <Setter Property="Cursor" Value="Hand" />
             <Setter Property="Template">
@@ -183,6 +239,9 @@
                             <Trigger Property="IsMouseOver" Value="True">
                                 <Setter TargetName="Surface" Property="Background" Value="{DynamicResource HoverBrush}" />
                             </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Surface" Property="Opacity" Value="0.82" />
+                            </Trigger>
                             <Trigger Property="IsKeyboardFocused" Value="True">
                                 <Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
                             </Trigger>
@@ -195,12 +254,48 @@
             </Setter>
         </Style>
         <Style x:Key="ChipButton" TargetType="Button" BasedOn="{StaticResource QuietButton}">
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
             <Setter Property="Background" Value="{DynamicResource ChipBrush}" />
             <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
             <Setter Property="BorderThickness" Value="1" />
-            <Setter Property="Padding" Value="7,2" />
-            <Setter Property="MinHeight" Value="23" />
-            <Setter Property="FontSize" Value="11" />
+            <Setter Property="Padding" Value="8,3" />
+            <Setter Property="MinHeight" Value="26" />
+            <Setter Property="FontSize" Value="11.5" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Surface" CornerRadius="7" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center"
+                                              Margin="{TemplateBinding Padding}" RecognizesAccessKey="True" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="{DynamicResource HoverBrush}" />
+                                <Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource MainOutlineBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Surface" Property="Opacity" Value="0.82" />
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.52" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="InlineMetaButton" TargetType="Button" BasedOn="{StaticResource QuietButton}">
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderBrush" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="6,2.5" />
+            <Setter Property="MinHeight" Value="22" />
+            <Setter Property="FontSize" Value="11.2" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
@@ -212,7 +307,13 @@
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
                                 <Setter TargetName="Surface" Property="Background" Value="{DynamicResource HoverBrush}" />
-                                <Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource MainOutlineBrush}" />
+                                <Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Surface" Property="Opacity" Value="0.8" />
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter Property="Opacity" Value="0.52" />
@@ -223,6 +324,7 @@
             </Setter>
         </Style>
         <Style x:Key="SurfaceCheckBox" TargetType="CheckBox">
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
             <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
             <Setter Property="FontSize" Value="12" />
             <Setter Property="Cursor" Value="Hand" />
@@ -258,6 +360,7 @@
             </Setter>
         </Style>
         <Style x:Key="SurfaceSelectButton" TargetType="Button">
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
             <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
             <Setter Property="Background" Value="{DynamicResource InputBrush}" />
             <Setter Property="BorderBrush" Value="{DynamicResource MenuLineBrush}" />
@@ -280,6 +383,9 @@
                                 <Setter TargetName="Surface" Property="Background" Value="{DynamicResource HoverBrush}" />
                                 <Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource MainOutlineBrush}" />
                             </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Surface" Property="Opacity" Value="0.85" />
+                            </Trigger>
                             <Trigger Property="IsKeyboardFocused" Value="True">
                                 <Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
                             </Trigger>
@@ -292,6 +398,7 @@
             </Setter>
         </Style>
         <Style x:Key="AccentButton" TargetType="Button" BasedOn="{StaticResource QuietButton}">
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
             <Setter Property="Foreground" Value="White" />
             <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
             <Setter Property="Template">
@@ -304,12 +411,47 @@
                             <Trigger Property="IsMouseOver" Value="True">
                                 <Setter TargetName="Surface" Property="Background" Value="{DynamicResource AccentHoverBrush}" />
                             </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Surface" Property="Opacity" Value="0.84" />
+                            </Trigger>
                             <Trigger Property="IsKeyboardFocused" Value="True">
                                 <Setter TargetName="Surface" Property="BorderBrush" Value="White" />
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter TargetName="Surface" Property="Background" Value="{DynamicResource HoverBrush}" />
                                 <Setter Property="Foreground" Value="{DynamicResource MutedBrush}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="DangerButton" TargetType="Button" BasedOn="{StaticResource QuietButton}">
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Foreground" Value="{DynamicResource ErrorBrush}" />
+            <Setter Property="Background" Value="{DynamicResource DangerBgBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource DangerBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Surface" CornerRadius="8" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="{DynamicResource ErrorBrush}" />
+                                <Setter Property="Foreground" Value="White" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Surface" Property="Opacity" Value="0.85" />
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource ErrorBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.45" />
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -326,59 +468,58 @@
 
     <Border Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
         <DockPanel Margin="10,0" LastChildFill="False">
-            <Button x:Name="HistoryButton" DockPanel.Dock="Left" Style="{StaticResource QuietButton}" Padding="9,5" Content="☰ 历史" ToolTip="打开历史记录 (Ctrl+H)" VerticalAlignment="Center" />
-            <Button x:Name="NewButton" DockPanel.Dock="Left" Style="{StaticResource QuietButton}" Padding="9,5" Content="＋ 新对话" ToolTip="开始新对话 (Ctrl+N)" VerticalAlignment="Center" Margin="2,0,0,0" />
+            <Button x:Name="HistoryButton" DockPanel.Dock="Left" Style="{StaticResource QuietButton}" Padding="8,5" ToolTip="打开历史记录 (Ctrl+H)" VerticalAlignment="Center" />
+            <Button x:Name="NewButton" DockPanel.Dock="Left" Style="{StaticResource QuietButton}" Padding="8,5" ToolTip="开始新对话 (Ctrl+N)" VerticalAlignment="Center" Margin="2,0,0,0" />
             <Border DockPanel.Dock="Left" Width="1" Height="18" Background="{DynamicResource LineBrush}" Margin="7,0" VerticalAlignment="Center" />
-            <Button x:Name="ProjectButton" DockPanel.Dock="Left" Style="{StaticResource ChipButton}" MinHeight="30" Padding="10,5" ToolTip="选择本机项目目录或自动发现的常用项目" VerticalAlignment="Center">
-                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <TextBlock Text="📁 项目" VerticalAlignment="Center" />
-                    <Path Data="M 0,1 L 3.4,4.4 L 6.8,1" Stroke="{DynamicResource MutedBrush}" StrokeThickness="1.35"
-                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
-                          VerticalAlignment="Center" Margin="5,1,0,0" SnapsToDevicePixels="False" />
-                </StackPanel>
-            </Button>
-            <Button x:Name="SshButton" DockPanel.Dock="Left" Style="{StaticResource ChipButton}" MinHeight="30" Padding="10,5" Margin="5,0,0,0" Content="🌐 SSH / WSL" ToolTip="配置 SSH / WSL 远程主机与项目路径" VerticalAlignment="Center" />
-            <Button x:Name="PolicyButton" DockPanel.Dock="Left" Style="{StaticResource ChipButton}" MinHeight="30" Padding="10,5" Margin="5,0,0,0" Content="🎯 兵种策略" ToolTip="配置各兵种个性化说明、默认模型、推理强度与主 Agent 动态拉起规则" VerticalAlignment="Center" />
+            <Button x:Name="ProjectButton" DockPanel.Dock="Left" Style="{StaticResource ChipButton}" MinHeight="30" Padding="10,5" ToolTip="选择本机项目目录或自动发现的常用项目" VerticalAlignment="Center" />
+            <Button x:Name="SshButton" DockPanel.Dock="Left" Style="{StaticResource ChipButton}" MinHeight="30" Padding="10,5" Margin="5,0,0,0" ToolTip="配置 SSH / WSL 远程主机与项目路径" VerticalAlignment="Center" />
+            <Button x:Name="PolicyButton" DockPanel.Dock="Left" Style="{StaticResource ChipButton}" MinHeight="30" Padding="10,5" Margin="5,0,0,0" ToolTip="配置各兵种个性化说明、默认模型、推理强度与主 Agent 动态拉起规则" VerticalAlignment="Center" />
 
-            <Button x:Name="ThemeButton" DockPanel.Dock="Right" Style="{StaticResource QuietButton}" Padding="9,5" AutomationProperties.Name="切换主题" VerticalAlignment="Center" />
-            <Button x:Name="AddAgentButton" DockPanel.Dock="Right" Style="{StaticResource AccentButton}" Padding="11,5" Content="＋ 添加窗格" VerticalAlignment="Center"
+            <Button x:Name="ThemeButton" DockPanel.Dock="Right" Style="{StaticResource QuietButton}" Padding="8,5" AutomationProperties.Name="切换主题" VerticalAlignment="Center" />
+            <Button x:Name="AddAgentButton" DockPanel.Dock="Right" Style="{StaticResource AccentButton}" Padding="11,5" VerticalAlignment="Center"
                     Margin="0,0,5,0" ToolTip="添加新的辅助 Agent 窗格（支持同种 Harness 并发多开）" ToolTipService.ShowOnDisabled="True" />
-            <Button x:Name="LayoutModeButton" DockPanel.Dock="Right" Style="{StaticResource ChipButton}" MinHeight="30" Padding="9,5" Content="◫ 分屏"
-                    Margin="0,0,5,0" ToolTip="切换窗格分屏模式（主副分屏 / 均分网格）" VerticalAlignment="Center" />
-            <Button x:Name="RefreshQuotaButton" DockPanel.Dock="Right" Style="{StaticResource QuietButton}" Padding="8,5" Content="↻ 刷新"
+            <Button x:Name="LayoutModeButton" DockPanel.Dock="Right" Style="{StaticResource ChipButton}" MinHeight="30" Padding="9,5"
+                    Margin="0,0,5,0" ToolTip="切换工作区视图（主副分屏 / 均分网格 / 节点画布）" VerticalAlignment="Center" />
+            <Button x:Name="RefreshQuotaButton" DockPanel.Dock="Right" Style="{StaticResource QuietButton}" Padding="8,5"
                     Margin="0,0,3,0" ToolTip="刷新全部窗格的模型、余额/额度与自动发现项目（不发消息）" ToolTipService.ShowOnDisabled="True" VerticalAlignment="Center" />
-            <Button x:Name="ConnectButton" DockPanel.Dock="Right" Style="{StaticResource QuietButton}" Padding="8,5" Content="⚡ 一键连接"
+            <Button x:Name="ConnectButton" DockPanel.Dock="Right" Style="{StaticResource QuietButton}" Padding="8,5"
                     Margin="0,0,3,0" ToolTipService.ShowOnDisabled="True" VerticalAlignment="Center" />
         </DockPanel>
     </Border>
 
     <Grid x:Name="StageHost" Grid.Row="1" Margin="10,10,10,6" AutomationProperties.Name="聊天工作区" />
 
+    <StackPanel x:Name="ToastHost" Grid.Row="1" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,12,16,0"
+                Panel.ZIndex="15" Width="340" IsHitTestVisible="True" />
+
     <Border Grid.Row="2" Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0">
         <DockPanel LastChildFill="True" Margin="12,0">
             <TextBlock x:Name="PaneCount" DockPanel.Dock="Right" Foreground="{DynamicResource MutedBrush}" FontSize="11" VerticalAlignment="Center" />
-            <Button x:Name="LaunchAgentButton" DockPanel.Dock="Right" Style="{StaticResource QuietButton}" Content="↗ 一键打开"
+            <Button x:Name="LaunchAgentButton" DockPanel.Dock="Right" Style="{StaticResource InlineMetaButton}"
                     ToolTip="打开官方 Agent 客户端窗口，或修改启动路径" Margin="4,0,10,0" MinHeight="24" FontSize="11.5" Padding="8,2" VerticalAlignment="Center" />
-            <Button x:Name="AgentInventoryButton" DockPanel.Dock="Right" Style="{StaticResource QuietButton}" Content="⚙ 安装检测"
+            <Button x:Name="AgentInventoryButton" DockPanel.Dock="Right" Style="{StaticResource InlineMetaButton}"
                     ToolTip="检测本机已安装的 Harness 入口" MinHeight="24" FontSize="11.5" Padding="8,2" VerticalAlignment="Center" />
-            <TextBlock x:Name="Status" Text="就绪 · 拖动窗格间分隔线可自由调整大小" Foreground="{DynamicResource MutedBrush}" FontSize="11.5" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+            <TextBlock x:Name="Status" Text="就绪" Foreground="{DynamicResource MutedBrush}" FontSize="11.5" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
         </DockPanel>
     </Border>
 
     <Grid x:Name="HistoryLayer" Grid.RowSpan="3" Panel.ZIndex="5" Visibility="Collapsed">
         <Border x:Name="HistoryBackdrop" Background="{DynamicResource ScrimBrush}" />
-        <Border HorizontalAlignment="Left" Width="312" Margin="10,58,0,10" CornerRadius="14" Background="{DynamicResource MenuBrush}"
-                BorderBrush="{DynamicResource MenuLineBrush}" BorderThickness="1">
-            <Grid Margin="12">
+        <Border HorizontalAlignment="Left" Width="320" Margin="0,50,0,0" CornerRadius="0,12,0,0" Background="{DynamicResource MenuBrush}"
+                BorderBrush="{DynamicResource MenuLineBrush}" BorderThickness="0,1,1,0">
+            <Border.Effect>
+                <DropShadowEffect BlurRadius="18" ShadowDepth="4" Opacity="0.26" Color="#000000" />
+            </Border.Effect>
+            <Grid Margin="14">
                 <Grid.RowDefinitions>
-                    <RowDefinition Height="44" />
                     <RowDefinition Height="40" />
+                    <RowDefinition Height="38" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
                 <DockPanel LastChildFill="True">
-                    <Button x:Name="CloseHistoryButton" DockPanel.Dock="Right" Style="{StaticResource QuietButton}" Content="×" FontSize="18"
+                    <Button x:Name="CloseHistoryButton" DockPanel.Dock="Right" Style="{StaticResource QuietButton}" MinWidth="28" MinHeight="28" Padding="5"
                             ToolTip="关闭历史记录 (Esc)" AutomationProperties.Name="关闭历史记录" VerticalAlignment="Center" />
-                    <TextBlock Text="历史记录" FontSize="18" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" Margin="6,0,0,0" VerticalAlignment="Center" />
+                    <TextBlock Text="历史记录" FontSize="17" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" Margin="4,0,0,0" VerticalAlignment="Center" />
                 </DockPanel>
                 <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="2,0,0,3">
                     <Button x:Name="RecentHistoryButton" Content="最近" Style="{StaticResource QuietButton}" MinWidth="68" Margin="0,0,6,0" />

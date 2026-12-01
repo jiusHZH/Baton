@@ -74,6 +74,14 @@ namespace CollaborationChatPreview
             return new MenuItem { Header = text, InputGestureText = shortcut, Command = command, CommandTarget = editor };
         }
 
+        public static FrameworkElement SectionLabel(string text)
+        {
+            var label = Text(text, "MutedBrush", 11, true);
+            label.Margin = new Thickness(9, 6, 9, 3);
+            label.IsHitTestVisible = false;
+            return label;
+        }
+
         public static TextBlock Text(string value, string brush, double size, bool prominent = false)
         {
             var label = new TextBlock { Text = value, FontSize = size };
@@ -125,8 +133,6 @@ namespace CollaborationChatPreview
                 Clip = new RectangleGeometry(new Rect(0, 0, size, size), radius, radius)
             };
             icon.Child = VectorBrandGlyph(agent, size);
-            if (agent == AgentKind.Codex || agent == AgentKind.Antigravity || agent == AgentKind.WorkBuddy)
-                SetNativeIcon(icon, agent, size);
             return icon;
         }
 
@@ -156,20 +162,27 @@ namespace CollaborationChatPreview
 
         private static Brush BrandGradient(AgentKind agent)
         {
+            Brush brush;
             switch (agent)
             {
                 case AgentKind.Codex:
-                    return new LinearGradientBrush(Color.FromRgb(13, 148, 136), Color.FromRgb(16, 185, 129), 45);
+                    brush = new LinearGradientBrush(Color.FromRgb(13, 148, 136), Color.FromRgb(16, 185, 129), 45);
+                    break;
                 case AgentKind.Antigravity:
-                    return new LinearGradientBrush(Color.FromRgb(79, 70, 229), Color.FromRgb(56, 189, 248), 45);
+                    brush = new LinearGradientBrush(Color.FromRgb(79, 70, 229), Color.FromRgb(56, 189, 248), 45);
+                    break;
                 case AgentKind.Dsh:
-                    // DeepSeek signature royal/ocean blue gradient
-                    return new LinearGradientBrush(Color.FromRgb(37, 99, 235), Color.FromRgb(77, 107, 254), 45);
+                    brush = new LinearGradientBrush(Color.FromRgb(37, 99, 235), Color.FromRgb(77, 107, 254), 45);
+                    break;
                 case AgentKind.WorkBuddy:
-                    return new LinearGradientBrush(Color.FromRgb(2, 132, 199), Color.FromRgb(6, 182, 212), 45);
+                    brush = new LinearGradientBrush(Color.FromRgb(2, 132, 199), Color.FromRgb(6, 182, 212), 45);
+                    break;
                 default:
-                    return new SolidColorBrush(Color.FromRgb(71, 85, 105));
+                    brush = new SolidColorBrush(Color.FromRgb(71, 85, 105));
+                    break;
             }
+            brush.Freeze();
+            return brush;
         }
 
         private static UIElement VectorBrandGlyph(AgentKind agent, double size)

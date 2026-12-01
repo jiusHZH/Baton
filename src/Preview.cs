@@ -73,6 +73,7 @@ namespace CollaborationChatPreview
         private readonly Button layoutModeButton;
         private readonly StackPanel historyList;
         private readonly Grid historyLayer;
+        private readonly StackPanel toastHost;
         private bool showArchivedHistory;
         private readonly Dictionary<ChatPane, PaneView> views = new Dictionary<ChatPane, PaneView>();
         private List<ChatPane> visiblePanes = new List<ChatPane>();
@@ -111,10 +112,25 @@ namespace CollaborationChatPreview
             layoutModeButton = Element<Button>("LayoutModeButton");
             historyList = Element<StackPanel>("HistoryList");
             historyLayer = Element<Grid>("HistoryLayer");
+            toastHost = Element<StackPanel>("ToastHost");
 
-            Element<Button>("HistoryButton").Click += (sender, args) => ShowHistory();
-            Element<Button>("NewButton").Click += (sender, args) => OpenWorkspace(null);
-            Element<Button>("CloseHistoryButton").Click += (sender, args) => CloseHistory();
+            var historyBtn = Element<Button>("HistoryButton");
+            historyBtn.Content = UiIcons.Label("history", "历史", 13.5);
+            historyBtn.Click += (sender, args) => ShowHistory();
+
+            var newBtn = Element<Button>("NewButton");
+            newBtn.Content = UiIcons.Label("plus", "新对话", 13.5);
+            newBtn.Click += (sender, args) => OpenWorkspace(null);
+
+            var closeHistoryBtn = Element<Button>("CloseHistoryButton");
+            closeHistoryBtn.Content = UiIcons.Icon("close", 13.5, "MutedBrush", 1.9);
+            closeHistoryBtn.Click += (sender, args) => CloseHistory();
+
+            addButton.Content = UiIcons.Label("plus", "添加窗格", 13.5);
+            Element<Button>("RefreshQuotaButton").Content = UiIcons.Label("refresh", "刷新", 13);
+            Element<Button>("AgentInventoryButton").Content = UiIcons.Label("gear", "安装检测", 12.5);
+            Element<Button>("LaunchAgentButton").Content = UiIcons.Label("external", "一键打开", 12.5);
+
             Element<Button>("RecentHistoryButton").Click += (sender, args) => { showArchivedHistory = false; RenderHistory(); };
             Element<Button>("ArchivedHistoryButton").Click += (sender, args) => { showArchivedHistory = true; RenderHistory(); };
             Element<Border>("HistoryBackdrop").MouseLeftButtonDown += (sender, args) => CloseHistory();
@@ -264,6 +280,7 @@ namespace CollaborationChatPreview
             SyncVisibleAgents();
             UpdateConnectButton();
             UpdateSshButton();
+            UpdateProjectButton();
         }
 
         private void RenderLayout()
@@ -290,7 +307,7 @@ namespace CollaborationChatPreview
         private void UpdateLayoutModeButton()
         {
             bool isGrid = string.Equals(workspace.LayoutMode, "grid", StringComparison.OrdinalIgnoreCase);
-            layoutModeButton.Content = isGrid ? "⊞ 网格" : "◫ 分屏";
+            layoutModeButton.Content = UiIcons.Label(isGrid ? "grid" : "split", isGrid ? "网格" : "分屏", 13);
             layoutModeButton.ToolTip = isGrid ? "当前：均分网格（点击切回主副分屏）" : "当前：左主右副分屏（点击切换均分网格）";
         }
 
@@ -328,8 +345,16 @@ namespace CollaborationChatPreview
             pane.SettingsButton.Click += (sender, args) => ShowAgentSettings(pane);
             pane.ApprovalButton.Click += (sender, args) => ShowApprovalMenu(pane);
             pane.QuotaButton.Click += (sender, args) => RefreshTelemetry(pane.PaneId);
-            pane.Composer.GotKeyboardFocus += (sender, args) => activePane = data;
+            pane.OnRenameRequested = RenamePane;
+            pane.Composer.GotKeyboardFocus += (sender, args) => SetActivePaneFocus(data);
+            pane.Container.PreviewMouseDown += (sender, args) => SetActivePaneFocus(data);
             return pane;
+        }
+
+        private void SetActivePaneFocus(ChatPane data)
+        {
+            activePane = data;
+            foreach (var pair in views) pair.Value.SetActiveFocus(pair.Key == data);
         }
 
         private void ShowMainAgentMenu(Button target)
@@ -625,9 +650,74 @@ namespace CollaborationChatPreview
                 store.Save(state);
                 return true;
             }
-            catch (IOException) { status.Text = "历史未保存"; status.ToolTip = "下次更改时会重试。"; }
-            catch (UnauthorizedAccessException) { status.Text = "历史未保存"; status.ToolTip = "没有权限写入本地历史。"; }
+            catch (IOException) { status.Text = "历史未保存"; status.ToolTip = "下次更改时会重试。"; ShowToast("本地历史未能保存，下次更改时将自动重试。", "error"); }
+            catch (UnauthorizedAccessException) { status.Text = "历史未保存"; status.ToolTip = "没有权限写入本地历史。"; ShowToast("没有权限写入本地历史文件，请检查目录权限。", "error"); }
             return false;
+        }
+
+        internal void ShowToast(string message, string level = "info")
+        {
+            if (toastHost == null || string.IsNullOrWhiteSpace(message)) return;
+            while (toastHost.Children.Count >= 3) toastHost.Children.RemoveAt(0);
+            string accent = level == "error" ? "ErrorBrush"
+                : level == "warn" ? "AttentionBrush"
+                : level == "success" ? "CompleteBrush"
+                : "TransferBrush";
+            string iconName = level == "error" || level == "warn" ? "alert"
+                : level == "success" ? "check"
+                : "info";
+
+            var card = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(11, 8, 8, 8),
+                Margin = new Thickness(0, 0, 0, 8),
+                Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 14, ShadowDepth = 3, Opacity = 0.25, Color = Colors.Black }
+            };
+            card.SetResourceReference(Border.BackgroundProperty, "MenuBrush");
+            card.SetResourceReference(Border.BorderBrushProperty, accent);
+
+            var row = new DockPanel { LastChildFill = true };
+            var closeBtn = new Button
+            {
+                Content = UiIcons.Icon("close", 11.5, "MutedBrush", 1.9),
+                Style = (Style)view.Resources["QuietButton"],
+                MinWidth = 22,
+                MinHeight = 22,
+                Padding = new Thickness(3),
+                Margin = new Thickness(6, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Top
+            };
+            closeBtn.Click += (s, e) => toastHost.Children.Remove(card);
+            DockPanel.SetDock(closeBtn, Dock.Right);
+            row.Children.Add(closeBtn);
+
+            FrameworkElement glyph = UiIcons.Icon(iconName, 14, accent, 1.9);
+            glyph.Margin = new Thickness(0, 2, 8, 0);
+            glyph.VerticalAlignment = VerticalAlignment.Top;
+            DockPanel.SetDock(glyph, Dock.Left);
+            row.Children.Add(glyph);
+
+            var textBlock = new TextBlock
+            {
+                Text = message,
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            textBlock.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+            row.Children.Add(textBlock);
+            card.Child = row;
+            toastHost.Children.Add(card);
+
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(level == "error" ? 6500 : 4200) };
+            timer.Tick += (s, e) =>
+            {
+                timer.Stop();
+                if (toastHost.Children.Contains(card)) toastHost.Children.Remove(card);
+            };
+            timer.Start();
         }
 
         private void ShowThemeMenu()
@@ -710,6 +800,15 @@ namespace CollaborationChatPreview
             SetBrush("CompleteBrush", "#059669", "#34D399");
             SetBrush("TransferBrush", "#2563EB", "#60A5FA");
             SetBrush("AttentionBrush", "#D97706", "#FBBF24");
+            SetBrush("ErrorBrush", "#DC2626", "#F87171");
+            SetBrush("DangerBgBrush", "#FEF2F2", "#2A1519");
+            SetBrush("DangerBorderBrush", "#FCA5A5", "#692730");
+            SetBrush("DiffAddTextBrush", "#166534", "#4ADE80");
+            SetBrush("DiffAddBgBrush", "#DCFCE7", "#2222C55E");
+            SetBrush("DiffDelTextBrush", "#991B1B", "#F87171");
+            SetBrush("DiffDelBgBrush", "#FEE2E2", "#22EF4444");
+            SetBrush("DiffHunkBrush", "#1D4ED8", "#60A5FA");
+            SetBrush("GridDotBrush", "#CBD5E1", "#253047");
             SetBrush("ScrollThumbBrush", "#CBD5E1", "#334155");
             SetBrush("MarkdownLinkBrush", "#2563EB", "#60A5FA");
             SetBrush("MarkdownCodeBrush", "#F1F5F9", "#0D1119");
@@ -719,27 +818,9 @@ namespace CollaborationChatPreview
             SetBrush("MenuBrush", "#FFFFFF", "#171C28");
             SetBrush("MenuLineBrush", "#E2E8F0", "#2A3347");
             SetBrush("MenuHoverBrush", "#EFF6FF", "#232D42");
-            var themeStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            var themeLabel = new TextBlock
-            {
-                Text = state.Theme == ThemeChoice.System ? "◐ 系统" : state.Theme == ThemeChoice.Light ? "☀ 浅色" : "☾ 深色",
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            var themeArrow = new System.Windows.Shapes.Path
-            {
-                Data = Geometry.Parse("M 0,1 L 3.4,4.4 L 6.8,1"),
-                StrokeThickness = 1.35,
-                StrokeStartLineCap = PenLineCap.Round,
-                StrokeEndLineCap = PenLineCap.Round,
-                StrokeLineJoin = PenLineJoin.Round,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(5, 1, 0, 0),
-                SnapsToDevicePixels = false
-            };
-            themeArrow.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "MutedBrush");
-            themeStack.Children.Add(themeLabel);
-            themeStack.Children.Add(themeArrow);
-            themeButton.Content = themeStack;
+            string themeIcon = state.Theme == ThemeChoice.System ? "monitor" : state.Theme == ThemeChoice.Light ? "sun" : "moon";
+            string themeName = state.Theme == ThemeChoice.System ? "系统" : state.Theme == ThemeChoice.Light ? "浅色" : "深色";
+            themeButton.Content = UiIcons.Label(themeIcon, themeName, 13, null, true);
             SetCaptionTheme();
         }
 
@@ -760,6 +841,9 @@ namespace CollaborationChatPreview
             int enabled = darkTheme ? 1 : 0;
             if (DwmSetWindowAttribute(handle, 20, ref enabled, sizeof(int)) != 0)
                 DwmSetWindowAttribute(handle, 19, ref enabled, sizeof(int));
+            Color panelColor = darkTheme ? Color.FromRgb(0x12, 0x16, 0x20) : Color.FromRgb(0xFF, 0xFF, 0xFF);
+            int colorRef = panelColor.R | (panelColor.G << 8) | (panelColor.B << 16);
+            DwmSetWindowAttribute(handle, 35, ref colorRef, sizeof(int));
         }
 
         private bool CanChangeMainAgent()

@@ -41,16 +41,10 @@ namespace CollaborationChatPreview
             Border frame = SurfaceDialog.Frame();
             var content = new DockPanel { LastChildFill = true };
 
-            var title = SurfaceMenus.Text("SSH / WSL 远程环境", "TextBrush", 18, true);
-            title.Margin = new Thickness(0, 0, 0, 5);
-            DockPanel.SetDock(title, Dock.Top);
-            content.Children.Add(title);
-
-            var hint = SurfaceMenus.Text("自动识别本机 ~/.ssh/config 中的 SSH 主机配置，同时也完整保留手动自定义 Host 与端口。\n建议提前在 ~/.ssh/config 配置好密钥免密登录。", "MutedBrush", 11.5);
-            hint.TextWrapping = TextWrapping.Wrap;
-            hint.Margin = new Thickness(0, 0, 0, 10);
-            DockPanel.SetDock(hint, Dock.Top);
-            content.Children.Add(hint);
+            var header = SurfaceDialog.Header(window, "SSH / WSL 远程环境",
+                "自动识别本机 ~/.ssh/config 中的 SSH 主机配置，同时也完整保留手动自定义 Host 与端口。建议提前在 ~/.ssh/config 配置好密钥免密登录。");
+            DockPanel.SetDock(header, Dock.Top);
+            content.Children.Add(header);
 
             var buttons = new DockPanel { LastChildFill = false, Margin = new Thickness(0, 12, 0, 0) };
             testButton = Button("测试连接");

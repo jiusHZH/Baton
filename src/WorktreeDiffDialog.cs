@@ -15,18 +15,20 @@ namespace CollaborationChatPreview
         private readonly StackPanel fileList;
         private readonly RichTextBox diffViewer;
         private readonly Button refreshButton;
+        private readonly Button mergeCleanButton;
         private readonly Button mergeButton;
         private readonly Button removeButton;
         private readonly Action<string, Action<bool, IDictionary<string, object>>> onCommand;
         private readonly Action onCleaned;
         private bool busy;
+        private bool mergedOnce;
 
         public WorktreeDiffDialog(Window owner, string paneName, string branch, string worktreePath, string baseDir,
             Action<string, Action<bool, IDictionary<string, object>>> onCommand, Action onCleaned)
         {
             this.onCommand = onCommand;
             this.onCleaned = onCleaned;
-            window = SurfaceDialog.NewWindow(owner, paneName + " · Git Worktree 审阅", 760);
+            window = SurfaceDialog.NewWindow(owner, paneName + " · Git Worktree 审阅", 780);
             window.MaxHeight = Math.Min(680, SystemParameters.WorkArea.Height - 36);
             window.Height = Math.Min(600, SystemParameters.WorkArea.Height - 48);
             window.SizeToContent = SizeToContent.Manual;
@@ -35,49 +37,46 @@ namespace CollaborationChatPreview
             var root = new DockPanel { LastChildFill = true };
 
             var header = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
-            var titleRow = new DockPanel();
             var branchBadge = new Border { CornerRadius = new CornerRadius(6), Padding = new Thickness(8, 3, 8, 3), VerticalAlignment = VerticalAlignment.Center };
             branchBadge.SetResourceReference(Border.BackgroundProperty, "InputBrush");
             branchBadge.Child = SurfaceMenus.Text("分支: " + branch, "TransferBrush", 11.5, true);
-            DockPanel.SetDock(branchBadge, Dock.Right);
-            titleRow.Children.Add(branchBadge);
-            titleRow.Children.Add(SurfaceMenus.Text(paneName + " · Worktree 变更审阅", "TextBrush", 17, true));
-            header.Children.Add(titleRow);
-
-            var pathInfo = SurfaceMenus.Text("隔离目录: " + worktreePath + "\n主仓库: " + baseDir, "MutedBrush", 11);
-            pathInfo.Margin = new Thickness(0, 5, 0, 0);
-            pathInfo.TextWrapping = TextWrapping.Wrap;
-            header.Children.Add(pathInfo);
+            header.Children.Add(SurfaceDialog.Header(window, paneName + " · Worktree 变更审阅",
+                "隔离目录: " + worktreePath + "\n主仓库: " + baseDir, branchBadge));
 
             summaryText = SurfaceMenus.Text("正在读取 Git Diff…", "TransferBrush", 12, true);
-            summaryText.Margin = new Thickness(0, 7, 0, 0);
+            summaryText.Margin = new Thickness(0, 2, 0, 0);
             header.Children.Add(summaryText);
             DockPanel.SetDock(header, Dock.Top);
             root.Children.Add(header);
 
             var footer = new DockPanel { LastChildFill = false, Margin = new Thickness(0, 12, 0, 0) };
-            refreshButton = MakeButton("刷新 Diff", false);
+            refreshButton = MakeButton("刷新 Diff", "QuietButton");
             refreshButton.Click += (s, e) => LoadDiff();
             DockPanel.SetDock(refreshButton, Dock.Left);
             footer.Children.Add(refreshButton);
 
-            removeButton = MakeButton("丢弃并清理 Worktree", false);
+            removeButton = MakeButton("丢弃并清理", "DangerButton");
             removeButton.Margin = new Thickness(8, 0, 0, 0);
-            removeButton.SetResourceReference(Control.ForegroundProperty, "AttentionBrush");
             removeButton.Click += (s, e) => ConfirmRemove();
             DockPanel.SetDock(removeButton, Dock.Left);
             footer.Children.Add(removeButton);
 
-            var closeBtn = MakeButton("关闭", false);
+            mergeCleanButton = MakeButton("合并并清理", "AccentButton");
+            mergeCleanButton.Click += (s, e) => ConfirmMerge(true);
+            DockPanel.SetDock(mergeCleanButton, Dock.Right);
+            footer.Children.Add(mergeCleanButton);
+
+            mergeButton = MakeButton("仅合并", "QuietButton");
+            mergeButton.Margin = new Thickness(0, 0, 6, 0);
+            mergeButton.Click += (s, e) => ConfirmMerge(false);
+            DockPanel.SetDock(mergeButton, Dock.Right);
+            footer.Children.Add(mergeButton);
+
+            var closeBtn = MakeButton("关闭", "QuietButton");
+            closeBtn.Margin = new Thickness(0, 0, 6, 0);
             closeBtn.IsCancel = true;
             DockPanel.SetDock(closeBtn, Dock.Right);
             footer.Children.Add(closeBtn);
-
-            mergeButton = MakeButton("合并到主工作区", true);
-            mergeButton.Margin = new Thickness(0, 0, 6, 0);
-            mergeButton.Click += (s, e) => ConfirmMerge();
-            DockPanel.SetDock(mergeButton, Dock.Right);
-            footer.Children.Add(mergeButton);
 
             DockPanel.SetDock(footer, Dock.Bottom);
             root.Children.Add(footer);
@@ -120,13 +119,13 @@ namespace CollaborationChatPreview
 
         public void Show() { window.ShowDialog(); }
 
-        private Button MakeButton(string label, bool primary)
+        private Button MakeButton(string label, string styleKey)
         {
             return new Button
             {
                 Content = label,
-                Style = (Style)window.FindResource(primary ? "AccentButton" : "QuietButton"),
-                Padding = new Thickness(10, 5, 10, 5)
+                Style = (Style)window.FindResource(styleKey),
+                Padding = new Thickness(11, 5, 11, 5)
             };
         }
 
@@ -134,6 +133,7 @@ namespace CollaborationChatPreview
         {
             busy = value;
             refreshButton.IsEnabled = !value;
+            mergeCleanButton.IsEnabled = !value;
             mergeButton.IsEnabled = !value;
             removeButton.IsEnabled = !value;
             if (message != null)
@@ -202,17 +202,17 @@ namespace CollaborationChatPreview
                 var run = new Run(line);
                 if (line.StartsWith("+") && !line.StartsWith("+++"))
                 {
-                    run.Foreground = new SolidColorBrush(Color.FromRgb(74, 222, 128));
-                    run.Background = new SolidColorBrush(Color.FromArgb(34, 34, 197, 94));
+                    run.SetResourceReference(TextElement.ForegroundProperty, "DiffAddTextBrush");
+                    run.SetResourceReference(TextElement.BackgroundProperty, "DiffAddBgBrush");
                 }
                 else if (line.StartsWith("-") && !line.StartsWith("---"))
                 {
-                    run.Foreground = new SolidColorBrush(Color.FromRgb(248, 113, 113));
-                    run.Background = new SolidColorBrush(Color.FromArgb(34, 239, 68, 68));
+                    run.SetResourceReference(TextElement.ForegroundProperty, "DiffDelTextBrush");
+                    run.SetResourceReference(TextElement.BackgroundProperty, "DiffDelBgBrush");
                 }
                 else if (line.StartsWith("@@") || line.StartsWith("diff --git"))
                 {
-                    run.Foreground = new SolidColorBrush(Color.FromRgb(96, 165, 250));
+                    run.SetResourceReference(TextElement.ForegroundProperty, "DiffHunkBrush");
                     run.FontWeight = FontWeights.SemiBold;
                 }
                 para.Inlines.Add(run);
@@ -221,29 +221,65 @@ namespace CollaborationChatPreview
             diffViewer.Document = doc;
         }
 
-        private void ConfirmMerge()
+        private void ConfirmMerge(bool cleanAfter)
         {
             if (busy) return;
-            if (!SurfaceDialog.Confirm(window, "合并 Worktree 到主工作区？",
-                "如果 Worktree 中有未提交修改，会先在临时分支上自动 commit，然后执行 git merge --no-ff 合并到主工作区（如遇冲突将自动中止保护主工作区）。",
-                null, "开始合并", "取消")) return;
+            if (!SurfaceDialog.Confirm(window,
+                cleanAfter ? "合并到主工作区并清理 Worktree？" : "合并 Worktree 到主工作区？",
+                cleanAfter
+                    ? "如果 Worktree 中有未提交修改，会先在临时分支自动 commit，再执行 git merge --no-ff 合并到主工作区；合并成功后自动清理临时 Worktree 目录与分支（如遇冲突自动中止保护主工作区）。"
+                    : "如果 Worktree 中有未提交修改，会先在临时分支上自动 commit，然后执行 git merge --no-ff 合并到主工作区（如遇冲突将自动中止保护主工作区）。",
+                null, cleanAfter ? "合并并清理" : "开始合并", "取消")) return;
             SetBusy(true, "正在合并到主工作区…");
             onCommand("merge", (ok, payload) =>
             {
                 if (!window.IsLoaded) return;
+                if (!ok)
+                {
+                    SetBusy(false);
+                    string err = payload != null && payload.ContainsKey("text") ? payload["text"] as string : "合并失败。";
+                    summaryText.Text = err;
+                    summaryText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorBrush");
+                    return;
+                }
+                mergedOnce = true;
+                removeButton.Content = "清理已合并 Worktree";
+                if (cleanAfter)
+                {
+                    SetBusy(true, "合并成功，正在清理临时 Worktree…");
+                    onCommand("remove", (rmOk, rmPayload) =>
+                    {
+                        if (!window.IsLoaded) return;
+                        SetBusy(false);
+                        if (rmOk)
+                        {
+                            onCleaned();
+                            window.DialogResult = true;
+                        }
+                        else
+                        {
+                            string rmErr = rmPayload != null && rmPayload.ContainsKey("text") ? rmPayload["text"] as string : "合并成功但清理失败。";
+                            summaryText.Text = rmErr;
+                            summaryText.SetResourceReference(TextBlock.ForegroundProperty, "AttentionBrush");
+                        }
+                    });
+                    return;
+                }
                 SetBusy(false);
-                string msg = payload != null && payload.ContainsKey("text") ? payload["text"] as string : (ok ? "合并成功。" : "合并失败。");
-                summaryText.Text = msg;
-                summaryText.SetResourceReference(TextBlock.ForegroundProperty, ok ? "CompleteBrush" : "AttentionBrush");
+                string msg = payload != null && payload.ContainsKey("text") ? payload["text"] as string : "合并成功。";
+                summaryText.Text = msg + "（可点击左下角「清理已合并 Worktree」移除临时分支）";
+                summaryText.SetResourceReference(TextBlock.ForegroundProperty, "CompleteBrush");
             });
         }
 
         private void ConfirmRemove()
         {
             if (busy) return;
-            if (!SurfaceDialog.Confirm(window, "丢弃并清理此 Worktree？",
-                "这会删除隔离的 Worktree 目录和临时分支，未合并的修改将丢失。主工作区不受影响。",
-                null, "确认清理", "取消")) return;
+            string title = mergedOnce ? "清理已合并的 Worktree？" : "丢弃并清理此 Worktree？";
+            string body = mergedOnce
+                ? "变更已合并至主工作区，现在将移除临时 Worktree 目录与分支并切回主工作区。"
+                : "这会删除隔离的 Worktree 目录和临时分支，未合并的修改将丢失。主工作区不受影响。";
+            if (!SurfaceDialog.Confirm(window, title, body, null, "确认清理", "取消")) return;
             SetBusy(true, "正在清理 Worktree…");
             onCommand("remove", (ok, payload) =>
             {

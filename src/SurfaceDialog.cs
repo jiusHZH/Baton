@@ -65,11 +65,13 @@ namespace CollaborationChatPreview
                 MaxHeight = Math.Min(maxHeight, SystemParameters.WorkArea.Height - 26),
                 FontFamily = owner.FontFamily, UseLayoutRounding = true
             };
-            foreach (string name in new[] { "MenuBrush", "MenuLineBrush", "SubHeaderBrush", "LineBrush", "TextBrush", "MutedBrush", "InputBrush", "AttentionBrush",
-                "HoverBrush", "AccentBrush", "AccentHoverBrush", "ScrollThumbBrush", "MenuHoverBrush", "TransferBrush", "CompleteBrush", "MainOutlineBrush", "SelectionBrush" })
-                dialog.Resources[name] = owner.FindResource(name);
-            foreach (string name in new[] { "SurfaceMenu", "SurfaceMenuItem", "SurfaceSeparator", "QuietButton", "ChipButton", "AccentButton", "EditorTextBox", "SurfaceCheckBox", "SurfaceSelectButton" })
-                dialog.Resources[name] = styles.FindResource(name);
+            foreach (System.Collections.DictionaryEntry entry in owner.Resources)
+                if (entry.Key is string && entry.Value is Brush) dialog.Resources[entry.Key] = entry.Value;
+            foreach (string name in new[] { "SurfaceMenu", "SurfaceMenuItem", "SurfaceSeparator", "QuietButton", "ChipButton", "InlineMetaButton", "AccentButton", "DangerButton", "EditorTextBox", "SurfaceCheckBox", "SurfaceSelectButton" })
+            {
+                object style = styles.TryFindResource(name);
+                if (style != null) dialog.Resources[name] = style;
+            }
             object scrollStyle = styles.TryFindResource(typeof(ScrollBar));
             if (scrollStyle != null) dialog.Resources[typeof(ScrollBar)] = scrollStyle;
             var backdrop = styles.FindName("DialogBackdrop") as Border;
@@ -92,6 +94,52 @@ namespace CollaborationChatPreview
                 };
             }
             return dialog;
+        }
+
+        internal static FrameworkElement Header(Window dialog, string title, string subtitle = null, UIElement trailing = null)
+        {
+            var outer = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
+            var bar = new DockPanel { LastChildFill = true, Background = Brushes.Transparent, Cursor = System.Windows.Input.Cursors.SizeAll };
+            bar.MouseLeftButtonDown += (sender, args) =>
+            {
+                if (args.ChangedButton == System.Windows.Input.MouseButton.Left)
+                {
+                    try { dialog.DragMove(); } catch (InvalidOperationException) { }
+                }
+            };
+            var close = new Button
+            {
+                Content = UiIcons.Icon("close", 13.5, "MutedBrush", 1.9),
+                Style = (Style)dialog.FindResource("QuietButton"),
+                MinWidth = 28,
+                MinHeight = 28,
+                Padding = new Thickness(5),
+                Margin = new Thickness(6, 0, 0, 0),
+                IsCancel = true,
+                ToolTip = "关闭 (Esc)"
+            };
+            System.Windows.Automation.AutomationProperties.SetName(close, "关闭弹窗");
+            DockPanel.SetDock(close, Dock.Right);
+            bar.Children.Add(close);
+            if (trailing != null)
+            {
+                DockPanel.SetDock(trailing, Dock.Right);
+                bar.Children.Add(trailing);
+            }
+            var titleText = SurfaceMenus.Text(title, "TextBrush", 16.5, true);
+            titleText.VerticalAlignment = VerticalAlignment.Center;
+            titleText.TextTrimming = TextTrimming.CharacterEllipsis;
+            bar.Children.Add(titleText);
+            outer.Children.Add(bar);
+
+            if (!string.IsNullOrWhiteSpace(subtitle))
+            {
+                var sub = SurfaceMenus.Text(subtitle, "MutedBrush", 11.5);
+                sub.TextWrapping = TextWrapping.Wrap;
+                sub.Margin = new Thickness(0, 5, 0, 0);
+                outer.Children.Add(sub);
+            }
+            return outer;
         }
 
         internal static Border Frame()
