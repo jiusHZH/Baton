@@ -1,0 +1,22 @@
+# Build outputs & downloaded NuGet cache
+bin/
+dist/
+obj/
+*.exe
+*.dll
+*.pdb
+*.zip
+
+# Local runtime & temporary worktrees
+.relaypane-worktrees/
+*.log
+*.tmp
+*.bak
+
+# IDE & OS metadata
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store

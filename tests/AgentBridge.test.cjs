@@ -1,0 +1,516 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const readline = require('node:readline');
+const {
+    AgentSession,
+    Coordinator,
+    recipe,
+    resolvePaneDirectory,
+    resolveTargetPane,
+    resolveAgentFamily,
+    userExplicitlyMentionedAgent,
+    matchChoiceFuzzy,
+    normalizeOrchestrator,
+    formatOrchestratorGuide,
+    worktreeCreate,
+    worktreeStatus,
+    worktreeMerge,
+    worktreeRemove,
+    formatCodexQuota,
+    formatAcpQuota,
+    validateSshConfig,
+    parseReviewDecision,
+    normalizeApprovalMode
+} = require('../src/AgentBridge.cjs');
+
+function wire(protocol, agent, main) {
+    let pending;
+    let permission;
+    const output = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n');
+    const sendReply = msg => {
+        const session = msg.params.sessionId;
+        output({ method: 'session/update', params: { sessionId: session, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'PRIVATE' } } } });
+        output({ method: 'session/update', params: { sessionId: 'other-session', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OTHER' } } } });
+        output({ method: 'session/update', params: { sessionId: session, update: { sessionUpdate: 'usage_update', used: 12000, size: 128000, cost: 0.025 } } });
+        if (msg.params.prompt.at(-1).text === 'split') {
+            output({ method: 'session/update', params: { sessionId: session, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Progress only' } } } });
+            output({ method: 'session/update', params: { sessionId: session, update: { sessionUpdate: 'tool_call', toolCallId: 'read', kind: 'read', title: 'README.md', status: 'in_progress' } } });
+            output({ method: 'session/update', params: { sessionId: session, update: { sessionUpdate: 'tool_call_update', toolCallId: 'read', status: 'completed' } } });
+        }
+        output({ method: 'session/update', params: { sessionId: session, update: { sessionUpdate: 'agent_message_chunk', messageId: 'answer',
+            content: { type: 'text', text: 'OK' } } } });
+        if (msg.params.prompt.at(-1).text === 'split') {
+            output({ method: 'session/update', params: { sessionId: session, update: { sessionUpdate: 'agent_message_chunk', messageId: 'footer',
+                content: { type: 'text', text: 'Final detail' } } } });
+        }
+        output({ id: msg.id, result: { stopReason: 'end_turn' } });
+    };
+    readline.createInterface({ input: process.stdin }).on('line', line => {
+        const msg = JSON.parse(line);
+        const respond = result => output({ id: msg.id, result });
+        if (msg.method === 'initialize') respond({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } });
+        if (msg.method === 'account/read') {
+            assert.equal(msg.params.refreshToken, false);
+            respond({ account: { type: 'chatgpt', planType: 'plus' }, requiresOpenaiAuth: true });
+        }
+        if (msg.method === 'account/rateLimits/read') {
+            respond({
+                rateLimits: {
+                    planType: 'plus',
+                    primary: { usedPercent: 34, windowMinutes: 300, resetsAt: 1796000000 },
+                    secondary: { usedPercent: 12, windowMinutes: 10080, resetsAt: 1796500000 }
+                }
+            });
+        }
+        if (msg.method === 'session/new') respond({ sessionId: 'opened' });
+        if (msg.method === 'session/resume') respond({});
+        if (msg.method === 'thread/start' || msg.method === 'thread/resume') {
+            assert.equal(msg.params.sandbox, undefined);
+            assert.equal(msg.params.approvalPolicy, 'on-request');
+            respond({ thread: { id: 'thread' } });
+        }
+        if (msg.method === 'thread/inject_items') { respond({}); }
+        if (msg.method === 'session/prompt') {
+            const input = msg.params.prompt.at(-1).text;
+            if (input === 'cancel') { pending = msg; return; }
+            if (input === 'ask') {
+                permission = msg;
+                output({ id: 'permission', method: 'session/request_permission', params: { sessionId: msg.params.sessionId,
+                    toolCall: { kind: 'execute', title: 'Mock tool' }, options: [{ kind: 'allow_once', optionId: 'once' }, { kind: 'reject_once', optionId: 'no' }] } });
+            } else sendReply(msg);
+        }
+        if (msg.id === 'permission' && !msg.method) {
+            assert.equal(msg.result.outcome.optionId, 'once');
+            sendReply(permission);
+        }
+        if (msg.method === 'session/cancel' && pending) output({ id: pending.id, result: { stopReason: 'cancelled' } });
+        if (msg.method === 'turn/start' && protocol === 'codex') {
+            const input = msg.params.input.at(-1).text;
+            respond({ turn: { id: 'turn' } });
+            if (input === 'cancel') return;
+            output({ method: 'item/reasoning/textDelta', params: { threadId: 'thread', delta: 'PRIVATE' } });
+            output({ method: 'item/started', params: { threadId: 'thread', turnId: 'turn', item: { type: 'commandExecution', command: 'git status' } } });
+            output({ method: 'thread/tokenUsage/updated', params: { threadId: 'thread', tokenUsage: { inputTokens: 4200, cachedInputTokens: 1200, outputTokens: 800, reasoningOutputTokens: 300 } } });
+            if (input === 'split') {
+                output({ method: 'item/completed', params: { threadId: 'thread', turnId: 'turn', item: { type: 'agentMessage', id: 'progress', phase: 'commentary', text: 'Progress only' } } });
+            }
+            output({ method: 'item/agentMessage/delta', params: { threadId: 'thread', turnId: 'turn', itemId: 'message', delta: 'O' } });
+            output({ method: 'item/completed', params: { threadId: 'thread', turnId: 'turn', item: { type: 'agentMessage', id: 'message', phase: 'final_answer', text: 'OK' } } });
+            output({ method: 'turn/completed', params: { threadId: 'thread', turn: { id: 'turn', status: 'completed' } } });
+        }
+        if (msg.method === 'turn/interrupt') {
+            respond({});
+            output({ method: 'turn/completed', params: { threadId: 'thread', turn: { id: 'turn', status: 'interrupted' } } });
+        }
+    });
+}
+
+if (process.argv[2] === 'wire') {
+    wire(...process.argv.slice(3));
+} else if (process.argv[2] === 'crash') {
+    process.stderr.write('fatal: mock auth token expired sk-1234567890abcdef\n');
+    process.exit(2);
+} else {
+    const test = require('node:test');
+    const room = {
+        id: '12000000000000000000000000000000',
+        main: 'codex',
+        directory: os.tmpdir(),
+        panes: [
+            { id: 'codex', agent: 'Codex', name: 'Codex', isMain: true },
+            { id: 'antigravity', agent: 'Antigravity', name: 'Antigravity', isMain: false },
+            { id: 'dsh', agent: 'Dsh', name: 'DSH', isMain: false },
+            { id: 'workbuddy', agent: 'WorkBuddy', name: 'WorkBuddy', isMain: false }
+        ],
+        sessionIds: {}
+    };
+
+    for (const pane of room.panes) {
+        test(`${pane.agent}: native protocol, private thought excluded, liveStatus and telemetry emitted`, async () => {
+            const protocol = pane.agent === 'Codex' ? 'codex' : 'acp';
+            const events = [];
+            const session = new AgentSession(pane, room, (type, value) => { events.push({ type, value }); return true; }, null,
+                () => ({ protocol, command: process.execPath, args: [__filename, 'wire', protocol, pane.agent, room.main], cwd: os.tmpdir() }),
+                { fetchDeepSeekBalance: async () => ({ ok: true, summary: '余 ¥42.50', lines: ['DeepSeek 余额 (CNY): 总计 ¥42.50'], level: 'ok' }) });
+            try {
+                await session.connect(protocol === 'codex' ? 'thread' : 'saved-id');
+                assert.equal(session.sessionId, protocol === 'codex' ? 'thread' : 'saved-id');
+                assert.match(await session.checkConnection(), /已连接/);
+                const quota = await session.readQuota();
+                if (pane.agent === 'Codex') assert.match(quota.summary, /5h余66%.*7d余88%/);
+                if (pane.agent === 'Dsh') assert.match(quota.summary, /余 ¥42.50/);
+                assert.equal(await session.prompt(protocol === 'acp' ? 'ask' : 'prompt', undefined, null, { approvalMode: 'bypass' }), 'OK');
+                assert.equal(JSON.stringify(events).includes('PRIVATE'), false);
+                assert.equal(JSON.stringify(events).includes('OTHER'), false);
+                assert.equal(events.some(event => event.type === 'liveStatus' && event.value.phase === 'thinking'), true);
+                assert.equal(events.some(event => event.type === 'telemetry'), true);
+                assert.equal(await session.prompt('split', undefined, null, { approvalMode: 'bypass' }), protocol === 'acp' ? 'OK\n\nFinal detail' : 'OK');
+                assert.equal(events.some(event => event.type === 'liveStatus' && event.value.phase === 'tool' && event.value.toolCount >= 1), true);
+                assert.equal(events.filter(event => event.type === 'presentation').at(-1).value.progress, 'Progress only');
+                const id = session.sessionId;
+                const pending = session.prompt('cancel', undefined, null, { approvalMode: 'bypass' });
+                session.stop();
+                await assert.rejects(pending, /已停止|未完成/);
+                assert.equal(await session.prompt('follow-up', undefined, null, { approvalMode: 'bypass' }), 'OK');
+                assert.equal(session.sessionId, id);
+            } finally { session.close(); }
+        });
+    }
+
+    test('same-family concurrent panes (Main Antigravity + Peer Antigravity #2 + Peer Antigravity #3) run in parallel cleanly', async () => {
+        const ws = {
+            id: '22000000000000000000000000000000',
+            main: 'antigravity',
+            directory: os.tmpdir(),
+            panes: [
+                { id: 'antigravity', agent: 'Antigravity', name: 'Antigravity', isMain: true },
+                { id: 'antigravity-2', agent: 'Antigravity', name: 'Antigravity #2', isMain: false },
+                { id: 'antigravity-3', agent: 'Antigravity', name: 'Antigravity #3', isMain: false }
+            ],
+            sessionIds: {}
+        };
+        const calls = [];
+        let coordinator;
+        coordinator = new Coordinator(() => {}, 'fixture', pane => ({
+            async connect() { this.sessionId = pane.id; },
+            async prompt(text) {
+                calls.push([pane.id, text]);
+                if (pane.id === 'antigravity') {
+                    const info = JSON.parse(await coordinator.tool(ws.id, 'antigravity', 'list_agents', {}));
+                    assert.deepEqual(info.agents.map(a => a.name), ['Antigravity #2', 'Antigravity #3']);
+                    const [r1, r2] = await Promise.all([
+                        coordinator.tool(ws.id, 'antigravity', 'ask_agent', { agent: 'Antigravity #2', message: 'task A', task_type: 'project' }),
+                        coordinator.tool(ws.id, 'antigravity', 'ask_agent', { agent: 'Antigravity#3', message: 'task B', task_type: 'chat' })
+                    ]);
+                    assert.equal(r1, 'reply-antigravity-2');
+                    assert.equal(r2, 'reply-antigravity-3');
+                    return 'all concurrent done';
+                }
+                await new Promise(r => setTimeout(r, 15));
+                return 'reply-' + pane.id;
+            },
+            close() {}
+        }));
+        await coordinator.fromUser({ workspace: ws, id: 'concurrent1', pane: 'antigravity', text: 'fan out' });
+        assert.equal(calls.filter(([id]) => id === 'antigravity-2').length, 1);
+        assert.equal(calls.filter(([id]) => id === 'antigravity-3').length, 1);
+    });
+
+    test('Git worktree lifecycle: create -> edit -> status/diff -> merge -> remove on real temp repo', async () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'relaypane-wt-e2e-'));
+        const repoDir = path.join(root, 'demo-repo');
+        fs.mkdirSync(repoDir, { recursive: true });
+        try {
+            execFileSync('git', ['init'], { cwd: repoDir, stdio: 'ignore' });
+            execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' });
+            execFileSync('git', ['config', 'user.email', 'test@local'], { cwd: repoDir, stdio: 'ignore' });
+            fs.writeFileSync(path.join(repoDir, 'app.txt'), 'line 1\n');
+            execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' });
+            execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+
+            const created = await worktreeCreate(repoDir, 'codex-2', 'Codex', null);
+            assert.ok(fs.existsSync(created.worktreePath));
+            assert.match(created.branch, /^relaypane\/codex-codex-2-/);
+
+            // Modify file in isolated worktree; main repo remains untouched
+            fs.writeFileSync(path.join(created.worktreePath, 'app.txt'), 'line 1\nline 2 from worktree\n');
+            fs.writeFileSync(path.join(created.worktreePath, 'new.txt'), 'brand new\n');
+            assert.equal(fs.readFileSync(path.join(repoDir, 'app.txt'), 'utf8'), 'line 1\n');
+
+            const status = await worktreeStatus(created.worktreePath, null);
+            assert.equal(status.fileCount, 2);
+            assert.match(status.diff, /\+line 2 from worktree/);
+            assert.match(status.diff, /new\.txt/);
+
+            const merged = await worktreeMerge(created.baseDir, created.worktreePath, created.branch, null);
+            assert.equal(merged.ok, true);
+            assert.equal(fs.readFileSync(path.join(repoDir, 'app.txt'), 'utf8').replace(/\r\n/g, '\n'), 'line 1\nline 2 from worktree\n');
+            assert.equal(fs.readFileSync(path.join(repoDir, 'new.txt'), 'utf8').replace(/\r\n/g, '\n'), 'brand new\n');
+
+            const removed = await worktreeRemove(created.baseDir, created.worktreePath, created.branch, null);
+            assert.equal(removed.ok, true);
+            assert.equal(fs.existsSync(created.worktreePath), false);
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true });
+        }
+    });
+
+    test('SSH validation rejects injection and builds safe remote + reverse-tunnel MCP recipes', () => {
+        assert.deepEqual(validateSshConfig({ host: 'wsl', port: '2222', directory: '/home/zihenghe/proj' }),
+            { host: 'wsl', port: 2222, directory: '/home/zihenghe/proj' });
+        assert.throws(() => validateSshConfig({ host: '-oProxyCommand=bad', directory: '/tmp' }), /主机名无效/);
+        assert.throws(() => validateSshConfig({ host: 'wsl;rm -rf /', directory: '/tmp' }), /主机名无效/);
+        assert.throws(() => validateSshConfig({ host: 'wsl', directory: 'C:\\proj' }), /Linux 绝对路径/);
+        assert.throws(() => validateSshConfig({ host: 'wsl', port: '99999', directory: '/tmp' }), /端口/);
+
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relaypane-ssh-test-'));
+        const endpoint = path.join(tmpDir, 'endpoint.json');
+        fs.writeFileSync(endpoint, JSON.stringify({ port: 43210, token: 'tok123456' }));
+        const prevSsh = process.env.COLLAB_SSH;
+        try {
+            process.env.COLLAB_SSH = process.execPath;
+            const ws = {
+                directory: tmpDir,
+                main: 'antigravity',
+                ssh: { host: 'wsl-ubuntu', port: '2222', directory: "/home/zihenghe/my'proj" },
+                panes: [
+                    { id: 'antigravity', agent: 'Antigravity', name: 'Antigravity', isMain: true, useSsh: true },
+                    { id: 'codex-2', agent: 'Codex', name: 'Codex #2', isMain: false, useSsh: true, worktreePath: '/home/zihenghe/.relaypane-worktrees/proj-codex-2' }
+                ]
+            };
+            const peerCodex = recipe(ws.panes[1], ws, null);
+            assert.equal(peerCodex.remote, true);
+            assert.equal(peerCodex.agentDirectory, '/home/zihenghe/.relaypane-worktrees/proj-codex-2');
+            assert.equal(peerCodex.args.includes('-R'), false);
+
+            const mainAgy = recipe(ws.panes[0], ws, { name: 'local_collaboration', endpoint, room: room.id, source: 'antigravity' });
+            assert.equal(mainAgy.remote, true);
+            assert.ok(mainAgy.args.includes('-R') && mainAgy.args.includes('127.0.0.1:43210:127.0.0.1:43210'));
+            assert.ok(mainAgy.remoteMcp && mainAgy.remoteMcp.command === 'node');
+            assert.ok(mainAgy.args.at(-1).includes('RELAYPANE_MCP_PORT=') && mainAgy.args.at(-1).includes('43210'));
+        } finally {
+            if (prevSsh === undefined) delete process.env.COLLAB_SSH; else process.env.COLLAB_SSH = prevSsh;
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    });
+
+    test('3-mode approval: manual prompts user for main, delegates peer approval to main agent, and falls back safely', async () => {
+        const events = [];
+        let reviewReply = '{"allow": true, "reason": "只读查询安全"}';
+        let reviewError = null;
+        let peerAllowedResults = [];
+
+        const ws = {
+            id: '33000000000000000000000000000000',
+            main: 'antigravity',
+            directory: os.tmpdir(),
+            panes: [
+                { id: 'antigravity', agent: 'Antigravity', name: 'Antigravity', isMain: true },
+                { id: 'codex', agent: 'Codex', name: 'Codex', isMain: false }
+            ],
+            preferences: { antigravity: { approval: 'manual' }, codex: { approval: 'manual' } },
+            sessionIds: {}
+        };
+
+        let coordinator;
+        coordinator = new Coordinator(event => {
+            events.push(event);
+            if (event.type === 'approval') coordinator.approvalDecision(event.id, event.pane === 'codex');
+        }, 'fixture', (pane, workspace, observer, mcp, resolver, extras) => {
+            if (extras?.reviewerMode) {
+                return {
+                    async connect() { this.sessionId = 'reviewer'; },
+                    async prompt() { if (reviewError) throw reviewError; return reviewReply; },
+                    close() {}
+                };
+            }
+            return {
+                async connect() { this.sessionId = pane.id; },
+                async prepareSettings(prefs) { return { approvalMode: normalizeApprovalMode(prefs?.approval) }; },
+                async prompt() {
+                    if (pane.id === 'antigravity') {
+                        const mainDecision = await observer('approval', { kind: 'execute', text: 'rm -rf /tmp/demo' });
+                        assert.equal(mainDecision, false);
+                        await coordinator.tool(ws.id, 'antigravity', 'ask_agent', { agent: 'Codex', message: 'step1' });
+                        return 'main done';
+                    }
+                    reviewReply = '{"allow": true, "reason": "只读查看状态"}';
+                    reviewError = null;
+                    peerAllowedResults.push(await observer('approval', { kind: 'execute', text: 'git status' }));
+
+                    reviewReply = '{"allow": false, "reason": "不允许删除文件"}';
+                    peerAllowedResults.push(await observer('approval', { kind: 'delete', text: 'rm -rf src' }));
+
+                    reviewError = new Error('主 Agent 暂时不可用');
+                    peerAllowedResults.push(await observer('approval', { kind: 'edit', text: 'edit app.js' }));
+                    return 'peer done';
+                },
+                close() {}
+            };
+        });
+
+        await coordinator.fromUser({ workspace: ws, id: 'run1', pane: 'antigravity', text: 'test approvals' });
+        assert.deepEqual(peerAllowedResults, [true, false, true]);
+        const logs = events.filter(e => e.type === 'approvalLog');
+        assert.equal(logs.length, 3);
+        assert.equal(logs[0].allow, true);
+        assert.equal(logs[1].allow, false);
+        assert.equal(logs[2].fallback, true);
+    });
+
+    test('quota formatters, stderr sanitization, and Codex thread/list discovery', async () => {
+        const warn = formatCodexQuota({
+            rate_limits: { plan_type: 'plus', primary: { used_percent: 85, window_minutes: 300 }, secondary: { used_percent: 40, window_minutes: 10080 } }
+        }, { input_tokens: 5000, output_tokens: 1500 });
+        assert.equal(warn.level, 'warn');
+        assert.match(warn.summary, /5h余15%.*7d余60%/);
+
+        const dsh = formatAcpQuota('Dsh', { used: 14388, size: 65536, cost: 0.0412 }, { ok: true, summary: '余 ¥18.20', lines: ['DeepSeek 余额: ¥18.20'], level: 'ok' });
+        assert.equal(dsh.level, 'ok');
+
+        const crashSession = new AgentSession(room.panes[1], room, () => {}, null,
+            () => ({ protocol: 'acp', command: process.execPath, args: [__filename, 'crash'], cwd: os.tmpdir() }));
+        await assert.rejects(crashSession.connect(), error => {
+            assert.match(error.message, /mock auth token expired/);
+            assert.match(error.message, /\[已隐藏\]/);
+            assert.equal(error.message.includes('sk-1234567890abcdef'), false);
+            return true;
+        });
+
+        const codexSession = new AgentSession(room.panes[0], room, () => {}, null,
+            () => ({ protocol: 'codex', remote: true, sshHost: 'wsl', agentDirectory: '/home/zihenghe/Jobin' }));
+        codexSession.peer = {
+            closed: false, closing: false,
+            async call() {
+                return {
+                    data: [
+                        { id: 't1', cwd: '/home/zihenghe/Jobin', updatedAt: 3000 },
+                        { id: 't2', cwd: '/home/zihenghe/.relaypane-worktrees/Jobin-codex-a1', updatedAt: 9999 }
+                    ]
+                };
+            }
+        };
+        const discovered = await codexSession.discoverProjects();
+        assert.deepEqual(discovered.map(p => p.path), ['/home/zihenghe/Jobin']);
+        assert.deepEqual(parseReviewDecision('{"allow": true, "reason": "ok"}'), { allow: true, reason: 'ok' });
+        assert.equal(resolvePaneDirectory({ id: 'p2', agent: 'Codex', useSsh: false, worktreePath: 'D:\\wt' }, room), 'D:\\wt');
+    });
+
+    test('orchestrator policy defaults, fuzzy model matching, and dynamic spawn/ask/close lifecycle', async () => {
+        const policy = normalizeOrchestrator(null);
+        assert.equal(policy.autoSpawnEnabled, true);
+        assert.deepEqual(policy.roles.map(r => r.agent), ['Codex', 'Antigravity', 'WorkBuddy', 'Dsh']);
+        assert.equal(policy.roles.find(r => r.agent === 'Codex').defaultModel, 'GPT 6.2 sol');
+        assert.equal(policy.roles.find(r => r.agent === 'WorkBuddy').defaultModel, 'GLM 5.3 flash');
+        assert.equal(policy.roles.find(r => r.agent === 'Antigravity').defaultModel, 'hydrogen');
+        const dshRole = policy.roles.find(r => r.agent === 'Dsh');
+        assert.equal(dshRole.defaultModel, 'DeepSeek-V4.1 flash');
+        assert.equal(dshRole.allowAutoSpawn, false);
+
+        assert.equal(resolveAgentFamily('CodeBuddy'), 'WorkBuddy');
+        assert.equal(resolveAgentFamily('DeepSeek'), 'Dsh');
+        assert.equal(userExplicitlyMentionedAgent('请帮我重构登录模块', 'Dsh'), false);
+        assert.equal(userExplicitlyMentionedAgent('请用 DeepSeek 帮我翻译这段文本', 'Dsh'), true);
+
+        const choices = [
+            { value: 'gpt-6.2-sol', label: 'GPT 6.2 Sol' },
+            { value: 'glm-5.3-flash', label: 'GLM 5.3 Flash' },
+            { value: 'gemini-hydrogen', label: 'Hydrogen' },
+            { value: 'deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash' }
+        ];
+        assert.equal(matchChoiceFuzzy(choices, 'GPT 6.2 sol'), 'gpt-6.2-sol');
+        assert.equal(matchChoiceFuzzy(choices, 'GLM 5.3 flash'), 'glm-5.3-flash');
+        assert.equal(matchChoiceFuzzy(choices, 'hydrogen'), 'gemini-hydrogen');
+        assert.equal(matchChoiceFuzzy(choices, 'DeepSeek-V4.1 flash'), 'deepseek-v4.1-flash');
+        assert.equal(matchChoiceFuzzy(choices, 'non-existent-model'), undefined);
+
+        const guide = formatOrchestratorGuide(policy, { main: 'antigravity', panes: [{ id: 'antigravity', agent: 'Antigravity' }] });
+        assert.match(guide, /GPT 6\.2 sol/);
+        assert.match(guide, /DO NOT auto-spawn/);
+
+        // Dynamic spawn -> ask -> close flow starting with ZERO pre-opened peers
+        const events = [];
+        const ws = {
+            id: '44000000000000000000000000000000',
+            main: 'antigravity',
+            directory: os.tmpdir(),
+            panes: [{ id: 'antigravity', agent: 'Antigravity', name: 'Antigravity', isMain: true }],
+            orchestrator: policy,
+            preferences: { antigravity: { approval: 'manual' } },
+            sessionIds: {}
+        };
+        let spawnedCounter = 0;
+        let coordinator;
+        coordinator = new Coordinator(event => {
+            events.push(event);
+            if (event.type === 'spawnRequest') {
+                spawnedCounter++;
+                const newId = `${event.agent.toLowerCase()}-auto-${spawnedCounter}`;
+                coordinator.spawnResult({
+                    id: event.id,
+                    ok: true,
+                    pane: {
+                        id: newId,
+                        agent: event.agent,
+                        name: event.role || `${event.agent} #${spawnedCounter}`,
+                        isMain: false,
+                        useSsh: false,
+                        directory: ''
+                    }
+                });
+            } else if (event.type === 'closePaneRequest') {
+                coordinator.closePaneResult({ id: event.id, ok: true, text: 'closed ok' });
+            }
+        }, 'fixture', pane => ({
+            async connect() { this.sessionId = pane.id; },
+            async prepareSettings(prefs) { return { prefs }; },
+            async prompt(text) {
+                if (pane.id === 'antigravity') {
+                    if (text === '请帮我做后端性能优化') {
+                        // 1. Proactively trying to spawn DeepSeek without user mention MUST fail
+                        await assert.rejects(
+                            coordinator.tool(ws.id, 'antigravity', 'spawn_agent', { agent: 'DeepSeek', reason: '随便试试' }),
+                            /禁止主动拉起/
+                        );
+                        // 2. Spawning Codex (P1, allowed) succeeds with user's default model hint
+                        const spawnedRaw = await coordinator.tool(ws.id, 'antigravity', 'spawn_agent', {
+                            agent: 'Codex',
+                            role: 'Codex · 后端探索',
+                            reason: '需要高技术能力进行后端架构优化',
+                            effort_hint: 'xhigh'
+                        });
+                        const spawned = JSON.parse(spawnedRaw);
+                        assert.equal(spawned.ok, true);
+                        assert.equal(spawned.pane.name, 'Codex · 后端探索');
+                        assert.equal(spawned.pane.modelHint, 'GPT 6.2 sol');
+                        assert.equal(spawned.pane.effortHint, 'xhigh');
+
+                        // 3. Immediately delegate via ask_agent to the dynamically spawned pane
+                        const reply = await coordinator.tool(ws.id, 'antigravity', 'ask_agent', {
+                            agent: spawned.pane.name,
+                            message: '分析连接池瓶颈',
+                            task_type: 'project'
+                        });
+                        assert.equal(reply, 'codex backend ok');
+
+                        // 4. Close the idle spawned pane cleanly
+                        const closed = JSON.parse(await coordinator.tool(ws.id, 'antigravity', 'close_agent', {
+                            agent: spawned.pane.name,
+                            reason: '已完成'
+                        }));
+                        assert.equal(closed.ok, true);
+                        return 'main orchestrated ok';
+                    }
+                    // Turn 2: User explicitly requests DeepSeek -> allowed (with requireConfirm=true)
+                    const dsSpawned = JSON.parse(await coordinator.tool(ws.id, 'antigravity', 'spawn_agent', {
+                        agent: 'DeepSeek',
+                        role: 'DSH · 指定任务',
+                        reason: '用户明确点名使用 DeepSeek'
+                    }));
+                    assert.equal(dsSpawned.ok, true);
+                    return 'deepseek explicitly allowed';
+                }
+                return pane.agent === 'Codex' ? 'codex backend ok' : 'other ok';
+            },
+            close() {}
+        }));
+
+        await coordinator.fromUser({ workspace: ws, id: 'run-orch-1', pane: 'antigravity', text: '请帮我做后端性能优化' });
+        const spawnEv1 = events.find(e => e.type === 'spawnRequest' && e.agent === 'Codex');
+        assert.ok(spawnEv1);
+        assert.equal(spawnEv1.modelHint, 'GPT 6.2 sol');
+        assert.equal(spawnEv1.effortHint, 'xhigh');
+        assert.equal(spawnEv1.requireConfirm, false);
+
+        await coordinator.fromUser({ workspace: ws, id: 'run-orch-2', pane: 'antigravity', text: '请用 DeepSeek 帮我跑个对照分析' });
+        const spawnEv2 = events.find(e => e.type === 'spawnRequest' && e.agent === 'Dsh');
+        assert.ok(spawnEv2);
+        assert.equal(spawnEv2.requireConfirm, true);
+        assert.equal(spawnEv2.modelHint, 'DeepSeek-V4.1 flash');
+    });
+}

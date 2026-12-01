@@ -1,0 +1,356 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Runtime.Serialization;
+using System.Runtime.Serialization.Json;
+
+namespace CollaborationChatPreview
+{
+    internal enum ThemeChoice { System, Light, Dark }
+    internal enum AgentKind { None, Codex, Antigravity, Dsh, WorkBuddy }
+    internal enum PanePlacement { Auto, Left, Right, Top, Bottom }
+
+    [DataContract]
+    internal sealed class SshConfig
+    {
+        [DataMember(EmitDefaultValue = false)] public string Host;
+        [DataMember(EmitDefaultValue = false)] public string Port;
+        [DataMember(EmitDefaultValue = false)] public string Directory;
+        [DataMember(EmitDefaultValue = false)] public bool DefaultForNewPanes;
+
+        public bool IsConfigured
+        {
+            get { return !string.IsNullOrWhiteSpace(Host) && !string.IsNullOrWhiteSpace(Directory); }
+        }
+
+        public SshConfig Clone()
+        {
+            return new SshConfig
+            {
+                Host = Host,
+                Port = Port,
+                Directory = Directory,
+                DefaultForNewPanes = DefaultForNewPanes
+            };
+        }
+    }
+
+    [DataContract]
+    internal sealed class KnownProject
+    {
+        [DataMember] public string Name;
+        [DataMember] public string Path;
+        [DataMember(EmitDefaultValue = false)] public bool UseSsh;
+        [DataMember(EmitDefaultValue = false)] public string SshHost;
+        [DataMember(EmitDefaultValue = false)] public string Source;
+        [DataMember(EmitDefaultValue = false)] public long UpdatedAt;
+    }
+
+    [DataContract]
+    internal sealed class AgentRolePreference
+    {
+        [DataMember] public AgentKind Agent;
+        [DataMember] public bool AllowAutoSpawn;
+        [DataMember] public int Priority;
+        [DataMember(EmitDefaultValue = false)] public string DefaultModel;
+        [DataMember(EmitDefaultValue = false)] public string DefaultEffort;
+        [DataMember(EmitDefaultValue = false)] public string DefaultApproval;
+        [DataMember(EmitDefaultValue = false)] public string Description;
+
+        public AgentRolePreference Clone()
+        {
+            return new AgentRolePreference
+            {
+                Agent = Agent,
+                AllowAutoSpawn = AllowAutoSpawn,
+                Priority = Priority,
+                DefaultModel = DefaultModel,
+                DefaultEffort = DefaultEffort,
+                DefaultApproval = DefaultApproval,
+                Description = Description
+            };
+        }
+    }
+
+    [DataContract]
+    internal sealed class OrchestratorPolicy
+    {
+        [DataMember] public bool AutoSpawnEnabled = true;
+        [DataMember] public bool ConfirmBeforeSpawn;
+        [DataMember] public bool AutoWorktreeForPeers = true;
+        [DataMember] public int MaxAutoPeers = 3;
+        [DataMember(EmitDefaultValue = false)] public string GlobalGuidance;
+        [DataMember(EmitDefaultValue = false)] public List<AgentRolePreference> Roles;
+
+        public static OrchestratorPolicy CreateDefault()
+        {
+            return new OrchestratorPolicy
+            {
+                AutoSpawnEnabled = true,
+                ConfirmBeforeSpawn = false,
+                AutoWorktreeForPeers = true,
+                MaxAutoPeers = 3,
+                GlobalGuidance =
+                    "默认由主 Agent 独立完成简单问答、解释或小范围改动，绝不要为了“不让副 Agent 空着”而强行拆活。" +
+                    "仅当任务明确命中某兵种特长，或具备真实并行/专业化收益时，再依据各兵种优先级与说明调用 spawn_agent 按需拉起副 Agent，并通过 ask_agent 下发清晰分工。" +
+                    "严禁主动拉起标记为“禁止主动选择/仅用户明确点名”的兵种。",
+                Roles = new List<AgentRolePreference>
+                {
+                    new AgentRolePreference
+                    {
+                        Agent = AgentKind.Codex,
+                        AllowAutoSpawn = true,
+                        Priority = 1,
+                        DefaultModel = "GPT 6.2 sol",
+                        DefaultEffort = "high",
+                        DefaultApproval = "manual",
+                        Description = "适合进行技术探索、后端工程实践等需要高超技术能力的活。默认选用 GPT 6.2 sol 模型，推理程度按需调到高或者极高，选择优先度最高。"
+                    },
+                    new AgentRolePreference
+                    {
+                        Agent = AgentKind.Antigravity,
+                        AllowAutoSpawn = true,
+                        Priority = 2,
+                        DefaultModel = "hydrogen",
+                        DefaultEffort = "high",
+                        DefaultApproval = "manual",
+                        Description = "默认选用 hydrogen 模型，推理程度调为高，定位位于 Workbuddy 与 Codex 之间。"
+                    },
+                    new AgentRolePreference
+                    {
+                        Agent = AgentKind.WorkBuddy,
+                        AllowAutoSpawn = true,
+                        Priority = 3,
+                        DefaultModel = "GLM 5.3 flash",
+                        DefaultEffort = "high",
+                        DefaultApproval = "manual",
+                        Description = "默认使用 GLM 5.3 flash 模型，推理程度为高。一般适用于脏活累活，不需要很强的推理能力，但是需要跑掉较多配额的那种重活。"
+                    },
+                    new AgentRolePreference
+                    {
+                        Agent = AgentKind.Dsh,
+                        AllowAutoSpawn = false,
+                        Priority = 4,
+                        DefaultModel = "DeepSeek-V4.1 flash",
+                        DefaultEffort = "high",
+                        DefaultApproval = "manual",
+                        Description = "默认选择 DeepSeek-V4.1 flash 模型，思考程度调为高。这是最不优先选择的模型，不要主动选择它，除非用户明确指出，因为它用的是 API 计价。"
+                    }
+                }
+            };
+        }
+
+        public OrchestratorPolicy Clone()
+        {
+            var copy = new OrchestratorPolicy
+            {
+                AutoSpawnEnabled = AutoSpawnEnabled,
+                ConfirmBeforeSpawn = ConfirmBeforeSpawn,
+                AutoWorktreeForPeers = AutoWorktreeForPeers,
+                MaxAutoPeers = MaxAutoPeers,
+                GlobalGuidance = GlobalGuidance,
+                Roles = Roles == null ? new List<AgentRolePreference>() : Roles.Select(r => r.Clone()).ToList()
+            };
+            copy.EnsureNormalized();
+            return copy;
+        }
+
+        public AgentRolePreference RoleFor(AgentKind agent)
+        {
+            EnsureNormalized();
+            return Roles.FirstOrDefault(r => r.Agent == agent);
+        }
+
+        public void EnsureNormalized()
+        {
+            var defaults = CreateDefault();
+            if (MaxAutoPeers < 1) MaxAutoPeers = 1;
+            if (MaxAutoPeers > 5) MaxAutoPeers = 5;
+            if (string.IsNullOrWhiteSpace(GlobalGuidance)) GlobalGuidance = defaults.GlobalGuidance;
+            if (Roles == null) Roles = new List<AgentRolePreference>();
+            foreach (AgentRolePreference fallback in defaults.Roles)
+            {
+                AgentRolePreference existing = Roles.FirstOrDefault(r => r.Agent == fallback.Agent);
+                if (existing == null)
+                {
+                    Roles.Add(fallback.Clone());
+                }
+                else
+                {
+                    if (existing.Priority < 1 || existing.Priority > 4) existing.Priority = fallback.Priority;
+                    if (string.IsNullOrWhiteSpace(existing.DefaultApproval)) existing.DefaultApproval = fallback.DefaultApproval;
+                    if (existing.Description == null) existing.Description = fallback.Description;
+                }
+            }
+            Roles = Roles.Where(r => r.Agent != AgentKind.None)
+                .GroupBy(r => r.Agent)
+                .Select(g => g.First())
+                .OrderBy(r => r.Priority)
+                .ThenBy(r => (int)r.Agent)
+                .ToList();
+        }
+    }
+
+    [DataContract]
+    internal sealed class ChatState
+    {
+        [DataMember] public ThemeChoice Theme;
+        [DataMember] public List<Conversation> Conversations = new List<Conversation>();
+        [DataMember(EmitDefaultValue = false)] public string ActiveConversationId;
+        [DataMember(EmitDefaultValue = false)] public List<AgentLaunchSettings> Launchers;
+        [DataMember(EmitDefaultValue = false)] public SshConfig DefaultSsh;
+        [DataMember(EmitDefaultValue = false)] public List<KnownProject> DiscoveredProjects;
+        [DataMember(EmitDefaultValue = false)] public OrchestratorPolicy Orchestrator;
+    }
+
+    [DataContract]
+    internal sealed class Conversation
+    {
+        [DataMember] public string Id;
+        [DataMember] public string Title;
+        [DataMember] public DateTime UpdatedAt;
+        [DataMember(EmitDefaultValue = false)] public List<ChatMessage> Messages;
+        [DataMember(EmitDefaultValue = false)] public List<ChatPane> Panes;
+        [DataMember(EmitDefaultValue = false)] public string ProjectDirectory;
+        [DataMember(EmitDefaultValue = false)] public SshConfig Ssh;
+        [DataMember(EmitDefaultValue = false)] public string LayoutMode;
+        [DataMember(EmitDefaultValue = false)] public string RosterNotice;
+        [DataMember(EmitDefaultValue = false)] public DateTime? ArchivedAt;
+        [DataMember(EmitDefaultValue = false)] public List<CollaborationExchange> Exchanges;
+    }
+
+    [DataContract]
+    internal sealed class AgentLaunchSettings
+    {
+        [DataMember] public AgentKind Agent;
+        [DataMember] public string Path;
+        [DataMember(EmitDefaultValue = false)] public string Distribution;
+    }
+
+    [DataContract]
+    internal sealed class ChatPane
+    {
+        [DataMember(EmitDefaultValue = false)] public string Id;
+        [DataMember(EmitDefaultValue = false)] public string DisplayName;
+        [DataMember] public AgentKind Agent;
+        [DataMember] public bool IsMain;
+        [DataMember] public bool IsClosed;
+        [DataMember(EmitDefaultValue = false)] public PanePlacement Placement;
+        [DataMember(EmitDefaultValue = false)] public bool UseSsh;
+        [DataMember(EmitDefaultValue = false)] public string WorkingDirectory;
+        [DataMember(EmitDefaultValue = false)] public string WorktreePath;
+        [DataMember(EmitDefaultValue = false)] public string WorktreeBranch;
+        [DataMember(EmitDefaultValue = false)] public string WorktreeBaseDir;
+        [DataMember(EmitDefaultValue = false)] public string SessionId;
+        [DataMember(EmitDefaultValue = false)] public Dictionary<string, string> Preferences;
+        [DataMember(EmitDefaultValue = false)] public string SettingsCaption;
+        [DataMember(EmitDefaultValue = false)] public string LastQuotaSummary;
+        [DataMember(EmitDefaultValue = false)] public string LastQuotaDetail;
+        [DataMember(EmitDefaultValue = false)] public string LastQuotaLevel;
+        [DataMember] public List<ChatMessage> Messages = new List<ChatMessage>();
+
+        public bool HasWorktree
+        {
+            get { return !string.IsNullOrWhiteSpace(WorktreePath) && !string.IsNullOrWhiteSpace(WorktreeBranch); }
+        }
+    }
+
+    [DataContract]
+    internal sealed class ChatMessage
+    {
+        [DataMember] public bool FromUser;
+        [DataMember] public string Text;
+        [DataMember] public DateTime CreatedAt;
+        [DataMember(EmitDefaultValue = false)] public string Speaker;
+        [DataMember(EmitDefaultValue = false)] public bool IsFinalReply;
+        [DataMember(EmitDefaultValue = false)] public bool Acknowledged;
+    }
+
+    [DataContract]
+    internal sealed class CollaborationExchange
+    {
+        [DataMember] public string Id;
+        [DataMember] public AgentKind Target;
+        [DataMember(EmitDefaultValue = false)] public string TargetPaneId;
+        [DataMember] public string Status;
+    }
+
+    internal sealed class StateStore
+    {
+        private readonly string directory;
+        private readonly string statePath;
+
+        public StateStore(string directory)
+        {
+            this.directory = directory;
+            statePath = Path.Combine(directory, "history.json");
+        }
+
+        public ChatState Load()
+        {
+            ChatState current = Read(statePath) ?? Read(statePath + ".bak") ?? new ChatState();
+            foreach (Conversation conversation in current.Conversations) NormalizePanes(conversation);
+            if (current.Orchestrator == null) current.Orchestrator = OrchestratorPolicy.CreateDefault();
+            else current.Orchestrator.EnsureNormalized();
+            return current;
+        }
+
+        private static void NormalizePanes(Conversation conversation)
+        {
+            if (conversation.Panes == null) return;
+            var usedIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (ChatPane pane in conversation.Panes)
+            {
+                if (pane.Messages == null) pane.Messages = new List<ChatMessage>();
+                if (string.IsNullOrWhiteSpace(pane.Id))
+                {
+                    string baseId = pane.Agent == AgentKind.None ? "main" : pane.Agent.ToString();
+                    string candidate = baseId;
+                    int suffix = 2;
+                    while (usedIds.Contains(candidate)) { candidate = baseId + "-" + suffix; suffix++; }
+                    pane.Id = candidate;
+                }
+                usedIds.Add(pane.Id);
+            }
+            if (conversation.Exchanges != null)
+            {
+                foreach (CollaborationExchange ex in conversation.Exchanges)
+                    if (string.IsNullOrWhiteSpace(ex.TargetPaneId) && ex.Target != AgentKind.None)
+                        ex.TargetPaneId = ex.Target.ToString();
+            }
+        }
+
+        private static ChatState Read(string path)
+        {
+            if (!File.Exists(path)) return null;
+            try
+            {
+                using (FileStream stream = File.OpenRead(path))
+                {
+                    var state = (ChatState)new DataContractJsonSerializer(typeof(ChatState)).ReadObject(stream);
+                    return state != null && state.Conversations != null ? state : null;
+                }
+            }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+            catch (SerializationException) { return null; }
+        }
+
+        public void Save(ChatState state)
+        {
+            Directory.CreateDirectory(directory);
+            string temporaryPath = statePath + ".tmp";
+            using (var stream = new FileStream(temporaryPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                new DataContractJsonSerializer(typeof(ChatState)).WriteObject(stream, state);
+                stream.Flush(true);
+            }
+
+            if (File.Exists(statePath))
+                File.Replace(temporaryPath, statePath, statePath + ".bak", true);
+            else
+                File.Move(temporaryPath, statePath);
+        }
+    }
+}
