@@ -215,9 +215,31 @@ namespace CollaborationChatPreview
         [DataMember(EmitDefaultValue = false)] public string ProjectDirectory;
         [DataMember(EmitDefaultValue = false)] public SshConfig Ssh;
         [DataMember(EmitDefaultValue = false)] public string LayoutMode;
+        [DataMember(EmitDefaultValue = false)] public CanvasViewportState CanvasViewport;
         [DataMember(EmitDefaultValue = false)] public string RosterNotice;
         [DataMember(EmitDefaultValue = false)] public DateTime? ArchivedAt;
         [DataMember(EmitDefaultValue = false)] public List<CollaborationExchange> Exchanges;
+    }
+
+    [DataContract]
+    internal sealed class CanvasViewportState
+    {
+        [DataMember(EmitDefaultValue = false)] public double Zoom;
+        [DataMember(EmitDefaultValue = false)] public double OffsetX;
+        [DataMember(EmitDefaultValue = false)] public double OffsetY;
+        [DataMember(EmitDefaultValue = false)] public bool HideGrid;
+        [DataMember(EmitDefaultValue = false)] public bool ShowMinimap;
+    }
+
+    [DataContract]
+    internal sealed class CanvasNodeState
+    {
+        [DataMember] public double X;
+        [DataMember] public double Y;
+        [DataMember] public double Width;
+        [DataMember] public double Height;
+        [DataMember(EmitDefaultValue = false)] public int ZIndex;
+        [DataMember(EmitDefaultValue = false)] public string ViewMode;
     }
 
     [DataContract]
@@ -242,6 +264,7 @@ namespace CollaborationChatPreview
         [DataMember(EmitDefaultValue = false)] public string WorktreePath;
         [DataMember(EmitDefaultValue = false)] public string WorktreeBranch;
         [DataMember(EmitDefaultValue = false)] public string WorktreeBaseDir;
+        [DataMember(EmitDefaultValue = false)] public CanvasNodeState CanvasNode;
         [DataMember(EmitDefaultValue = false)] public string PendingContextHandoff;
         [DataMember(EmitDefaultValue = false)] public string SessionId;
         [DataMember(EmitDefaultValue = false)] public Dictionary<string, string> Preferences;

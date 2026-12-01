@@ -36,6 +36,8 @@ $arguments = @(
     (Join-Path $PSScriptRoot 'src/Preview.cs'),
     (Join-Path $PSScriptRoot 'src/PaneView.cs'),
     (Join-Path $PSScriptRoot 'src/SplitWorkspace.cs'),
+    (Join-Path $PSScriptRoot 'src/NodeEdgeLayer.cs'),
+    (Join-Path $PSScriptRoot 'src/NodeCanvasWorkspace.cs'),
     (Join-Path $PSScriptRoot 'src/LiveBridge.cs'),
     (Join-Path $PSScriptRoot 'src/ChatLive.cs'),
     (Join-Path $PSScriptRoot 'src/AgentSettings.cs'),

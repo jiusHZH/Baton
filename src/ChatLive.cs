@@ -16,6 +16,8 @@ namespace CollaborationChatPreview
         private readonly HashSet<string> pendingConnections = new HashSet<string>(StringComparer.Ordinal);
         private readonly Dictionary<string, string> paneConnectionRuns = new Dictionary<string, string>(StringComparer.Ordinal);
         private readonly Dictionary<string, ConnectionResult> connectionResults = new Dictionary<string, ConnectionResult>(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> paneLivePhases = new Dictionary<string, string>(StringComparer.Ordinal);
+        private readonly Dictionary<string, IDictionary<string, object>> asyncJobByPane = new Dictionary<string, IDictionary<string, object>>(StringComparer.Ordinal);
         private readonly Dictionary<string, Action<bool, string, string>> sshTestCallbacks = new Dictionary<string, Action<bool, string, string>>(StringComparer.Ordinal);
         private readonly Dictionary<string, Action<bool, IDictionary<string, object>>> worktreeCallbacks = new Dictionary<string, Action<bool, IDictionary<string, object>>>(StringComparer.Ordinal);
         private LiveBridge bridge;
@@ -507,6 +509,7 @@ namespace CollaborationChatPreview
             {
                 state.DiscoveredProjects = state.DiscoveredProjects.OrderByDescending(p => p.UpdatedAt).Take(30).ToList();
                 Persist();
+                RefreshCanvasEdges();
             }
         }
 
@@ -737,9 +740,118 @@ namespace CollaborationChatPreview
                     result.Success ? "CompleteBrush" : "AttentionBrush", result.Details);
             }
             else if (state == "completed") pane.SetActivity("已完成", "CompleteBrush");
-            else if (state == "failed" || state == "cancelled") pane.SetActivity(state == "failed" ? "失败" : "已停止", "AttentionBrush");
+            else if (state == "failed" || state == "cancelled") pane.SetActivity(state == "failed" ? "失败" : "已停止", state == "failed" ? "ErrorBrush" : "AttentionBrush");
             else if (state == "returning") pane.SetActivity("回信中", "TransferBrush");
             else pane.SetActivity(null, "MutedBrush");
+            RefreshCanvasEdges();
+        }
+
+        private IDictionary<string, EdgeTelemetryState> BuildCanvasEdgeStates()
+        {
+            var result = new Dictionary<string, EdgeTelemetryState>(StringComparer.Ordinal);
+            if (workspace == null || visiblePanes == null) return result;
+            foreach (ChatPane data in visiblePanes)
+            {
+                if (data.IsMain || data.Agent == AgentKind.None) continue;
+                PaneView paneView = FindPaneById(data.Id);
+                CollaborationExchange recent = LastExchange(data.Id);
+                string exStatus = recent == null ? null : recent.Status;
+                string phase;
+                paneLivePhases.TryGetValue(data.Id, out phase);
+                IDictionary<string, object> asyncJob;
+                asyncJobByPane.TryGetValue(data.Id, out asyncJob);
+                bool asyncRunning = asyncJob != null && Read(asyncJob, "status") == "running";
+                bool watchdogFired = asyncJob != null && ReadFlag(asyncJob, "watchdogFired");
+                bool isRunning = liveTurns.ContainsKey(data.Id) || asyncRunning;
+
+                string status = "idle";
+                string label = null;
+                string detail = null;
+
+                if (phase == "approval")
+                {
+                    status = "approval";
+                    label = "等待审批";
+                    detail = paneView != null ? paneView.CurrentRunStatus : "等待主控或用户审批";
+                }
+                else if (asyncRunning && watchdogFired)
+                {
+                    status = "watchdog";
+                    int secs = ReadInt(asyncJob, "elapsedSeconds");
+                    label = "看门狗 · " + FormatShortDuration(secs);
+                    detail = "后台异步任务已触发宿主看门狗提醒（仍在运行中）";
+                }
+                else if (isRunning)
+                {
+                    status = exStatus == "sending" ? "sending" : "running";
+                    string elapsed = paneView != null && paneView.RunElapsed.TotalSeconds >= 1
+                        ? FormatShortDuration((int)paneView.RunElapsed.TotalSeconds)
+                        : (asyncJob != null ? FormatShortDuration(ReadInt(asyncJob, "elapsedSeconds")) : "");
+                    string prefix = asyncRunning ? "异步" : (exStatus == "sending" ? "派发" : "运行中");
+                    label = string.IsNullOrEmpty(elapsed) ? prefix : prefix + " · " + elapsed;
+                    detail = paneView != null ? paneView.CurrentRunStatus : "任务运行中";
+                }
+                else if (exStatus == "returning")
+                {
+                    status = "returning";
+                    label = "回传结果";
+                    detail = "正在将结果回传主控 Agent";
+                }
+                else if (exStatus == "failed")
+                {
+                    status = "failed";
+                    label = "失败";
+                    detail = "最近一次任务执行失败，点击定位查看详情";
+                }
+                else if (exStatus == "cancelled")
+                {
+                    status = "cancelled";
+                    label = "已停止";
+                    detail = "最近一次任务已手动停止";
+                }
+                else if (exStatus == "completed")
+                {
+                    status = "completed";
+                    label = "已完成";
+                    detail = "任务已完成";
+                }
+                else if (connectionResults.ContainsKey(data.Id))
+                {
+                    ConnectionResult conn = connectionResults[data.Id];
+                    status = conn.Success ? "connected" : "offline";
+                    if (!conn.Success) label = conn.Missing ? "未安装" : "未连接";
+                    detail = conn.Details;
+                }
+
+                if (data.HasWorktree)
+                {
+                    detail = (string.IsNullOrWhiteSpace(detail) ? "" : detail + "\n")
+                        + "Worktree 分支：" + data.WorktreeBranch + "\n点击胶囊直接打开 Diff 审阅 / 合并";
+                }
+
+                result[data.Id] = new EdgeTelemetryState
+                {
+                    Status = status,
+                    IsAsync = asyncRunning,
+                    Label = label,
+                    Detail = detail,
+                    WorktreeBranch = data.HasWorktree ? data.WorktreeBranch : null
+                };
+            }
+            return result;
+        }
+
+        private static string FormatShortDuration(int seconds)
+        {
+            if (seconds < 0) seconds = 0;
+            if (seconds < 60) return seconds + "s";
+            return (seconds / 60) + "m" + (seconds % 60).ToString("00") + "s";
+        }
+
+        private void RefreshCanvasEdges()
+        {
+            if (IsCanvasMode() && nodeCanvas != null)
+                nodeCanvas.UpdateEdges(BuildCanvasEdgeStates());
         }
 
         private PaneView FindPaneById(string paneId)
@@ -1346,12 +1458,19 @@ namespace CollaborationChatPreview
             if (type == "asyncJobs")
             {
                 activeAsyncJobsCount = ReadInt(packet, "runningCount");
+                asyncJobByPane.Clear();
+                foreach (IDictionary<string, object> job in Objects(packet, "jobs"))
+                {
+                    string jPane = Read(job, "paneId");
+                    if (!string.IsNullOrEmpty(jPane)) asyncJobByPane[jPane] = job;
+                }
                 if (MainPane != null && !liveTurns.ContainsKey(MainPane.Id))
                 {
                     UpdateActivity(MainPane.Id);
                     if (activeAsyncJobsCount > 0)
-                        SetStatus("💤 主控零额度休眠中 · 等待 " + activeAsyncJobsCount + " 个后台副 Agent 完工后自动唤醒");
+                        SetStatus("主控零额度休眠中 · 等待 " + activeAsyncJobsCount + " 个后台副 Agent 完工后自动唤醒");
                 }
+                RefreshCanvasEdges();
                 return;
             }
             object remaining;
@@ -1451,7 +1570,10 @@ namespace CollaborationChatPreview
             }
             if (type == "liveStatus")
             {
+                string phase = Read(packet, "phase");
+                if (!string.IsNullOrEmpty(phase)) paneLivePhases[paneId] = phase;
                 pane.UpdateLiveStatus(Read(packet, "label"), ReadInt(packet, "toolCount"), Read(packet, "detail"));
+                RefreshCanvasEdges();
                 return;
             }
             if (type == "reply") pane.SetStream(text);
@@ -1461,6 +1583,7 @@ namespace CollaborationChatPreview
                 bool cancelled = ReadFlag(packet, "cancelled");
                 if (success && ReadFlag(packet, "handoffConsumed"))
                     pane.Data.PendingContextHandoff = null;
+                paneLivePhases.Remove(paneId);
                 liveTurns.Remove(paneId);
                 UpdateConnectButton();
                 pane.FinishStream(text, success, Read(packet, "progress"));
@@ -1488,6 +1611,7 @@ namespace CollaborationChatPreview
                         : "Agent 正在并发处理请求")
                     : pendingFollowups.Count != 0 ? "追加消息等待续发" : success ? "回复已完成" : text);
                 Persist();
+                RefreshCanvasEdges();
             }
         }
 
@@ -1757,6 +1881,8 @@ namespace CollaborationChatPreview
             }
             liveTurns.Clear();
             pendingFollowups.Clear();
+            paneLivePhases.Clear();
+            asyncJobByPane.Clear();
             activeAsyncJobsCount = 0;
             UpdateConnectButton();
             SetStatus("本机 Agent 连接已中断" + suffix);

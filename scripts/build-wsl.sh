@@ -84,6 +84,8 @@ trap 'rm -f "$RSP_LINUX"' EXIT
         "src/Preview.cs"
         "src/PaneView.cs"
         "src/SplitWorkspace.cs"
+        "src/NodeEdgeLayer.cs"
+        "src/NodeCanvasWorkspace.cs"
         "src/LiveBridge.cs"
         "src/ChatLive.cs"
         "src/AgentSettings.cs"

@@ -1,0 +1,1121 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Effects;
+using System.Windows.Threading;
+
+namespace CollaborationChatPreview
+{
+    internal sealed class DotGridBackground : FrameworkElement
+    {
+        private double zoom = 1.0;
+        private double offsetX;
+        private double offsetY;
+        private bool showGrid = true;
+
+        public DotGridBackground()
+        {
+            IsHitTestVisible = false;
+            ClipToBounds = true;
+        }
+
+        public void UpdateTransform(double z, double ox, double oy, bool visible)
+        {
+            zoom = z;
+            offsetX = ox;
+            offsetY = oy;
+            showGrid = visible;
+            InvalidateVisual();
+        }
+
+        protected override void OnRender(DrawingContext dc)
+        {
+            base.OnRender(dc);
+            if (!showGrid || ActualWidth <= 0 || ActualHeight <= 0) return;
+
+            var brush = TryFindResource("GridDotBrush") as Brush;
+            if (brush == null) return;
+
+            double step = 28.0 * zoom;
+            while (step < 14.0) step *= 2.0;
+            while (step > 56.0) step *= 0.5;
+
+            double startX = offsetX % step;
+            if (startX < 0) startX += step;
+            double startY = offsetY % step;
+            if (startY < 0) startY += step;
+
+            double r = zoom < 0.55 ? 0.9 : 1.15;
+            for (double x = startX; x < ActualWidth; x += step)
+            {
+                for (double y = startY; y < ActualHeight; y += step)
+                {
+                    dc.DrawEllipse(brush, null, new Point(x, y), r, r);
+                }
+            }
+        }
+    }
+
+    internal sealed class CanvasMinimap : FrameworkElement
+    {
+        private Rect mainRect = Rect.Empty;
+        private readonly List<Tuple<Rect, bool, string>> nodeRects = new List<Tuple<Rect, bool, string>>();
+        private Rect viewportWorld = Rect.Empty;
+        private Rect boundsWorld = Rect.Empty;
+        private double mapScale = 1.0;
+        private double mapPadX;
+        private double mapPadY;
+        private bool dragging;
+        private readonly Action<Point> onNavigateWorldCenter;
+
+        public CanvasMinimap(Action<Point> onNavigateWorldCenter)
+        {
+            this.onNavigateWorldCenter = onNavigateWorldCenter;
+            Width = 196;
+            Height = 122;
+            Cursor = Cursors.Hand;
+            ClipToBounds = true;
+
+            MouseLeftButtonDown += (s, e) =>
+            {
+                dragging = true;
+                CaptureMouse();
+                NavigateAt(e.GetPosition(this));
+                e.Handled = true;
+            };
+            MouseMove += (s, e) =>
+            {
+                if (!dragging) return;
+                NavigateAt(e.GetPosition(this));
+            };
+            MouseLeftButtonUp += (s, e) =>
+            {
+                if (!dragging) return;
+                dragging = false;
+                ReleaseMouseCapture();
+                e.Handled = true;
+            };
+        }
+
+        public void Refresh(Rect main, IList<Tuple<Rect, bool, string>> nodes, Rect viewport)
+        {
+            mainRect = main;
+            nodeRects.Clear();
+            if (nodes != null) nodeRects.AddRange(nodes);
+            viewportWorld = viewport;
+            InvalidateVisual();
+        }
+
+        private void NavigateAt(Point pt)
+        {
+            if (boundsWorld.IsEmpty || mapScale <= 0.0001 || onNavigateWorldCenter == null) return;
+            double wx = boundsWorld.X + (pt.X - mapPadX) / mapScale;
+            double wy = boundsWorld.Y + (pt.Y - mapPadY) / mapScale;
+            onNavigateWorldCenter(new Point(wx, wy));
+        }
+
+        protected override void OnRender(DrawingContext dc)
+        {
+            base.OnRender(dc);
+            if (ActualWidth <= 0 || ActualHeight <= 0) return;
+
+            var bg = TryFindResource("MenuBrush") as Brush ?? Brushes.Black;
+            var border = TryFindResource("MenuLineBrush") as Brush ?? Brushes.Gray;
+            dc.DrawRoundedRectangle(bg, new Pen(border, 1), new Rect(0.5, 0.5, ActualWidth - 1, ActualHeight - 1), 8, 8);
+
+            Rect union = viewportWorld;
+            foreach (var item in nodeRects)
+                union = union.IsEmpty ? item.Item1 : Rect.Union(union, item.Item1);
+            if (union.IsEmpty || union.Width < 1 || union.Height < 1) return;
+
+            union.Inflate(160, 120);
+            boundsWorld = union;
+            double innerW = ActualWidth - 16;
+            double innerH = ActualHeight - 16;
+            mapScale = Math.Min(innerW / union.Width, innerH / union.Height);
+            mapPadX = 8 + (innerW - union.Width * mapScale) * 0.5;
+            mapPadY = 8 + (innerH - union.Height * mapScale) * 0.5;
+
+            var lineBrush = TryFindResource("LineBrush") as Brush ?? Brushes.Gray;
+            var mainBrush = TryFindResource("AccentBrush") as Brush ?? Brushes.DodgerBlue;
+            var activeBrush = TryFindResource("TransferBrush") as Brush ?? Brushes.CornflowerBlue;
+            var okBrush = TryFindResource("CompleteBrush") as Brush ?? Brushes.SeaGreen;
+            var errBrush = TryFindResource("ErrorBrush") as Brush ?? Brushes.IndianRed;
+            var warnBrush = TryFindResource("AttentionBrush") as Brush ?? Brushes.Goldenrod;
+            var mutedBrush = TryFindResource("MutedBrush") as Brush ?? Brushes.SlateGray;
+
+            if (!mainRect.IsEmpty)
+            {
+                Point mCenter = ToMap(new Point(mainRect.X + mainRect.Width * 0.5, mainRect.Y + mainRect.Height * 0.5));
+                var edgePen = new Pen(lineBrush, 1.0);
+                foreach (var item in nodeRects)
+                {
+                    if (item.Item2) continue;
+                    Point pCenter = ToMap(new Point(item.Item1.X + item.Item1.Width * 0.5, item.Item1.Y + item.Item1.Height * 0.5));
+                    dc.DrawLine(edgePen, mCenter, pCenter);
+                }
+            }
+
+            foreach (var item in nodeRects)
+            {
+                Rect r = ToMapRect(item.Item1);
+                Brush fill = item.Item2 ? mainBrush : mutedBrush;
+                string st = item.Item3;
+                if (st == "running" || st == "sending") fill = activeBrush;
+                else if (st == "approval" || st == "watchdog") fill = warnBrush;
+                else if (st == "failed") fill = errBrush;
+                else if (st == "completed" || st == "returning") fill = okBrush;
+                dc.DrawRoundedRectangle(fill, null, r, 2.5, 2.5);
+            }
+
+            if (!viewportWorld.IsEmpty)
+            {
+                Rect vp = ToMapRect(viewportWorld);
+                var vpPen = new Pen(mainBrush, 1.3);
+                dc.DrawRectangle(null, vpPen, vp);
+            }
+        }
+
+        private Point ToMap(Point world)
+        {
+            return new Point(mapPadX + (world.X - boundsWorld.X) * mapScale, mapPadY + (world.Y - boundsWorld.Y) * mapScale);
+        }
+
+        private Rect ToMapRect(Rect world)
+        {
+            Point tl = ToMap(world.TopLeft);
+            return new Rect(tl.X, tl.Y, Math.Max(4, world.Width * mapScale), Math.Max(3, world.Height * mapScale));
+        }
+    }
+
+    internal sealed class NodeCanvasWorkspace
+    {
+        private const double MinZoom = 0.28;
+        private const double MaxZoom = 1.85;
+        private const double DefaultMainWidth = 520;
+        private const double DefaultMainHeight = 600;
+        private const double DefaultPeerWidth = 420;
+        private const double DefaultPeerHeight = 360;
+        private const double CollapsedHeight = 132;
+        private const double MinNodeWidth = 280;
+        private const double MinNodeHeight = 220;
+
+        private sealed class NodeEntry
+        {
+            public PaneView Pane;
+            public Grid Frame;
+            public Border ShadowHost;
+            public Thumb RightResize;
+            public Thumb BottomResize;
+            public Thumb CornerResize;
+            public MouseButtonEventHandler GrabDownHandler;
+            public MouseEventHandler GrabMoveHandler;
+            public MouseButtonEventHandler GrabUpHandler;
+            public bool DragArmed;
+            public bool Dragging;
+            public Point DragStartScreen;
+            public double DragStartX;
+            public double DragStartY;
+        }
+
+        private readonly Grid root;
+        private readonly DotGridBackground dotGrid;
+        private readonly Border viewportSurface;
+        private readonly Grid worldRoot;
+        private readonly MatrixTransform worldTransform;
+        private readonly NodeEdgeLayer edgeLayer;
+        private readonly Canvas nodeLayer;
+        private readonly Canvas overlayLayer;
+        private readonly Border ghostBorder;
+        private readonly Border hudBar;
+        private readonly TextBlock zoomLabel;
+        private readonly Button foldAllButton;
+        private readonly Button gridToggleButton;
+        private readonly Button minimapToggleButton;
+        private readonly CanvasMinimap minimap;
+        private readonly Grid focusOverlay;
+
+        private readonly Dictionary<string, NodeEntry> nodes = new Dictionary<string, NodeEntry>(StringComparer.Ordinal);
+        private readonly Action onChanged;
+        private readonly Action<PaneView> onSelectPane;
+        private readonly Action<PaneView> onEdgeBadgeClick;
+
+        private Conversation currentConversation;
+        private PaneView mainPaneView;
+        private PaneView focusedPaneView;
+        private IDictionary<string, EdgeTelemetryState> lastEdgeStates = new Dictionary<string, EdgeTelemetryState>(StringComparer.Ordinal);
+        private double zoom = 1.0;
+        private double offsetX = 48;
+        private double offsetY = 36;
+        private bool showGrid = true;
+        private bool showMinimap = true;
+        private bool panning;
+        private bool spacePressed;
+        private Point panStartScreen;
+        private double panStartOffsetX;
+        private double panStartOffsetY;
+        private int zCounter = 10;
+        private readonly DispatcherTimer crispTimer;
+        private bool hasInitialFitted;
+
+        public UIElement RootElement { get { return root; } }
+
+        public NodeCanvasWorkspace(Window ownerWindow, Action onChanged, Action<PaneView> onSelectPane, Action<PaneView> onEdgeBadgeClick)
+        {
+            this.onChanged = onChanged;
+            this.onSelectPane = onSelectPane;
+            this.onEdgeBadgeClick = onEdgeBadgeClick;
+
+            root = new Grid { ClipToBounds = true };
+            root.SetResourceReference(Panel.BackgroundProperty, "StageBrush");
+
+            dotGrid = new DotGridBackground();
+            root.Children.Add(dotGrid);
+
+            worldTransform = new MatrixTransform();
+            worldRoot = new Grid
+            {
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Top,
+                RenderTransform = worldTransform,
+                UseLayoutRounding = false,
+                SnapsToDevicePixels = false
+            };
+            TextOptions.SetTextFormattingMode(worldRoot, TextFormattingMode.Ideal);
+            TextOptions.SetTextRenderingMode(worldRoot, TextRenderingMode.ClearType);
+
+            edgeLayer = new NodeEdgeLayer(HandleEdgeBadgeClicked);
+            nodeLayer = new Canvas { ClipToBounds = false };
+            overlayLayer = new Canvas { ClipToBounds = false, IsHitTestVisible = false };
+
+            ghostBorder = new Border
+            {
+                CornerRadius = new CornerRadius(12),
+                BorderThickness = new Thickness(2),
+                Visibility = Visibility.Collapsed,
+                Opacity = 0.72
+            };
+            ghostBorder.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
+            ghostBorder.SetResourceReference(Border.BackgroundProperty, "AccentSubtleBrush");
+            overlayLayer.Children.Add(ghostBorder);
+
+            worldRoot.Children.Add(edgeLayer);
+            worldRoot.Children.Add(nodeLayer);
+            worldRoot.Children.Add(overlayLayer);
+
+            viewportSurface = new Border
+            {
+                Background = Brushes.Transparent,
+                ClipToBounds = true,
+                Child = worldRoot
+            };
+            root.Children.Add(viewportSurface);
+
+            // HUD Layer (Screen space)
+            var hudLayer = new Grid { Margin = new Thickness(14) };
+
+            var hudStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            hudStack.Children.Add(MakeHudButton(ownerWindow, UiIcons.Icon("minus", 12.5), "缩小画布 (Ctrl+滚轮)", () => ZoomAroundViewportCenter(zoom / 1.18)));
+
+            zoomLabel = new TextBlock { Text = "100%", FontSize = 11.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, MinWidth = 42, TextAlignment = TextAlignment.Center };
+            zoomLabel.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+            var zoomResetBtn = MakeHudButton(ownerWindow, zoomLabel, "重置缩放到 100% (Ctrl+0)", ResetZoomOneToOne);
+            hudStack.Children.Add(zoomResetBtn);
+
+            hudStack.Children.Add(MakeHudButton(ownerWindow, UiIcons.Icon("plus", 12.5), "放大画布 (Ctrl+滚轮)", () => ZoomAroundViewportCenter(zoom * 1.18)));
+            hudStack.Children.Add(MakeHudSeparator());
+            hudStack.Children.Add(MakeHudButton(ownerWindow, UiIcons.Label("fit", "适应", 12.5), "自动缩放使全部节点完整可见 (双击空白画布)", () => FitToContent(true)));
+            hudStack.Children.Add(MakeHudButton(ownerWindow, UiIcons.Label("layout", "自动排布", 12.5), "按主左副右重新整齐排布所有节点", AutoArrangeAndFit));
+
+            foldAllButton = MakeHudButton(ownerWindow, UiIcons.Label("chevron-up", "折叠", 12.5), "一键全部折叠为摘要卡 / 全部展开完整对话", ToggleFoldAll);
+            hudStack.Children.Add(foldAllButton);
+            hudStack.Children.Add(MakeHudSeparator());
+
+            gridToggleButton = MakeHudButton(ownerWindow, UiIcons.Label("grid", "网格", 12), "显示或隐藏画布点阵网格", ToggleGrid);
+            hudStack.Children.Add(gridToggleButton);
+
+            minimapToggleButton = MakeHudButton(ownerWindow, UiIcons.Label("map", "小地图", 12), "显示或隐藏右下角导航小地图", ToggleMinimap);
+            hudStack.Children.Add(minimapToggleButton);
+
+            hudBar = new Border
+            {
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                CornerRadius = new CornerRadius(10),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(6, 4, 6, 4),
+                Child = hudStack,
+                Effect = new DropShadowEffect { BlurRadius = 14, ShadowDepth = 3, Opacity = 0.22, Color = Colors.Black }
+            };
+            hudBar.SetResourceReference(Border.BackgroundProperty, "MenuBrush");
+            hudBar.SetResourceReference(Border.BorderBrushProperty, "MenuLineBrush");
+            hudLayer.Children.Add(hudBar);
+
+            minimap = new CanvasMinimap(NavigateWorldCenter);
+            minimap.HorizontalAlignment = HorizontalAlignment.Right;
+            minimap.VerticalAlignment = VerticalAlignment.Bottom;
+            minimap.Effect = new DropShadowEffect { BlurRadius = 14, ShadowDepth = 3, Opacity = 0.22, Color = Colors.Black };
+            hudLayer.Children.Add(minimap);
+
+            root.Children.Add(hudLayer);
+
+            focusOverlay = new Grid { Visibility = Visibility.Collapsed };
+            focusOverlay.SetResourceReference(Panel.BackgroundProperty, "StageBrush");
+            root.Children.Add(focusOverlay);
+
+            crispTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(140) };
+            crispTimer.Tick += (s, e) =>
+            {
+                crispTimer.Stop();
+                if (Math.Abs(zoom - 1.0) < 0.005)
+                {
+                    offsetX = Math.Round(offsetX);
+                    offsetY = Math.Round(offsetY);
+                    ApplyWorldMatrix(false);
+                    TextOptions.SetTextRenderingMode(worldRoot, TextRenderingMode.ClearType);
+                }
+                PersistViewport();
+            };
+
+            BindViewportGestures();
+            root.SizeChanged += (s, e) =>
+            {
+                dotGrid.UpdateTransform(zoom, offsetX, offsetY, showGrid);
+                RefreshMinimap();
+                if (!hasInitialFitted && currentConversation != null && currentConversation.CanvasViewport == null && nodes.Count > 0 && root.ActualWidth > 100)
+                {
+                    hasInitialFitted = true;
+                    FitToContent(false);
+                }
+            };
+        }
+
+        private static Button MakeHudButton(Window ownerWindow, object content, string tooltip, Action onClick)
+        {
+            var btn = new Button
+            {
+                Content = content,
+                ToolTip = tooltip,
+                Padding = new Thickness(7, 4, 7, 4),
+                MinHeight = 26,
+                MinWidth = 26,
+                FontSize = 11.5
+            };
+            var style = ownerWindow != null ? (ownerWindow.Content as FrameworkElement ?? ownerWindow).TryFindResource("QuietButton") as Style : null;
+            if (style != null) btn.Style = style;
+            btn.Click += (s, e) => onClick();
+            return btn;
+        }
+
+        private static Border MakeHudSeparator()
+        {
+            var sep = new Border { Width = 1, Height = 16, Margin = new Thickness(4, 0, 4, 0), VerticalAlignment = VerticalAlignment.Center };
+            sep.SetResourceReference(Border.BackgroundProperty, "LineBrush");
+            return sep;
+        }
+
+        public void HandleKeyDown(KeyEventArgs args)
+        {
+            if (args.Key == Key.Space && !(Keyboard.FocusedElement is TextBoxBase))
+            {
+                spacePressed = true;
+                viewportSurface.Cursor = Cursors.Hand;
+            }
+            if ((Keyboard.Modifiers & ModifierKeys.Control) != 0)
+            {
+                if (args.Key == Key.D0 || args.Key == Key.NumPad0) { ResetZoomOneToOne(); args.Handled = true; }
+                else if (args.Key == Key.D1 || args.Key == Key.NumPad1) { FitToContent(true); args.Handled = true; }
+            }
+        }
+
+        public void HandleKeyUp(KeyEventArgs args)
+        {
+            if (args.Key == Key.Space)
+            {
+                spacePressed = false;
+                if (!panning) viewportSurface.Cursor = Cursors.Arrow;
+            }
+        }
+
+        private void BindViewportGestures()
+        {
+            viewportSurface.PreviewMouseWheel += (s, e) =>
+            {
+                if (focusedPaneView != null || e.Delta == 0) return;
+                bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
+                bool overBlank = e.OriginalSource == viewportSurface || e.OriginalSource == worldRoot || e.OriginalSource == nodeLayer || e.OriginalSource == edgeLayer;
+                if (ctrl || overBlank || zoom < 0.62)
+                {
+                    double factor = e.Delta > 0 ? 1.12 : (1.0 / 1.12);
+                    Point mouseScreen = e.GetPosition(viewportSurface);
+                    ZoomAtPoint(zoom * factor, mouseScreen);
+                    e.Handled = true;
+                }
+            };
+
+            viewportSurface.MouseDown += (s, e) =>
+            {
+                if (focusedPaneView != null) return;
+                bool middle = e.ChangedButton == MouseButton.Middle;
+                bool leftOnBlank = e.ChangedButton == MouseButton.Left &&
+                    (e.OriginalSource == viewportSurface || e.OriginalSource == worldRoot || e.OriginalSource == nodeLayer || e.OriginalSource == edgeLayer);
+                if (leftOnBlank && e.ClickCount == 2)
+                {
+                    FitToContent(true);
+                    e.Handled = true;
+                    return;
+                }
+                if (middle || leftOnBlank || (e.ChangedButton == MouseButton.Left && spacePressed))
+                {
+                    panning = true;
+                    panStartScreen = e.GetPosition(viewportSurface);
+                    panStartOffsetX = offsetX;
+                    panStartOffsetY = offsetY;
+                    viewportSurface.CaptureMouse();
+                    viewportSurface.Cursor = Cursors.SizeAll;
+                    TextOptions.SetTextRenderingMode(worldRoot, TextRenderingMode.Grayscale);
+                    e.Handled = true;
+                }
+            };
+
+            viewportSurface.MouseMove += (s, e) =>
+            {
+                if (!panning) return;
+                Point curr = e.GetPosition(viewportSurface);
+                offsetX = panStartOffsetX + (curr.X - panStartScreen.X);
+                offsetY = panStartOffsetY + (curr.Y - panStartScreen.Y);
+                ApplyWorldMatrix(true);
+            };
+
+            viewportSurface.MouseUp += (s, e) =>
+            {
+                if (!panning) return;
+                panning = false;
+                viewportSurface.ReleaseMouseCapture();
+                viewportSurface.Cursor = spacePressed ? Cursors.Hand : Cursors.Arrow;
+                ScheduleCrispSettle();
+                e.Handled = true;
+            };
+        }
+
+        public void Render(Grid host, Conversation conversation, IList<PaneView> panes, PaneView main, PaneView focused, IDictionary<string, EdgeTelemetryState> edgeStates)
+        {
+            bool conversationChanged = currentConversation != conversation;
+            currentConversation = conversation;
+            mainPaneView = main;
+            focusedPaneView = focused;
+            lastEdgeStates = edgeStates ?? new Dictionary<string, EdgeTelemetryState>(StringComparer.Ordinal);
+
+            if (conversationChanged)
+            {
+                hasInitialFitted = false;
+                if (conversation != null && conversation.CanvasViewport != null && conversation.CanvasViewport.Zoom > 0.05)
+                {
+                    zoom = ClampZoom(conversation.CanvasViewport.Zoom);
+                    offsetX = conversation.CanvasViewport.OffsetX;
+                    offsetY = conversation.CanvasViewport.OffsetY;
+                    showGrid = !conversation.CanvasViewport.HideGrid;
+                    showMinimap = conversation.CanvasViewport.ShowMinimap;
+                    hasInitialFitted = true;
+                }
+                else
+                {
+                    zoom = 1.0;
+                    offsetX = 48;
+                    offsetY = 36;
+                    showGrid = true;
+                    showMinimap = true;
+                }
+                minimap.Visibility = showMinimap ? Visibility.Visible : Visibility.Collapsed;
+            }
+
+            if (root.Parent != host)
+            {
+                var oldParent = root.Parent as Panel;
+                if (oldParent != null) oldParent.Children.Remove(root);
+                host.Children.Clear();
+                host.RowDefinitions.Clear();
+                host.ColumnDefinitions.Clear();
+                host.Children.Add(root);
+            }
+
+            // Detach focus overlay first
+            focusOverlay.Children.Clear();
+            focusOverlay.Visibility = Visibility.Collapsed;
+
+            // Remove stale nodes
+            var activeIds = new HashSet<string>(panes.Select(p => p.PaneId), StringComparer.Ordinal);
+            var stale = nodes.Keys.Where(id => !activeIds.Contains(id)).ToList();
+            foreach (string id in stale)
+            {
+                DetachNodeEntry(nodes[id]);
+                nodes.Remove(id);
+            }
+
+            // Ensure all panes have node states & entries
+            bool anyAutoPlaced = EnsureNodePositions(panes, main);
+            foreach (PaneView pane in panes)
+            {
+                NodeEntry entry;
+                if (!nodes.TryGetValue(pane.PaneId, out entry))
+                {
+                    entry = CreateNodeEntry(pane);
+                    nodes[pane.PaneId] = entry;
+                    nodeLayer.Children.Add(entry.Frame);
+                }
+                else if (entry.Pane != pane)
+                {
+                    DetachNodeEntry(entry);
+                    entry = CreateNodeEntry(pane);
+                    nodes[pane.PaneId] = entry;
+                    nodeLayer.Children.Add(entry.Frame);
+                }
+
+                bool isFocusedHere = focused != null && focused == pane;
+                if (isFocusedHere)
+                {
+                    entry.ShadowHost.Child = null;
+                    entry.Frame.Visibility = Visibility.Collapsed;
+                    SplitWorkspace.ResetPaneLayoutProperties(pane);
+                    pane.SetSinglePaneMode(true);
+                    pane.SetCanvasInteraction(false, false, false);
+                    if (pane.IsCollapsed) pane.SetCollapsedView(false);
+                    focusOverlay.Children.Add(pane.Container);
+                    focusOverlay.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    entry.Frame.Visibility = Visibility.Visible;
+                    AttachPaneToNodeFrame(entry);
+                    ApplyNodeGeometryFromData(entry);
+                }
+            }
+
+            UpdateFoldAllButtonLabel();
+            UpdateEdges(lastEdgeStates);
+            ApplyWorldMatrix(false);
+
+            if ((anyAutoPlaced || !hasInitialFitted) && currentConversation != null && currentConversation.CanvasViewport == null && root.ActualWidth > 100 && focused == null)
+            {
+                hasInitialFitted = true;
+                FitToContent(false);
+            }
+        }
+
+        public void DetachAllPanes()
+        {
+            focusOverlay.Children.Clear();
+            focusOverlay.Visibility = Visibility.Collapsed;
+            foreach (NodeEntry entry in nodes.Values) DetachNodeEntry(entry);
+            nodes.Clear();
+            nodeLayer.Children.Clear();
+            edgeLayer.ClearAll();
+        }
+
+        public void UpdateEdges(IDictionary<string, EdgeTelemetryState> edgeStates)
+        {
+            lastEdgeStates = edgeStates ?? new Dictionary<string, EdgeTelemetryState>(StringComparer.Ordinal);
+            if (mainPaneView == null || !nodes.ContainsKey(mainPaneView.PaneId))
+            {
+                edgeLayer.ClearAll();
+                RefreshMinimap();
+                return;
+            }
+            Rect mainRect = GetNodeRect(nodes[mainPaneView.PaneId]);
+            var peerRects = new Dictionary<string, Rect>(StringComparer.Ordinal);
+            foreach (var pair in nodes)
+            {
+                if (pair.Key == mainPaneView.PaneId) continue;
+                peerRects[pair.Key] = GetNodeRect(pair.Value);
+            }
+            edgeLayer.SyncEdges(mainRect, peerRects, lastEdgeStates);
+            RefreshMinimap();
+        }
+
+        private bool EnsureNodePositions(IList<PaneView> panes, PaneView main)
+        {
+            bool placedAny = false;
+            PaneView anchor = main ?? panes.FirstOrDefault();
+            if (anchor != null && anchor.Data.CanvasNode == null)
+            {
+                anchor.Data.CanvasNode = new CanvasNodeState
+                {
+                    X = 60,
+                    Y = 80,
+                    Width = DefaultMainWidth,
+                    Height = DefaultMainHeight,
+                    ZIndex = ++zCounter
+                };
+                placedAny = true;
+            }
+
+            double mainRight = anchor != null && anchor.Data.CanvasNode != null
+                ? anchor.Data.CanvasNode.X + (anchor.Data.CanvasNode.Width > 0 ? anchor.Data.CanvasNode.Width : DefaultMainWidth)
+                : 580;
+            double mainTop = anchor != null && anchor.Data.CanvasNode != null ? anchor.Data.CanvasNode.Y : 80;
+
+            int peerIndex = 0;
+            foreach (PaneView pane in panes)
+            {
+                if (pane == anchor) continue;
+                if (pane.Data.CanvasNode == null)
+                {
+                    int col = peerIndex / 2;
+                    int row = peerIndex % 2;
+                    double targetX = mainRight + 140 + col * (DefaultPeerWidth + 70);
+                    double targetY = mainTop + row * (DefaultPeerHeight + 48);
+                    // Avoid exact overlap with any existing node
+                    while (HasNearbyNode(panes, pane, targetX, targetY))
+                    {
+                        targetY += 48;
+                        targetX += 32;
+                    }
+                    pane.Data.CanvasNode = new CanvasNodeState
+                    {
+                        X = targetX,
+                        Y = targetY,
+                        Width = DefaultPeerWidth,
+                        Height = DefaultPeerHeight,
+                        ZIndex = ++zCounter
+                    };
+                    placedAny = true;
+                }
+                if (pane.Data.CanvasNode.ZIndex > zCounter) zCounter = pane.Data.CanvasNode.ZIndex;
+                peerIndex++;
+            }
+            return placedAny;
+        }
+
+        private static bool HasNearbyNode(IList<PaneView> panes, PaneView self, double x, double y)
+        {
+            foreach (PaneView other in panes)
+            {
+                if (other == self || other.Data.CanvasNode == null) continue;
+                if (Math.Abs(other.Data.CanvasNode.X - x) < 40 && Math.Abs(other.Data.CanvasNode.Y - y) < 40) return true;
+            }
+            return false;
+        }
+
+        private NodeEntry CreateNodeEntry(PaneView pane)
+        {
+            var shadowHost = new Border
+            {
+                CornerRadius = new CornerRadius(12),
+                Effect = new DropShadowEffect { BlurRadius = 18, ShadowDepth = 4, Opacity = 0.22, Color = Colors.Black }
+            };
+            var frame = new Grid();
+            frame.Children.Add(shadowHost);
+
+            var rightResize = MakeResizeThumb(Cursors.SizeWE, HorizontalAlignment.Right, VerticalAlignment.Stretch, 7, double.NaN);
+            var bottomResize = MakeResizeThumb(Cursors.SizeNS, HorizontalAlignment.Stretch, VerticalAlignment.Bottom, double.NaN, 7);
+            var cornerResize = MakeResizeThumb(Cursors.SizeNWSE, HorizontalAlignment.Right, VerticalAlignment.Bottom, 13, 13);
+
+            frame.Children.Add(rightResize);
+            frame.Children.Add(bottomResize);
+            frame.Children.Add(cornerResize);
+
+            var entry = new NodeEntry
+            {
+                Pane = pane,
+                Frame = frame,
+                ShadowHost = shadowHost,
+                RightResize = rightResize,
+                BottomResize = bottomResize,
+                CornerResize = cornerResize
+            };
+
+            AttachPaneToNodeFrame(entry);
+
+            frame.PreviewMouseDown += (s, e) =>
+            {
+                BringToFront(entry);
+                if (onSelectPane != null) onSelectPane(pane);
+            };
+
+            pane.OnFoldToggled = toggled => ToggleNodeFold(entry);
+
+            entry.GrabDownHandler = (s, e) =>
+            {
+                if (e.ClickCount >= 2 || e.ChangedButton != MouseButton.Left) return;
+                if (focusedPaneView != null) return;
+                entry.DragArmed = true;
+                entry.Dragging = false;
+                entry.DragStartScreen = e.GetPosition(viewportSurface);
+                entry.DragStartX = pane.Data.CanvasNode.X;
+                entry.DragStartY = pane.Data.CanvasNode.Y;
+                BringToFront(entry);
+                pane.Grab.CaptureMouse();
+            };
+            entry.GrabMoveHandler = (s, e) =>
+            {
+                if (!entry.DragArmed) return;
+                Point curr = e.GetPosition(viewportSurface);
+                double dxScreen = curr.X - entry.DragStartScreen.X;
+                double dyScreen = curr.Y - entry.DragStartScreen.Y;
+                if (!entry.Dragging && Math.Abs(dxScreen) < 4 && Math.Abs(dyScreen) < 4) return;
+                entry.Dragging = true;
+                pane.Grab.Cursor = Cursors.SizeAll;
+                pane.Data.CanvasNode.X = entry.DragStartX + dxScreen / zoom;
+                pane.Data.CanvasNode.Y = entry.DragStartY + dyScreen / zoom;
+                Canvas.SetLeft(entry.Frame, pane.Data.CanvasNode.X);
+                Canvas.SetTop(entry.Frame, pane.Data.CanvasNode.Y);
+                UpdateEdges(lastEdgeStates);
+            };
+            entry.GrabUpHandler = (s, e) =>
+            {
+                if (!entry.DragArmed) return;
+                entry.DragArmed = false;
+                pane.Grab.ReleaseMouseCapture();
+                pane.Grab.Cursor = Cursors.Arrow;
+                if (entry.Dragging)
+                {
+                    entry.Dragging = false;
+                    if (Math.Abs(zoom - 1.0) < 0.005)
+                    {
+                        pane.Data.CanvasNode.X = Math.Round(pane.Data.CanvasNode.X);
+                        pane.Data.CanvasNode.Y = Math.Round(pane.Data.CanvasNode.Y);
+                        Canvas.SetLeft(entry.Frame, pane.Data.CanvasNode.X);
+                        Canvas.SetTop(entry.Frame, pane.Data.CanvasNode.Y);
+                    }
+                    UpdateEdges(lastEdgeStates);
+                    if (onChanged != null) onChanged();
+                }
+            };
+            pane.Grab.MouseLeftButtonDown += entry.GrabDownHandler;
+            pane.Grab.MouseMove += entry.GrabMoveHandler;
+            pane.Grab.MouseLeftButtonUp += entry.GrabUpHandler;
+
+            WireGhostResize(entry, rightResize, true, false);
+            WireGhostResize(entry, bottomResize, false, true);
+            WireGhostResize(entry, cornerResize, true, true);
+
+            return entry;
+        }
+
+        private void AttachPaneToNodeFrame(NodeEntry entry)
+        {
+            PaneView pane = entry.Pane;
+            if (entry.ShadowHost.Child != pane.Container)
+            {
+                SplitWorkspace.DetachAll(new[] { pane });
+                SplitWorkspace.ResetPaneLayoutProperties(pane);
+                pane.SetSinglePaneMode(false);
+                entry.ShadowHost.Child = pane.Container;
+            }
+            bool collapsed = string.Equals(pane.Data.CanvasNode.ViewMode, "collapsed", StringComparison.OrdinalIgnoreCase);
+            pane.SetCanvasInteraction(true, true, zoom >= 0.62 && !collapsed);
+            if (pane.IsCollapsed != collapsed) pane.SetCollapsedView(collapsed);
+        }
+
+        private void DetachNodeEntry(NodeEntry entry)
+        {
+            if (entry == null) return;
+            entry.Pane.Grab.MouseLeftButtonDown -= entry.GrabDownHandler;
+            entry.Pane.Grab.MouseMove -= entry.GrabMoveHandler;
+            entry.Pane.Grab.MouseLeftButtonUp -= entry.GrabUpHandler;
+            entry.Pane.OnFoldToggled = null;
+            if (entry.ShadowHost.Child == entry.Pane.Container) entry.ShadowHost.Child = null;
+            nodeLayer.Children.Remove(entry.Frame);
+        }
+
+        private static Thumb MakeResizeThumb(Cursor cursor, HorizontalAlignment ha, VerticalAlignment va, double w, double h)
+        {
+            var thumb = new Thumb
+            {
+                Cursor = cursor,
+                HorizontalAlignment = ha,
+                VerticalAlignment = va,
+                Opacity = 0,
+                Background = Brushes.Transparent
+            };
+            if (!double.IsNaN(w)) thumb.Width = w;
+            if (!double.IsNaN(h)) thumb.Height = h;
+            return thumb;
+        }
+
+        private void WireGhostResize(NodeEntry entry, Thumb thumb, bool resizeWidth, bool resizeHeight)
+        {
+            double ghostW = 0;
+            double ghostH = 0;
+            thumb.DragStarted += (s, e) =>
+            {
+                if (entry.Pane.IsCollapsed && resizeHeight && !resizeWidth) return;
+                Rect current = GetNodeRect(entry);
+                ghostW = current.Width;
+                ghostH = current.Height;
+                Canvas.SetLeft(ghostBorder, current.X);
+                Canvas.SetTop(ghostBorder, current.Y);
+                ghostBorder.Width = ghostW;
+                ghostBorder.Height = ghostH;
+                ghostBorder.Visibility = Visibility.Visible;
+                BringToFront(entry);
+            };
+            thumb.DragDelta += (s, e) =>
+            {
+                if (ghostBorder.Visibility != Visibility.Visible) return;
+                if (resizeWidth) ghostW = Math.Max(MinNodeWidth, Math.Min(1200, ghostW + e.HorizontalChange));
+                if (resizeHeight && !entry.Pane.IsCollapsed) ghostH = Math.Max(MinNodeHeight, Math.Min(1100, ghostH + e.VerticalChange));
+                ghostBorder.Width = ghostW;
+                ghostBorder.Height = ghostH;
+            };
+            thumb.DragCompleted += (s, e) =>
+            {
+                if (ghostBorder.Visibility != Visibility.Visible) return;
+                ghostBorder.Visibility = Visibility.Collapsed;
+                entry.Pane.Data.CanvasNode.Width = Math.Round(ghostW);
+                if (!entry.Pane.IsCollapsed) entry.Pane.Data.CanvasNode.Height = Math.Round(ghostH);
+                ApplyNodeGeometryFromData(entry);
+                UpdateEdges(lastEdgeStates);
+                if (onChanged != null) onChanged();
+            };
+        }
+
+        private void ApplyNodeGeometryFromData(NodeEntry entry)
+        {
+            CanvasNodeState node = entry.Pane.Data.CanvasNode;
+            double w = node.Width > 0 ? node.Width : (entry.Pane.Data.IsMain ? DefaultMainWidth : DefaultPeerWidth);
+            double h = entry.Pane.IsCollapsed
+                ? CollapsedHeight
+                : (node.Height > 0 ? node.Height : (entry.Pane.Data.IsMain ? DefaultMainHeight : DefaultPeerHeight));
+            entry.Frame.Width = w;
+            entry.Frame.Height = h;
+            Canvas.SetLeft(entry.Frame, node.X);
+            Canvas.SetTop(entry.Frame, node.Y);
+            Panel.SetZIndex(entry.Frame, node.ZIndex > 0 ? node.ZIndex : 1);
+            entry.BottomResize.Visibility = entry.Pane.IsCollapsed ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        private Rect GetNodeRect(NodeEntry entry)
+        {
+            CanvasNodeState node = entry.Pane.Data.CanvasNode;
+            double w = !double.IsNaN(entry.Frame.Width) ? entry.Frame.Width : (node.Width > 0 ? node.Width : DefaultPeerWidth);
+            double h = !double.IsNaN(entry.Frame.Height) ? entry.Frame.Height : (entry.Pane.IsCollapsed ? CollapsedHeight : (node.Height > 0 ? node.Height : DefaultPeerHeight));
+            return new Rect(node.X, node.Y, w, h);
+        }
+
+        private void BringToFront(NodeEntry entry)
+        {
+            entry.Pane.Data.CanvasNode.ZIndex = ++zCounter;
+            Panel.SetZIndex(entry.Frame, zCounter);
+        }
+
+        private void ToggleNodeFold(NodeEntry entry)
+        {
+            bool nextCollapsed = !entry.Pane.IsCollapsed;
+            entry.Pane.Data.CanvasNode.ViewMode = nextCollapsed ? "collapsed" : "expanded";
+            entry.Pane.SetCollapsedView(nextCollapsed);
+            entry.Pane.SetCanvasInteraction(true, true, zoom >= 0.62 && !nextCollapsed);
+            ApplyNodeGeometryFromData(entry);
+            UpdateFoldAllButtonLabel();
+            UpdateEdges(lastEdgeStates);
+            if (onChanged != null) onChanged();
+        }
+
+        private void ToggleFoldAll()
+        {
+            if (nodes.Count == 0) return;
+            bool shouldCollapse = nodes.Values.Any(n => !n.Pane.IsCollapsed);
+            foreach (NodeEntry entry in nodes.Values)
+            {
+                entry.Pane.Data.CanvasNode.ViewMode = shouldCollapse ? "collapsed" : "expanded";
+                entry.Pane.SetCollapsedView(shouldCollapse);
+                entry.Pane.SetCanvasInteraction(true, true, zoom >= 0.62 && !shouldCollapse);
+                ApplyNodeGeometryFromData(entry);
+            }
+            UpdateFoldAllButtonLabel();
+            UpdateEdges(lastEdgeStates);
+            if (onChanged != null) onChanged();
+        }
+
+        private void UpdateFoldAllButtonLabel()
+        {
+            bool anyExpanded = nodes.Values.Any(n => !n.Pane.IsCollapsed);
+            foldAllButton.Content = UiIcons.Label(anyExpanded ? "chevron-up" : "chevron-down", anyExpanded ? "全部折叠" : "全部展开", 12.5);
+        }
+
+        private void ToggleGrid()
+        {
+            showGrid = !showGrid;
+            dotGrid.UpdateTransform(zoom, offsetX, offsetY, showGrid);
+            PersistViewport();
+        }
+
+        private void ToggleMinimap()
+        {
+            showMinimap = !showMinimap;
+            minimap.Visibility = showMinimap ? Visibility.Visible : Visibility.Collapsed;
+            if (showMinimap) RefreshMinimap();
+            PersistViewport();
+        }
+
+        public void AutoArrangeAndFit()
+        {
+            if (nodes.Count == 0) return;
+            NodeEntry mainEntry = mainPaneView != null && nodes.ContainsKey(mainPaneView.PaneId)
+                ? nodes[mainPaneView.PaneId]
+                : nodes.Values.First();
+            var peers = nodes.Values.Where(n => n != mainEntry).ToList();
+
+            double mainW = mainEntry.Pane.Data.CanvasNode.Width > 0 ? mainEntry.Pane.Data.CanvasNode.Width : DefaultMainWidth;
+            double mainH = mainEntry.Pane.IsCollapsed ? CollapsedHeight : (mainEntry.Pane.Data.CanvasNode.Height > 0 ? mainEntry.Pane.Data.CanvasNode.Height : DefaultMainHeight);
+
+            double totalPeerH = 0;
+            double gapY = 38;
+            int rowsPerCol = peers.Count <= 3 ? peers.Count : (int)Math.Ceiling(peers.Count / 2.0);
+            for (int r = 0; r < rowsPerCol && r < peers.Count; r++)
+            {
+                double h = peers[r].Pane.IsCollapsed ? CollapsedHeight : (peers[r].Pane.Data.CanvasNode.Height > 0 ? peers[r].Pane.Data.CanvasNode.Height : DefaultPeerHeight);
+                totalPeerH += h + (r > 0 ? gapY : 0);
+            }
+
+            mainEntry.Pane.Data.CanvasNode.X = 60;
+            mainEntry.Pane.Data.CanvasNode.Y = Math.Max(60, 60 + (totalPeerH - mainH) * 0.5);
+            ApplyNodeGeometryFromData(mainEntry);
+
+            double startX = 60 + mainW + 145;
+            double colX = startX;
+            double colY = 60;
+            double maxColW = DefaultPeerWidth;
+            for (int i = 0; i < peers.Count; i++)
+            {
+                if (i > 0 && i % Math.Max(1, rowsPerCol) == 0)
+                {
+                    colX += maxColW + 80;
+                    colY = 60;
+                    maxColW = DefaultPeerWidth;
+                }
+                NodeEntry peer = peers[i];
+                double pw = peer.Pane.Data.CanvasNode.Width > 0 ? peer.Pane.Data.CanvasNode.Width : DefaultPeerWidth;
+                double ph = peer.Pane.IsCollapsed ? CollapsedHeight : (peer.Pane.Data.CanvasNode.Height > 0 ? peer.Pane.Data.CanvasNode.Height : DefaultPeerHeight);
+                peer.Pane.Data.CanvasNode.X = colX;
+                peer.Pane.Data.CanvasNode.Y = colY;
+                ApplyNodeGeometryFromData(peer);
+                colY += ph + gapY;
+                if (pw > maxColW) maxColW = pw;
+            }
+            UpdateEdges(lastEdgeStates);
+            FitToContent(true);
+            if (onChanged != null) onChanged();
+        }
+
+        public void FitToContent(bool persist)
+        {
+            if (nodes.Count == 0 || viewportSurface.ActualWidth <= 40 || viewportSurface.ActualHeight <= 40) return;
+            Rect bounds = Rect.Empty;
+            foreach (NodeEntry entry in nodes.Values)
+            {
+                Rect r = GetNodeRect(entry);
+                bounds = bounds.IsEmpty ? r : Rect.Union(bounds, r);
+            }
+            if (bounds.IsEmpty) return;
+
+            double padX = 64;
+            double padY = 64;
+            double availW = Math.Max(100, viewportSurface.ActualWidth - padX * 2);
+            double availH = Math.Max(100, viewportSurface.ActualHeight - padY * 2 - 42);
+            double targetZoom = ClampZoom(Math.Min(1.0, Math.Min(availW / bounds.Width, availH / bounds.Height)));
+            zoom = targetZoom;
+            offsetX = (viewportSurface.ActualWidth - bounds.Width * zoom) * 0.5 - bounds.X * zoom;
+            offsetY = (viewportSurface.ActualHeight - 30 - bounds.Height * zoom) * 0.5 - bounds.Y * zoom;
+            ApplyWorldMatrix(false);
+            if (persist) ScheduleCrispSettle();
+        }
+
+        private void ResetZoomOneToOne()
+        {
+            ZoomAroundViewportCenter(1.0);
+        }
+
+        private void ZoomAroundViewportCenter(double newZoom)
+        {
+            Point center = new Point(viewportSurface.ActualWidth * 0.5, viewportSurface.ActualHeight * 0.5);
+            ZoomAtPoint(newZoom, center);
+        }
+
+        private void ZoomAtPoint(double targetZoom, Point anchorScreen)
+        {
+            double clamped = ClampZoom(targetZoom);
+            if (Math.Abs(clamped - zoom) < 0.001) return;
+            double worldX = (anchorScreen.X - offsetX) / zoom;
+            double worldY = (anchorScreen.Y - offsetY) / zoom;
+            zoom = clamped;
+            offsetX = anchorScreen.X - worldX * zoom;
+            offsetY = anchorScreen.Y - worldY * zoom;
+            TextOptions.SetTextRenderingMode(worldRoot, TextRenderingMode.Grayscale);
+            ApplyWorldMatrix(true);
+            ScheduleCrispSettle();
+        }
+
+        private void NavigateWorldCenter(Point worldCenter)
+        {
+            offsetX = viewportSurface.ActualWidth * 0.5 - worldCenter.X * zoom;
+            offsetY = viewportSurface.ActualHeight * 0.5 - worldCenter.Y * zoom;
+            ApplyWorldMatrix(true);
+            ScheduleCrispSettle();
+        }
+
+        private void ApplyWorldMatrix(bool interactive)
+        {
+            worldTransform.Matrix = new Matrix(zoom, 0, 0, zoom, offsetX, offsetY);
+            zoomLabel.Text = Math.Round(zoom * 100) + "%";
+            dotGrid.UpdateTransform(zoom, offsetX, offsetY, showGrid);
+            foreach (NodeEntry entry in nodes.Values)
+                entry.Pane.SetCanvasInteraction(true, true, zoom >= 0.62 && !entry.Pane.IsCollapsed);
+            RefreshMinimap();
+        }
+
+        private void RefreshMinimap()
+        {
+            if (!showMinimap || minimap.Visibility != Visibility.Visible || viewportSurface.ActualWidth <= 0) return;
+            Rect mainRect = mainPaneView != null && nodes.ContainsKey(mainPaneView.PaneId)
+                ? GetNodeRect(nodes[mainPaneView.PaneId])
+                : Rect.Empty;
+            var list = new List<Tuple<Rect, bool, string>>(nodes.Count);
+            foreach (NodeEntry entry in nodes.Values)
+            {
+                EdgeTelemetryState st = null;
+                if (lastEdgeStates != null) lastEdgeStates.TryGetValue(entry.Pane.PaneId, out st);
+                list.Add(Tuple.Create(GetNodeRect(entry), entry.Pane == mainPaneView, st == null ? null : st.Status));
+            }
+            Rect vpWorld = new Rect(-offsetX / zoom, -offsetY / zoom, viewportSurface.ActualWidth / zoom, viewportSurface.ActualHeight / zoom);
+            minimap.Refresh(mainRect, list, vpWorld);
+        }
+
+        private void ScheduleCrispSettle()
+        {
+            crispTimer.Stop();
+            crispTimer.Start();
+        }
+
+        private void PersistViewport()
+        {
+            if (currentConversation == null) return;
+            if (currentConversation.CanvasViewport == null) currentConversation.CanvasViewport = new CanvasViewportState();
+            currentConversation.CanvasViewport.Zoom = Math.Round(zoom, 4);
+            currentConversation.CanvasViewport.OffsetX = Math.Round(offsetX, 1);
+            currentConversation.CanvasViewport.OffsetY = Math.Round(offsetY, 1);
+            currentConversation.CanvasViewport.HideGrid = !showGrid;
+            currentConversation.CanvasViewport.ShowMinimap = showMinimap;
+            if (onChanged != null) onChanged();
+        }
+
+        private void HandleEdgeBadgeClicked(string peerPaneId)
+        {
+            NodeEntry entry;
+            if (!nodes.TryGetValue(peerPaneId, out entry)) return;
+            if (onEdgeBadgeClick != null) onEdgeBadgeClick(entry.Pane);
+        }
+
+        private static double ClampZoom(double value)
+        {
+            if (value < MinZoom) return MinZoom;
+            if (value > MaxZoom) return MaxZoom;
+            return value;
+        }
+    }
+}

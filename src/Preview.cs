@@ -74,6 +74,7 @@ namespace CollaborationChatPreview
         private readonly StackPanel historyList;
         private readonly Grid historyLayer;
         private readonly StackPanel toastHost;
+        private NodeCanvasWorkspace nodeCanvas;
         private bool showArchivedHistory;
         private readonly Dictionary<ChatPane, PaneView> views = new Dictionary<ChatPane, PaneView>();
         private List<ChatPane> visiblePanes = new List<ChatPane>();
@@ -136,8 +137,9 @@ namespace CollaborationChatPreview
             Element<Border>("HistoryBackdrop").MouseLeftButtonDown += (sender, args) => CloseHistory();
             themeButton.Click += (sender, args) => ShowThemeMenu();
             addButton.Click += (sender, args) => ShowAddMenu();
-            layoutModeButton.Click += (sender, args) => ToggleLayoutMode();
+            layoutModeButton.Click += (sender, args) => ShowLayoutModeMenu();
             PreviewKeyDown += HandleWindowKey;
+            PreviewKeyUp += HandleWindowKeyUp;
             SourceInitialized += (sender, args) => SetCaptionTheme();
             SystemEvents.UserPreferenceChanged += FollowSystemTheme;
             Closed += (sender, args) => SystemEvents.UserPreferenceChanged -= FollowSystemTheme;
@@ -269,7 +271,7 @@ namespace CollaborationChatPreview
             addButton.ToolTip = visiblePanes.Count >= PaneLimit
                 ? string.Format("当前工作区最多打开 {0} 个并发窗格", PaneLimit)
                 : "添加新的辅助窗格（支持同种 Harness 并发多开）";
-            layoutModeButton.Visibility = visiblePanes.Count >= 3 ? Visibility.Visible : Visibility.Collapsed;
+            layoutModeButton.Visibility = mainSelected ? Visibility.Visible : Visibility.Collapsed;
             UpdateLayoutModeButton();
             paneCount.Visibility = mainSelected ? Visibility.Visible : Visibility.Collapsed;
             paneCount.Text = visiblePanes.Count(pane => pane.Agent != AgentKind.None) + " / " + PaneLimit + " 个并发窗格";
@@ -283,32 +285,77 @@ namespace CollaborationChatPreview
             UpdateProjectButton();
         }
 
+        private bool IsCanvasMode()
+        {
+            return workspace != null && string.Equals(workspace.LayoutMode, "canvas", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private void EnsureNodeCanvas()
+        {
+            if (nodeCanvas != null) return;
+            nodeCanvas = new NodeCanvasWorkspace(
+                this,
+                () => RememberWorkspace(),
+                pane => SetActivePaneFocus(pane.Data),
+                peer =>
+                {
+                    if (peer == null) return;
+                    if (peer.Data.HasWorktree) OpenWorktreeDiff(peer);
+                    else { SetActivePaneFocus(peer.Data); SelectPane(peer.Data); }
+                });
+        }
+
         private void RenderLayout()
         {
             if (visiblePanes.Count == 0) return;
             var paneViews = visiblePanes.Where(p => views.ContainsKey(p)).Select(p => views[p]).ToList();
             PaneView mainView = views.ContainsKey(MainPane) ? views[MainPane] : null;
             PaneView focusedView = focusedPane != null && views.ContainsKey(focusedPane) ? views[focusedPane] : null;
+            if (IsCanvasMode() && MainPane.Agent != AgentKind.None)
+            {
+                EnsureNodeCanvas();
+                nodeCanvas.Render(stageHost, workspace, paneViews, mainView, focusedView, BuildCanvasEdgeStates());
+                return;
+            }
+            if (nodeCanvas != null) nodeCanvas.DetachAllPanes();
             var splitterStyle = view.TryFindResource("PaneSplitter") as Style;
             SplitWorkspace.Render(stageHost, paneViews, mainView, focusedView, workspace.LayoutMode ?? "split", splitterStyle);
         }
 
-        private void ToggleLayoutMode()
+        private void ShowLayoutModeMenu()
+        {
+            string mode = string.IsNullOrWhiteSpace(workspace.LayoutMode) ? "split" : workspace.LayoutMode.ToLowerInvariant();
+            var menu = CreateMenu(layoutModeButton);
+            menu.Tag = SurfaceMenus.Heading("工作区视图模式", "自由切换传统分屏与可缩放节点流程图画布");
+            AddMenuItem(menu, "节点画布（可缩放流程图 · 主副连线）", () => SetLayoutMode("canvas"), mode == "canvas");
+            AddMenuItem(menu, "主副分屏（左主右副 · 拖拽分隔）", () => SetLayoutMode("split"), mode == "split");
+            AddMenuItem(menu, "均分网格（两列对称分布）", () => SetLayoutMode("grid"), mode == "grid");
+            menu.IsOpen = true;
+        }
+
+        private void SetLayoutMode(string mode)
         {
             focusedPane = null;
-            workspace.LayoutMode = string.Equals(workspace.LayoutMode, "grid", StringComparison.OrdinalIgnoreCase) ? "split" : "grid";
+            workspace.LayoutMode = mode;
             UpdateLayoutModeButton();
             foreach (PaneView pane in views.Values) pane.SetExpanded(false);
             RenderLayout();
             RememberWorkspace();
-            SetStatus(workspace.LayoutMode == "grid" ? "已切换为均分网格布局（可拖动横竖分隔线）" : "已切换为主副分屏布局（左侧主控，右侧副窗格）");
+            string msg = mode == "canvas"
+                ? "已切换为可缩放节点画布（空白拖拽平移 · Ctrl+滚轮缩放 · 拖标题移动卡片 · 拖边缘调整大小）"
+                : mode == "grid"
+                    ? "已切换为均分网格布局（可拖动横竖分隔线）"
+                    : "已切换为主副分屏布局（左侧主控，右侧副窗格）";
+            SetStatus(msg);
         }
 
         private void UpdateLayoutModeButton()
         {
-            bool isGrid = string.Equals(workspace.LayoutMode, "grid", StringComparison.OrdinalIgnoreCase);
-            layoutModeButton.Content = UiIcons.Label(isGrid ? "grid" : "split", isGrid ? "网格" : "分屏", 13);
-            layoutModeButton.ToolTip = isGrid ? "当前：均分网格（点击切回主副分屏）" : "当前：左主右副分屏（点击切换均分网格）";
+            string mode = workspace == null || string.IsNullOrWhiteSpace(workspace.LayoutMode) ? "split" : workspace.LayoutMode.ToLowerInvariant();
+            string icon = mode == "canvas" ? "canvas" : mode == "grid" ? "grid" : "split";
+            string text = mode == "canvas" ? "节点画布" : mode == "grid" ? "网格" : "分屏";
+            layoutModeButton.Content = UiIcons.Label(icon, text, 13, mode == "canvas" ? "TransferBrush" : null, true);
+            layoutModeButton.ToolTip = "当前视图：" + text + "\n点击在「节点画布 / 主副分屏 / 均分网格」间切换";
         }
 
         private void ToggleExpandPane(PaneView pane)
@@ -316,7 +363,7 @@ namespace CollaborationChatPreview
             focusedPane = focusedPane == pane.Data ? null : pane.Data;
             foreach (var pair in views) pair.Value.SetExpanded(focusedPane == pair.Key);
             RenderLayout();
-            SetStatus(focusedPane == null ? "已还原分屏视图" : "已放大窗格：" + pane.Name + "（按 Esc 或再次点击还原）");
+            SetStatus(focusedPane == null ? "已还原工作区视图" : "已放大窗格：" + pane.Name + "（按 Esc 或再次点击还原）");
         }
 
         private PaneView CreatePane(ChatPane data)
@@ -486,6 +533,11 @@ namespace CollaborationChatPreview
 
         private void HandleWindowKey(object sender, KeyEventArgs args)
         {
+            if (IsCanvasMode() && nodeCanvas != null && focusedPane == null)
+            {
+                nodeCanvas.HandleKeyDown(args);
+                if (args.Handled) return;
+            }
             if (args.Key == Key.Escape)
             {
                 if (focusedPane != null)
@@ -822,6 +874,12 @@ namespace CollaborationChatPreview
             string themeName = state.Theme == ThemeChoice.System ? "系统" : state.Theme == ThemeChoice.Light ? "浅色" : "深色";
             themeButton.Content = UiIcons.Label(themeIcon, themeName, 13, null, true);
             SetCaptionTheme();
+            RefreshCanvasEdges();
+        }
+
+        private void HandleWindowKeyUp(object sender, KeyEventArgs args)
+        {
+            if (IsCanvasMode() && nodeCanvas != null) nodeCanvas.HandleKeyUp(args);
         }
 
         private void SetBrush(string name, string light, string dark)
