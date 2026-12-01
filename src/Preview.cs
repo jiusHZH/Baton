@@ -60,7 +60,7 @@ namespace CollaborationChatPreview
     internal sealed partial class ChatWindow : Window
     {
         private static readonly AgentKind[] Agents = AgentCatalog.All.Select(entry => entry.Kind).ToArray();
-        private const int PaneLimit = 6;
+        private const int PaneLimit = 9;
 
         private readonly StateStore store;
         private readonly ChatState state;

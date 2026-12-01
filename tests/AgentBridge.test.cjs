@@ -28,8 +28,14 @@ const {
     discoverSshConfigHosts,
     parseReviewDecision,
     normalizeApprovalMode,
+    cleanupExpiredOutputs,
+    TOOL_LIST,
     TURN_IDLE_TIMEOUT,
-    TURN_MAX_TIMEOUT
+    TURN_MAX_TIMEOUT,
+    WAKE_TOTAL_CHAR_BUDGET,
+    WAKE_SINGLE_CHAR_LIMIT,
+    WAKE_MIN_CHAR_LIMIT,
+    PANE_HARD_LIMIT
 } = require('../src/AgentBridge.cjs');
 
 function wire(protocol, agent, main) {
@@ -675,20 +681,20 @@ if (process.argv[2] === 'wire') {
                         const r1 = JSON.parse(await coordinator.tool(ws.id, 'antigravity', 'dispatch_agent', {
                             agent: 'Codex',
                             message: '完成后端核心算法',
-                            wake_on: 'all',
-                            watchdog_minutes: 0
+                            wake_on: 'all'
                         }));
                         const r2 = JSON.parse(await coordinator.tool(ws.id, 'antigravity', 'ask_agent', {
                             agent: 'CodeBuddy',
                             message: '整理数据集与图表',
                             async: true,
-                            wake_on: 'all',
-                            watchdog_minutes: 0
+                            wake_on: 'all'
                         }));
                         assert.equal(r1.ok, true);
                         assert.equal(r2.ok, true);
+                        assert.equal(r1.watchdogMinutes, undefined);
                         const list = JSON.parse(await coordinator.tool(ws.id, 'antigravity', 'list_agents', {}));
                         assert.equal(list.activeAsyncJobs.length, 2);
+                        assert.equal(list.activeAsyncJobs[0].watchdogFired, undefined);
                         return '已派发给 Codex 与 CodeBuddy 并行处理，主控休眠等待自动唤醒。';
                     }
                     return '主控已收到汇总并完成审阅。';
@@ -729,12 +735,14 @@ if (process.argv[2] === 'wire') {
         coordinator.close();
     });
 
-    test('host-side zero-token watchdog wakes main agent on slow peer without killing peer', async () => {
-        const events = [];
-        const mainPrompts = [];
-        let resolveSlowPeer;
-        let peerStopped = false;
+    test('watchdog removed from MCP schema and async wake only fires on terminal events (completed / failed)', async () => {
+        const dispatchSchema = TOOL_LIST.find(t => t.name === 'dispatch_agent');
+        const askSchema = TOOL_LIST.find(t => t.name === 'ask_agent');
+        assert.equal(dispatchSchema.inputSchema.properties.watchdog_minutes, undefined);
+        assert.equal(askSchema.inputSchema.properties.watchdog_minutes, undefined);
 
+        const mainPrompts = [];
+        let rejectPeer;
         const ws = {
             id: '77000000000000000000000000000000',
             main: 'antigravity',
@@ -746,9 +754,8 @@ if (process.argv[2] === 'wire') {
             preferences: {},
             sessionIds: {}
         };
-
         let coordinator;
-        coordinator = new Coordinator(event => events.push(event), 'fixture', pane => ({
+        coordinator = new Coordinator(() => {}, 'fixture', pane => ({
             async connect() { this.sessionId = 'sess-' + pane.id; },
             async prompt(text) {
                 if (pane.id === 'antigravity') {
@@ -756,46 +763,242 @@ if (process.argv[2] === 'wire') {
                     if (mainPrompts.length === 1) {
                         const res = JSON.parse(await coordinator.tool(ws.id, 'antigravity', 'dispatch_agent', {
                             agent: 'Codex',
-                            message: '跑长耗时实验',
-                            watchdog_ms: 80
+                            message: '跑长耗时实验'
                         }));
                         assert.equal(res.ok, true);
+                        assert.equal(res.watchdogMinutes, undefined);
                         return '已派发，主控休眠等待。';
                     }
-                    return '已收到提醒/结果。';
+                    return '已收到失败终态唤醒。';
                 }
-                return new Promise(resolve => { resolveSlowPeer = resolve; });
+                return new Promise((_, reject) => { rejectPeer = reject; });
             },
-            stop() { peerStopped = true; },
             close() {}
         }));
 
-        await coordinator.fromUser({ workspace: ws, id: 'wd-main-1', pane: 'antigravity', text: '启动长任务' });
+        await coordinator.fromUser({ workspace: ws, id: 'term-main-1', pane: 'antigravity', text: '启动长任务' });
         assert.equal(mainPrompts.length, 1);
+        await new Promise(r => setTimeout(r, 120));
+        assert.equal(mainPrompts.length, 1); // no mid-flight watchdog wake
 
-        // Wait for 80ms watchdog + 40ms wake debounce
-        await new Promise(r => setTimeout(r, 200));
-        assert.equal(mainPrompts.length, 2);
-        assert.equal(peerStopped, false); // Watchdog alerts main without killing running peer
-        assert.match(mainPrompts[1], /宿主看门狗超时提醒/);
-        const wdEvent = events.find(e => e.type === 'start' && e.systemWake === true && /看门狗提醒/.test(e.displaySummary || ''));
-        assert.ok(wdEvent);
-
-        // Slow peer eventually finishes -> wakes main cleanly with final result
-        resolveSlowPeer('长耗时实验最终完成，结果已输出。');
+        rejectPeer(new Error('Codex 连续 30 分钟无输出或活动，已判定回复超时。'));
         await new Promise(r => setTimeout(r, 150));
-        assert.equal(mainPrompts.length, 3);
-        assert.match(mainPrompts[2], /长耗时实验最终完成/);
+        assert.equal(mainPrompts.length, 2);
+        assert.match(mainPrompts[1], /执行失败/);
+        assert.match(mainPrompts[1], /连续 30 分钟无输出或活动/);
         coordinator.close();
     });
 
-    test('turn timeout renews indefinitely on streaming activity (30m idle default, no absolute cap)', async () => {
+    test('async wake 100k/50k/8k budget spills overflow to disk with intact full text and 7-day cleanup', async () => {
+        assert.equal(WAKE_TOTAL_CHAR_BUDGET, 100000);
+        assert.equal(WAKE_SINGLE_CHAR_LIMIT, 50000);
+        assert.equal(WAKE_MIN_CHAR_LIMIT, 8000);
+
+        const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-spill-test-'));
+        const prevDir = process.env.BATON_OUTPUTS_DIR;
+        process.env.BATON_OUTPUTS_DIR = outDir;
+        try {
+            // Prepare 8-day-old and 1-day-old files to verify 7-day retention cleanup
+            const staleFile = path.join(outDir, 'job-old.md');
+            const freshFile = path.join(outDir, 'job-fresh.md');
+            fs.writeFileSync(staleFile, 'old', 'utf8');
+            fs.writeFileSync(freshFile, 'fresh', 'utf8');
+            const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+            fs.utimesSync(staleFile, eightDaysAgo, eightDaysAgo);
+            assert.equal(cleanupExpiredOutputs(outDir), 1);
+            assert.equal(fs.existsSync(staleFile), false);
+            assert.equal(fs.existsSync(freshFile), true);
+
+            const mainPrompts = [];
+            let resolvePeer;
+            const hugeBody = 'START_MARKER\n' + 'A'.repeat(61970) + '\nEND_MARKER_TAIL';
+            const ws = {
+                id: '78000000000000000000000000000000',
+                main: 'antigravity',
+                directory: os.tmpdir(),
+                panes: [
+                    { id: 'antigravity', agent: 'Antigravity', name: 'Antigravity', isMain: true },
+                    { id: 'codex', agent: 'Codex', name: 'Codex', isMain: false }
+                ],
+                preferences: {},
+                sessionIds: {}
+            };
+            let coordinator;
+            coordinator = new Coordinator(() => {}, 'fixture', pane => ({
+                async connect() { this.sessionId = 'sess-' + pane.id; },
+                async prompt(text) {
+                    if (pane.id === 'antigravity') {
+                        mainPrompts.push(text);
+                        if (mainPrompts.length === 1) {
+                            await coordinator.tool(ws.id, 'antigravity', 'dispatch_agent', {
+                                agent: 'Codex',
+                                message: '输出超大报告'
+                            });
+                            return '已派发';
+                        }
+                        return '收到落盘指针';
+                    }
+                    return new Promise(resolve => { resolvePeer = resolve; });
+                },
+                close() {}
+            }));
+
+            await coordinator.fromUser({ workspace: ws, id: 'spill-1', pane: 'antigravity', text: '跑大报告' });
+            await new Promise(r => setTimeout(r, 30));
+            resolvePeer(hugeBody);
+            await new Promise(r => setTimeout(r, 150));
+
+            assert.equal(mainPrompts.length, 2);
+            const wakeText = mainPrompts[1];
+            const m = wakeText.match(/\[输出超长已截断：完整原文共 (\d+) 字符，已自动保存至 ([^，\]]+)，按需读取\]/);
+            assert.ok(m, 'wake prompt must include spill pointer');
+            assert.equal(Number(m[1]), hugeBody.length);
+            assert.equal(wakeText.includes('END_MARKER_TAIL'), false); // truncated in inline prompt
+            const spilledPath = m[2];
+            assert.ok(fs.existsSync(spilledPath));
+            const savedContent = fs.readFileSync(spilledPath, 'utf8');
+            assert.ok(savedContent.includes('START_MARKER'));
+            assert.ok(savedContent.includes('END_MARKER_TAIL'));
+            assert.ok(savedContent.includes(hugeBody));
+            coordinator.close();
+        } finally {
+            if (prevDir === undefined) delete process.env.BATON_OUTPUTS_DIR; else process.env.BATON_OUTPUTS_DIR = prevDir;
+            fs.rmSync(outDir, { recursive: true, force: true });
+        }
+    });
+
+    test('peer limits (default 5 / max 8 / hard 9), Worktree parking frees slots, seamless resume, and hard-limit notice', async () => {
+        assert.equal(normalizeOrchestrator(null).maxAutoPeers, 5);
+        assert.equal(normalizeOrchestrator({ maxAutoPeers: 99 }).maxAutoPeers, 8);
+        assert.equal(PANE_HARD_LIMIT, 9);
+
+        const events = [];
+        const closedSessions = [];
+        const openedSessions = [];
+        let spawnedSeq = 0;
+        const wtDir1 = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-park-wt1-'));
+        const wtDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-park-wt2-'));
+        try {
+            const ws = {
+                id: '79000000000000000000000000000000',
+                main: 'antigravity',
+                directory: os.tmpdir(),
+                orchestrator: { autoSpawnEnabled: true, maxAutoPeers: 2 },
+                panes: [
+                    { id: 'antigravity', agent: 'Antigravity', name: 'Antigravity', isMain: true },
+                    { id: 'codex-1', agent: 'Codex', name: 'Codex #1', isMain: false, worktreePath: wtDir1, worktreeBranch: 'baton/codex-1' },
+                    { id: 'codex-2', agent: 'Codex', name: 'Codex #2', isMain: false, worktreePath: wtDir2, worktreeBranch: 'baton/codex-2' }
+                ],
+                preferences: {},
+                sessionIds: { 'codex-1': 'sess-wt-1', 'codex-2': 'sess-wt-2' }
+            };
+
+            let coordinator;
+            coordinator = new Coordinator(ev => {
+                events.push(ev);
+                if (ev.type === 'spawnRequest') {
+                    spawnedSeq++;
+                    coordinator.spawnResult({
+                        id: ev.id,
+                        ok: true,
+                        pane: { id: `peer-new-${spawnedSeq}`, agent: ev.agent, name: ev.role || `New #${spawnedSeq}`, isMain: false }
+                    });
+                }
+            }, 'fixture', (pane, workspace) => ({
+                async connect(oldSessionId) {
+                    openedSessions.push({ paneId: pane.id, dir: resolvePaneDirectory(pane, workspace), oldSessionId });
+                    this.sessionId = oldSessionId || ('sess-' + pane.id);
+                },
+                async prompt(text) {
+                    if (pane.id === 'antigravity') {
+                        if (text === 'test-parking') {
+                            // First activate codex-1 so it has a live session
+                            await coordinator.tool(ws.id, 'antigravity', 'ask_agent', { agent: 'Codex #1', message: 'initial work' });
+
+                            // Active peers 2/2 -> spawn must fail
+                            await assert.rejects(
+                                coordinator.tool(ws.id, 'antigravity', 'spawn_agent', { agent: 'Codex', reason: 'blind review' }),
+                                /活跃辅助窗格数量已达上限（2\/2）/
+                            );
+
+                            // Close Worktree pane -> parks pane, frees CLI process & active slot
+                            const parkRes = JSON.parse(await coordinator.tool(ws.id, 'antigravity', 'close_agent', { agent: 'Codex #1', reason: '任务完成待合并' }));
+                            assert.equal(parkRes.ok, true);
+                            assert.equal(parkRes.keptOpen, true);
+                            assert.equal(parkRes.parked, true);
+                            assert.equal(parkRes.remainingAutoSpawnSlots, 1);
+                            assert.ok(closedSessions.includes('codex-1'));
+
+                            // Now spawn succeeds because slot was freed!
+                            const sp = JSON.parse(await coordinator.tool(ws.id, 'antigravity', 'spawn_agent', { agent: 'Codex', role: 'Codex · 盲审', reason: '独立核验' }));
+                            assert.equal(sp.ok, true);
+                            assert.equal(sp.remainingAutoSpawnSlots, 0);
+
+                            // Resuming parked pane via ask_agent seamlessly unparks and reconnects in original worktree + sessionId
+                            const resumeReply = await coordinator.tool(ws.id, 'antigravity', 'ask_agent', { agent: 'Codex #1', message: '补一个修改' });
+                            assert.equal(resumeReply, 'ok-codex-1');
+                            return 'park-and-resume-ok';
+                        }
+                        // Test hard limit 9 with parked peers included in error message
+                        await assert.rejects(
+                            coordinator.tool(ws.id, 'antigravity', 'spawn_agent', { agent: 'Codex', reason: 'exceed hard limit' }),
+                            /硬上限（9\/9）.*包含 2 个待合并 Git Worktree 泊车窗格/
+                        );
+                        return 'hard-limit-ok';
+                    }
+                    return 'ok-' + pane.id;
+                },
+                close() { closedSessions.push(pane.id); }
+            }));
+
+            await coordinator.fromUser({ workspace: ws, id: 'park-run-1', pane: 'antigravity', text: 'test-parking' });
+            const parkEv = events.find(e => e.type === 'paneParkState' && e.pane === 'codex-1' && e.parked === true);
+            const unparkEv = events.find(e => e.type === 'paneParkState' && e.pane === 'codex-1' && e.parked === false);
+            assert.ok(parkEv);
+            assert.ok(unparkEv);
+            const resumedOpen = openedSessions.filter(o => o.paneId === 'codex-1').at(-1);
+            assert.equal(resumedOpen.dir, wtDir1);
+            assert.equal(resumedOpen.oldSessionId, 'sess-wt-1');
+
+            // Fill room to hard limit 9 (1 main + 8 peers, 2 of them parked) with maxAutoPeers=8
+            const fullWs = {
+                ...ws,
+                id: '7a000000000000000000000000000000',
+                orchestrator: { autoSpawnEnabled: true, maxAutoPeers: 8 },
+                panes: [
+                    { id: 'antigravity', agent: 'Antigravity', name: 'Antigravity', isMain: true },
+                    { id: 'p1', agent: 'Codex', name: 'P1', isMain: false, worktreePath: wtDir1, worktreeBranch: 'b1', worktreeParked: true },
+                    { id: 'p2', agent: 'Codex', name: 'P2', isMain: false, worktreePath: wtDir2, worktreeBranch: 'b2', worktreeParked: true },
+                    { id: 'p3', agent: 'Codex', name: 'P3', isMain: false },
+                    { id: 'p4', agent: 'Codex', name: 'P4', isMain: false },
+                    { id: 'p5', agent: 'Codex', name: 'P5', isMain: false },
+                    { id: 'p6', agent: 'Codex', name: 'P6', isMain: false },
+                    { id: 'p7', agent: 'Codex', name: 'P7', isMain: false },
+                    { id: 'p8', agent: 'Codex', name: 'P8', isMain: false }
+                ]
+            };
+            await coordinator.fromUser({ workspace: fullWs, id: 'hard-limit-run', pane: 'antigravity', text: 'test-hard-limit' });
+            coordinator.close();
+        } finally {
+            fs.rmSync(wtDir1, { recursive: true, force: true });
+            fs.rmSync(wtDir2, { recursive: true, force: true });
+        }
+    });
+
+    test('turn timeout renews on text, tool calls, command output deltas, and pauses safely during approval waits', async () => {
         assert.equal(TURN_IDLE_TIMEOUT, 30 * 60 * 1000);
         assert.equal(TURN_MAX_TIMEOUT, 0);
 
-        const makeMockSession = (idleTimeoutMs) => {
+        const makeMockCodex = (idleTimeoutMs, approvalHandler = async () => true) => {
             const ws = { id: '88000000000000000000000000000000', main: 'codex', directory: os.tmpdir(), panes: [{ id: 'codex', agent: 'Codex', name: 'Codex', isMain: true }] };
-            const session = new AgentSession(ws.panes[0], ws, () => {}, null, () => ({ protocol: 'codex', command: 'mock', args: [], cwd: os.tmpdir(), agentDirectory: os.tmpdir() }), { idleTimeoutMs });
+            const session = new AgentSession(
+                ws.panes[0],
+                ws,
+                (type, payload) => type === 'approval' ? approvalHandler(payload) : true,
+                null,
+                () => ({ protocol: 'codex', command: 'mock', args: [], cwd: os.tmpdir(), agentDirectory: os.tmpdir() }),
+                { idleTimeoutMs }
+            );
             session.sessionId = 'thread-1';
             session.peer = {
                 closed: false,
@@ -809,20 +1012,82 @@ if (process.argv[2] === 'wire') {
             return session;
         };
 
-        // 1. Active streaming renews idle timer well past idleTimeoutMs with no absolute cap
-        const activeSession = makeMockSession(80);
-        assert.equal(activeSession.maxTimeoutMs, 0);
-        const activePromise = activeSession.prompt('long task', null, null, {});
-        for (let i = 0; i < 6; i++) {
-            await new Promise(r => setTimeout(r, 35));
-            activeSession.event('item/reasoning/textDelta', { threadId: 'thread-1', turnId: 'turn-1', delta: 'thinking...' });
+        // 1. Codex: reasoning, tool call, commandExecution outputDelta (even with snake_case thread_id), and mcp progress keep idle timer alive
+        const activeCodex = makeMockCodex(80);
+        assert.equal(activeCodex.maxTimeoutMs, 0);
+        const activePromise = activeCodex.prompt('long task', null, null, {});
+        const codexHeartbeats = [
+            ['item/reasoning/textDelta', { threadId: 'thread-1', turnId: 'turn-1', delta: 'thinking...' }],
+            ['item/started', { threadId: 'thread-1', turnId: 'turn-1', item: { type: 'commandExecution', command: 'npm test' } }],
+            ['item/commandExecution/outputDelta', { thread_id: 'thread-1', delta: 'running 1/50...\n' }],
+            ['item/mcpToolCall/progress', { progress: 50 }],
+            ['item/completed', { threadId: 'thread-1', turnId: 'turn-1', item: { type: 'commandExecution', command: 'npm test' } }]
+        ];
+        for (const [m, p] of codexHeartbeats) {
+            await new Promise(r => setTimeout(r, 40));
+            activeCodex.event(m, p);
         }
-        activeSession.event('item/agentMessage/delta', { threadId: 'thread-1', turnId: 'turn-1', itemId: 'm1', delta: 'done after 210ms' });
-        activeSession.event('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } });
-        assert.equal(await activePromise, 'done after 210ms');
+        activeCodex.event('item/agentMessage/delta', { threadId: 'thread-1', turnId: 'turn-1', itemId: 'm1', delta: 'done after tool heartbeats' });
+        activeCodex.event('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } });
+        assert.equal(await activePromise, 'done after tool heartbeats');
 
-        // 2. Complete silence triggers idle timeout
-        const idleSession = makeMockSession(70);
+        // 2. Approval wait pauses idle timer beyond idleTimeoutMs; resuming still enforces timeout if truly silent afterward
+        const approvalSession = makeMockCodex(70, async () => {
+            await new Promise(r => setTimeout(r, 150)); // longer than 70ms idle timeout
+            return true;
+        });
+        const approvalTurn = approvalSession.prompt('needs approval', null, null, { approvalMode: 'manual' });
+        await new Promise(r => setTimeout(r, 25));
+        const decision = await approvalSession.serverRequest('item/commandExecution/requestApproval', {
+            threadId: 'thread-1', turnId: 'turn-1', command: 'pytest'
+        });
+        assert.equal(decision.decision, 'accept');
+        approvalSession.event('item/agentMessage/delta', { threadId: 'thread-1', turnId: 'turn-1', itemId: 'm2', delta: 'approved ok' });
+        approvalSession.event('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } });
+        assert.equal(await approvalTurn, 'approved ok');
+
+        // 3. Approval callback throwing an error MUST still resume idle timer via try/finally (no leaked pauseCount)
+        const errorApprovalSession = makeMockCodex(70, async () => {
+            await new Promise(r => setTimeout(r, 40));
+            throw new Error('approval ui exploded');
+        });
+        const errTurnPromise = errorApprovalSession.prompt('approval throw', null, null, { approvalMode: 'manual' });
+        await new Promise(r => setTimeout(r, 20));
+        await assert.rejects(
+            errorApprovalSession.serverRequest('item/commandExecution/requestApproval', { threadId: 'thread-1', turnId: 'turn-1', command: 'ls' }),
+            /approval ui exploded/
+        );
+        await assert.rejects(errTurnPromise, /连续 .* 无输出或活动/);
+
+        // 4. ACP: tool_call_update and terminal/* progress notifications renew idle timer
+        const acpWs = { id: '89000000000000000000000000000000', main: 'antigravity', directory: os.tmpdir(), panes: [{ id: 'antigravity', agent: 'Antigravity', name: 'Antigravity', isMain: true }] };
+        let resolveAcpRpc;
+        const acpSession = new AgentSession(acpWs.panes[0], acpWs, () => true, null, () => ({ protocol: 'acp', command: 'mock', args: [], cwd: os.tmpdir(), agentDirectory: os.tmpdir() }), { idleTimeoutMs: 80 });
+        acpSession.sessionId = 'acp-1';
+        acpSession.peer = {
+            closed: false,
+            closing: false,
+            call(method) {
+                if (method === 'session/prompt') return new Promise(resolve => { resolveAcpRpc = resolve; });
+                return Promise.resolve({});
+            },
+            notify() {}
+        };
+        const acpPromise = acpSession.prompt('acp tool task', null, null, {});
+        for (let i = 0; i < 4; i++) {
+            await new Promise(r => setTimeout(r, 40));
+            if (i % 2 === 0) {
+                acpSession.event('session/update', { sessionId: 'acp-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc1', kind: 'execute', title: 'pytest', status: 'in_progress' } });
+            } else {
+                acpSession.event('terminal/output', { sessionId: 'acp-1', chunk: 'passed 10/20\n' });
+            }
+        }
+        acpSession.event('session/update', { sessionId: 'acp-1', update: { sessionUpdate: 'agent_message_chunk', messageId: 'a1', content: { type: 'text', text: 'acp done' } } });
+        resolveAcpRpc({ stopReason: 'end_turn' });
+        assert.equal(await acpPromise, 'acp done');
+
+        // 5. Complete silence still triggers idle timeout cleanly
+        const idleSession = makeMockCodex(70);
         await assert.rejects(() => idleSession.prompt('silent task', null, null, {}), /连续 .* 无输出或活动/);
     });
 }

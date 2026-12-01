@@ -167,7 +167,7 @@ namespace CollaborationChatPreview
                 Brush fill = item.Item2 ? mainBrush : mutedBrush;
                 string st = item.Item3;
                 if (st == "running" || st == "sending") fill = activeBrush;
-                else if (st == "approval" || st == "watchdog") fill = warnBrush;
+                else if (st == "approval") fill = warnBrush;
                 else if (st == "failed") fill = errBrush;
                 else if (st == "completed" || st == "returning") fill = okBrush;
                 dc.DrawRoundedRectangle(fill, null, r, 2.5, 2.5);

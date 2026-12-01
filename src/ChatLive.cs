@@ -360,6 +360,7 @@ namespace CollaborationChatPreview
                     pane.Data.WorktreePath = null;
                     pane.Data.WorktreeBranch = null;
                     pane.Data.WorktreeBaseDir = null;
+                    pane.Data.WorktreeParked = false;
                     if (!string.IsNullOrEmpty(pane.Data.SessionId))
                     {
                         pane.Data.PendingContextHandoff = BuildWorktreeContextHandoff(
@@ -733,6 +734,9 @@ namespace CollaborationChatPreview
                 pane.SetActivity("休眠等 " + activeAsyncJobsCount + " 副", "TransferBrush",
                     "主控当前处于零额度休眠状态，等待 " + activeAsyncJobsCount + " 个后台异步副 Agent 完工后由宿主自动唤醒（零轮询开销）");
             else if (pendingConnections.Contains(paneId)) pane.SetActivity("检测中", "TransferBrush");
+            else if (pane.Data.WorktreeParked && pane.Data.HasWorktree)
+                pane.SetActivity("待合并", "AttentionBrush",
+                    "此窗格已转入待合并保留状态并释放后台进程，不占用活跃副窗格槽位。点击顶部 Worktree 按钮可审阅 Diff / 合并，发送消息将自动恢复会话。");
             else if (connectionResults.ContainsKey(paneId))
             {
                 ConnectionResult result = connectionResults[paneId];
@@ -761,7 +765,6 @@ namespace CollaborationChatPreview
                 IDictionary<string, object> asyncJob;
                 asyncJobByPane.TryGetValue(data.Id, out asyncJob);
                 bool asyncRunning = asyncJob != null && Read(asyncJob, "status") == "running";
-                bool watchdogFired = asyncJob != null && ReadFlag(asyncJob, "watchdogFired");
                 bool isRunning = liveTurns.ContainsKey(data.Id) || asyncRunning;
 
                 string status = "idle";
@@ -774,13 +777,6 @@ namespace CollaborationChatPreview
                     label = "等待审批";
                     detail = paneView != null ? paneView.CurrentRunStatus : "等待主控或用户审批";
                 }
-                else if (asyncRunning && watchdogFired)
-                {
-                    status = "watchdog";
-                    int secs = ReadInt(asyncJob, "elapsedSeconds");
-                    label = "看门狗 · " + FormatShortDuration(secs);
-                    detail = "后台异步任务已触发宿主看门狗提醒（仍在运行中）";
-                }
                 else if (isRunning)
                 {
                     status = exStatus == "sending" ? "sending" : "running";
@@ -790,6 +786,12 @@ namespace CollaborationChatPreview
                     string prefix = asyncRunning ? "异步" : (exStatus == "sending" ? "派发" : "运行中");
                     label = string.IsNullOrEmpty(elapsed) ? prefix : prefix + " · " + elapsed;
                     detail = paneView != null ? paneView.CurrentRunStatus : "任务运行中";
+                }
+                else if (data.WorktreeParked && data.HasWorktree)
+                {
+                    status = "completed";
+                    label = "待合并";
+                    detail = "已释放活跃槽位，保留窗格供用户审阅并合并 Git Worktree (" + data.WorktreeBranch + ")";
                 }
                 else if (exStatus == "returning")
                 {
@@ -1249,7 +1251,8 @@ namespace CollaborationChatPreview
                     directory = item.WorkingDirectory ?? "",
                     worktreePath = item.WorktreePath ?? "",
                     worktreeBranch = item.WorktreeBranch ?? "",
-                    worktreeBaseDir = item.WorktreeBaseDir ?? ""
+                    worktreeBaseDir = item.WorktreeBaseDir ?? "",
+                    worktreeParked = item.WorktreeParked && item.HasWorktree
                 });
             }
 
@@ -1455,6 +1458,23 @@ namespace CollaborationChatPreview
                 return;
             }
             if (type == "link") { ReceiveLink(paneId, run, Read(packet, "phase"), text); return; }
+            if (type == "paneParkState")
+            {
+                bool parked = ReadFlag(packet, "parked");
+                pane.Data.WorktreeParked = parked && pane.Data.HasWorktree;
+                if (pane.Data.WorktreeParked) connectionResults.Remove(pane.PaneId);
+                RememberWorkspace();
+                UpdateActivity(pane.PaneId);
+                if (pane.Data.WorktreeParked)
+                {
+                    string reason = (Read(packet, "reason") ?? "").Trim();
+                    string msg = "主 Agent 已将未合并 Worktree 窗格「" + PaneView.PaneTitle(pane.Data) + "」转入待合并保留状态（已释放活跃槽位与后台进程）"
+                        + (string.IsNullOrEmpty(reason) ? "。" : "（" + reason + "）。");
+                    Append(FindPaneById(MainPane.Id), msg, "协作工具", false);
+                    SetStatus(msg);
+                }
+                return;
+            }
             if (type == "asyncJobs")
             {
                 activeAsyncJobsCount = ReadInt(packet, "runningCount");
@@ -1661,7 +1681,11 @@ namespace CollaborationChatPreview
             }
             if (MainPane.Agent == AgentKind.None || visiblePanes.Count >= PaneLimit)
             {
-                reply(false, null, null, string.Format("当前工作区已达最大窗格上限（{0}/{1}）。", visiblePanes.Count, PaneLimit), null);
+                int parkedCount = visiblePanes.Count(p => !p.IsMain && p.WorktreeParked);
+                string parkedNote = parkedCount > 0
+                    ? string.Format("（其中包含 {0} 个待合并 Git Worktree 泊车窗格，请先合并或清理以释放工作区窗格上限）", parkedCount)
+                    : "";
+                reply(false, null, null, string.Format("当前工作区已达最大窗格硬上限（{0}/{1}）{2}。", visiblePanes.Count, PaneLimit, parkedNote), null);
                 return;
             }
             AgentKind agent;
@@ -1775,19 +1799,19 @@ namespace CollaborationChatPreview
                         RefreshAllRuntimeCaptions();
                         RememberWorkspace();
                         SyncVisibleAgents();
-                        note = "已拉起 " + newPane.DisplayName + " 并创建隔离 Git Worktree (" + newPane.WorktreeBranch + ")，可直接调用 ask_agent 派活。";
+                        note = "已创建副窗格 " + newPane.DisplayName + "（Git Worktree: " + newPane.WorktreeBranch + "）。";
                         SetStatus("已自动创建隔离 Worktree：" + newPane.WorktreeBranch);
                     }
                     else
                     {
-                        note = "已拉起 " + newPane.DisplayName + "（未能创建 Git Worktree：" + (Read(wtPayload, "text") ?? "非 Git 仓库") + "，已回退使用当前工作区）。";
+                        note = "已创建副窗格 " + newPane.DisplayName + "（未创建 Git Worktree：" + (Read(wtPayload, "text") ?? "非 Git 仓库") + "，沿用当前工作区）。";
                     }
                     reply(true, buildPanePayload(newPane), prefs, null, note);
                 });
                 return;
             }
 
-            reply(true, buildPanePayload(newPane), prefs, null, "已拉起 " + newPane.DisplayName + "，现在可直接调用 ask_agent 向其派发任务。");
+            reply(true, buildPanePayload(newPane), prefs, null, "已创建副窗格 " + newPane.DisplayName + "。");
         }
 
         private string UniquePaneName(string desired)

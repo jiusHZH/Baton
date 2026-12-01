@@ -11,7 +11,7 @@ namespace CollaborationChatPreview
 {
     internal sealed class EdgeTelemetryState
     {
-        public string Status; // idle | connected | offline | sending | running | approval | returning | completed | failed | cancelled | watchdog
+        public string Status; // idle | connected | offline | sending | running | approval | returning | completed | failed | cancelled
         public bool IsAsync;
         public string Label;
         public string Detail;
@@ -257,7 +257,7 @@ namespace CollaborationChatPreview
                 dash = new DoubleCollection(new double[] { 6, 4 });
                 animMode = "forward";
             }
-            else if (status == "approval" || status == "watchdog")
+            else if (status == "approval")
             {
                 brushKey = "AttentionBrush";
                 thickness = 2.8;

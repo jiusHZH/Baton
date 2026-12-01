@@ -5,6 +5,7 @@ const { randomBytes, timingSafeEqual } = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const https = require('node:https');
+const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -30,9 +31,13 @@ const ALIAS_GUIDE = 'Workspace agent families: ' + AGENTS.filter(agent => ALIASE
 const OPEN_TIMEOUT = 45000;
 const TURN_IDLE_TIMEOUT = 30 * 60 * 1000;
 const TURN_MAX_TIMEOUT = 0; // 0 = no absolute cap; rely on 30m idle-activity timeout
-const DEFAULT_WATCHDOG_MS = 15 * 60 * 1000;
 const MAIN_REVIEW_TIMEOUT = 35000;
-const FILE_HANDOFF = 'For file work, send the absolute path, the requested action, and only the necessary pointers (for example section or line numbers). Read the file locally if needed. Do not paste or retype an entire article, document, or source file into a peer request or reply. Return concise findings and the output path. If the peer cannot access the file, report the blocker and ask for a shared path.';
+const WAKE_TOTAL_CHAR_BUDGET = 100000;
+const WAKE_SINGLE_CHAR_LIMIT = 50000;
+const WAKE_MIN_CHAR_LIMIT = 8000;
+const OUTPUT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const PANE_HARD_LIMIT = 9;
+const FILE_HANDOFF = 'File handoff: pass absolute paths and relevant pointers (sections/line ranges) rather than pasting whole files or documents into prompts or replies. Host async wakeup summaries carry a 100,000-char batch budget (50,000 chars per item, 8,000-char floor) and automatically spill overflow to disk with a path pointer; still prefer writing large reports or deliverables to disk proactively to save context. If a path is inaccessible, report the blocker and request a shared path.';
 const safeError = error => String(error?.message || error || '未知错误').replace(/\u0000/g, '').replace(/\b(?:Bearer\s+\S+|sk-[A-Za-z0-9_-]{10,}|eyJ[^\s"']{25,})/gi, '[已隐藏]').slice(0, 900);
 const parseLine = line => JSON.parse(line.replace(/^\ufeff/, ''));
 const EFFORT_NAMES = { off: '关闭', none: '关闭', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高', ultra: '超高' };
@@ -319,11 +324,12 @@ function gitPath(env = process.env) {
 
 function runProcess(command, args, options = {}) {
     return new Promise((resolve, reject) => {
+        const hasInput = typeof options.input === 'string';
         const child = spawn(command, args, {
             cwd: options.cwd,
             env: options.env || process.env,
             windowsHide: true,
-            stdio: ['ignore', 'pipe', 'pipe']
+            stdio: [hasInput ? 'pipe' : 'ignore', 'pipe', 'pipe']
         });
         let stdout = '';
         let stderr = '';
@@ -336,12 +342,92 @@ function runProcess(command, args, options = {}) {
         child.stderr.setEncoding('utf8');
         child.stdout.on('data', chunk => { if (stdout.length < limit) stdout += chunk; });
         child.stderr.on('data', chunk => { if (stderr.length < 32000) stderr += chunk; });
+        if (hasInput && child.stdin) {
+            child.stdin.on('error', () => {});
+            child.stdin.end(options.input, 'utf8');
+        }
         child.once('error', error => { clearTimeout(timer); reject(error); });
         child.once('close', code => {
             clearTimeout(timer);
             resolve({ code: code ?? -1, stdout, stderr });
         });
     });
+}
+
+function getLocalOutputsDir(env = process.env) {
+    if (typeof env.BATON_OUTPUTS_DIR === 'string' && env.BATON_OUTPUTS_DIR.trim()) {
+        return env.BATON_OUTPUTS_DIR.trim();
+    }
+    if (typeof env.LOCALAPPDATA === 'string' && env.LOCALAPPDATA.trim()) {
+        return path.join(env.LOCALAPPDATA.trim(), 'Baton', 'outputs');
+    }
+    return path.join(os.tmpdir(), 'baton-outputs');
+}
+
+function cleanupExpiredOutputs(dir = getLocalOutputsDir(), maxAgeMs = OUTPUT_RETENTION_MS, now = Date.now()) {
+    let removed = 0;
+    try {
+        if (!dir || !fs.existsSync(dir)) return 0;
+        for (const name of fs.readdirSync(dir)) {
+            if (!name.endsWith('.md')) continue;
+            const fullPath = path.join(dir, name);
+            try {
+                const stat = fs.statSync(fullPath);
+                if (stat.isFile() && (now - stat.mtimeMs) > maxAgeMs) {
+                    fs.unlinkSync(fullPath);
+                    removed++;
+                }
+            } catch {}
+        }
+    } catch {}
+    return removed;
+}
+
+async function spillAsyncJobOutput(job, mainPane, sshConfig = null, env = process.env) {
+    const safeJobId = String(job?.id || ('job-' + randomBytes(4).toString('hex'))).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const rawText = String(job?.resultText || '');
+    const content = [
+        `# ${job?.targetName || 'Peer'} (${safeJobId}) 完整输出`,
+        '',
+        `- 完成时间：${new Date(job?.finishedAt || Date.now()).toISOString()}`,
+        `- 原任务摘要：${job?.taskSummary || '（无）'}`,
+        `- 原文字符数：${rawText.length}`,
+        '',
+        '---',
+        '',
+        rawText
+    ].join('\n');
+
+    let localPath = '';
+    try {
+        const localDir = getLocalOutputsDir(env);
+        fs.mkdirSync(localDir, { recursive: true });
+        localPath = path.join(localDir, `${safeJobId}.md`);
+        fs.writeFileSync(localPath, content, 'utf8');
+    } catch {}
+
+    if (mainPane?.useSsh && sshConfig) {
+        try {
+            const sshExe = sshPath(env);
+            if (sshExe) {
+                const ssh = validateSshConfig(sshConfig, { allowEmptyDirectory: true });
+                const args = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10'];
+                if (ssh.port) args.push('-p', String(ssh.port));
+                const remoteRel = `$HOME/.cache/baton/outputs/${safeJobId}.md`;
+                const cmd = `mkdir -p "$HOME/.cache/baton/outputs" && cat > "${remoteRel}" && printf '%s\\n' "${remoteRel}"`;
+                args.push(ssh.host, `bash -lc ${posixQuote(cmd)}`);
+                const res = await runProcess(sshExe, args, { env, input: content, timeout: 10000 });
+                if (res.code === 0) {
+                    const resolvedRemote = res.stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean).pop();
+                    if (resolvedRemote && resolvedRemote.startsWith('/')) {
+                        return { path: resolvedRemote, localBackup: localPath || null, remote: true };
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    return { path: localPath, localBackup: localPath || null, remote: false };
 }
 
 function runGit(baseDir, gitArgs, sshConfig = null, env = process.env) {
@@ -820,18 +906,18 @@ function normalizeOrchestrator(raw) {
             description: '默认选择 DeepSeek-V4.1 flash 模型，思考程度调为高。这是最不优先选择的模型，不要主动选择它，除非用户明确指出，因为它用的是 API 计价。'
         }
     ];
-    const defaultGuidance = '默认由主 Agent 独立完成简单问答、解释或小范围改动，绝不要为了“不让副 Agent 空着”而强行拆活。仅当任务明确命中某兵种特长，或具备真实并行/专业化收益时，再依据各兵种优先级与说明调用 spawn_agent 按需拉起副 Agent，并通过 ask_agent 下发清晰分工。严禁主动拉起标记为“禁止主动选择/仅用户明确点名”的兵种。';
+    const defaultGuidance = '根据任务复杂度、专业化与并行收益自主决定独自处理或委派副 Agent；每次委派均消耗对应配额并受槽位限制，优先按兵种特长与优先级选用。重型或并行子任务优先通过 dispatch_agent 异步派发，短平快交互可用 ask_agent。同线续作或返工修改可复用原窗格；需要独立审稿、盲测核验或对抗性复核时，应新开干净窗格以隔离上下文。严禁主动选用或拉起标记为“禁止主动选择/仅用户明确点名”的兵种。';
     if (!raw || typeof raw !== 'object') {
         return {
             autoSpawnEnabled: true,
             confirmBeforeSpawn: false,
             autoWorktreeForPeers: true,
-            maxAutoPeers: 3,
+            maxAutoPeers: 5,
             globalGuidance: defaultGuidance,
             roles: fallbackRoles
         };
     }
-    const maxAutoPeers = Math.max(1, Math.min(5, Number(raw.maxAutoPeers) || 3));
+    const maxAutoPeers = Math.max(1, Math.min(8, Number(raw.maxAutoPeers) || 5));
     const incomingRoles = Array.isArray(raw.roles) ? raw.roles : [];
     const roles = fallbackRoles.map(fb => {
         const hit = incomingRoles.find(r => r && resolveAgentFamily(r.agent) === fb.agent);
@@ -858,11 +944,18 @@ function normalizeOrchestrator(raw) {
 
 function formatOrchestratorGuide(orchestrator, workspace) {
     const policy = normalizeOrchestrator(orchestrator);
-    const peerCount = (workspace?.panes || []).filter(p => p.id !== workspace.main).length;
-    const remaining = Math.max(0, policy.maxAutoPeers - peerCount);
+    const allPanes = workspace?.panes || [];
+    const openPeers = allPanes.filter(p => p.id !== workspace.main);
+    const activePeerCount = openPeers.filter(p => !p.worktreeParked).length;
+    const parkedCount = openPeers.length - activePeerCount;
+    const remaining = Math.min(
+        Math.max(0, policy.maxAutoPeers - activePeerCount),
+        Math.max(0, PANE_HARD_LIMIT - allPanes.length)
+    );
+    const parkedNote = parkedCount > 0 ? `, parked pending merge: ${parkedCount} (excluded from active slots)` : '';
     const lines = [
         '=== User Orchestration Policy & Agent Preferences ===',
-        `Auto-spawn peers: ${policy.autoSpawnEnabled ? `ENABLED (current peers: ${peerCount}, max auto peers: ${policy.maxAutoPeers}, remaining auto-spawn slots: ${remaining})` : 'DISABLED (only use already-open peer panes)'}`,
+        `Auto-spawn peers: ${policy.autoSpawnEnabled ? `ENABLED (active peers: ${activePeerCount}/${policy.maxAutoPeers}, total panes: ${allPanes.length}/${PANE_HARD_LIMIT}${parkedNote}, remaining auto-spawn slots: ${remaining})` : 'DISABLED (only use already-open peer panes)'}`,
         `Default Git Worktree isolation for coding peers: ${policy.autoWorktreeForPeers ? 'RECOMMENDED (set use_worktree=true when spawning coding peers in a git repo)' : 'Optional'}`,
         `Global guidance from user: ${policy.globalGuidance}`,
         'Available agent families (ordered by user priority, 1 = highest):'
@@ -909,31 +1002,28 @@ function roleInstructions(pane, mainPane, workspace) {
     });
     const envNote = dirLines.length ? 'Active pane workspaces:\n' + dirLines.join('\n') : '';
     if (isMain) return [
-        `You are ${paneLabel(pane)}, the main orchestrator agent in this Collaboration Chat workspace. Own the task and give the user the final response.`,
+        `You are ${paneLabel(pane)}, the main orchestrator in this Collaboration Chat workspace. You own the task end-to-end and deliver the final answer to the user.`,
         aliases,
         envNote,
         formatOrchestratorGuide(workspace.orchestrator, workspace),
-        'Use the local_collaboration MCP tools:',
-        '- list_agents: inspect currently open peer panes (names, runtime, workspace/worktree, busy status), active background async delegations, latest user orchestration policy, and auto-discovered projects.',
-        '- spawn_agent: dynamically open a new peer pane on demand according to the user’s agent preferences and priority (you do NOT need the user to pre-open peers). Give each spawned peer a clear role title and reason.',
-        '- dispatch_agent (PREFERRED for long-running or multi-peer parallel tasks): asynchronously dispatch a task to an open peer pane and return immediately with a jobId. Dispatch all independent peer tasks first, then briefly summarize the delegation to the user and END YOUR TURN to sleep with ZERO quota cost. Baton will automatically wake you up with a consolidated report once the peer tasks complete (or if any fails or triggers the host watchdog). NEVER poll or sleep in a loop.',
-        '- ask_agent: synchronously send a short/quick request to an open peer pane and wait inline for its reply (or pass async=true to run asynchronously like dispatch_agent).',
-        '- close_agent: close an idle peer pane after it finishes (panes with unmerged Git worktrees are kept open for user review).',
-        'Anti-busywork & selective delegation policy: NEVER distribute trivial work to idle peer panes just to keep them busy. Handle simple Q&A or small edits yourself. Only spawn or delegate to a peer when the task genuinely benefits from that agent family’s strengths (per the user notes above) or true parallelization. Strictly obey any "DO NOT auto-spawn" restriction unless the user explicitly asks for that agent.',
-        'Delegation routing policy: decide whether each peer request is a general chat/knowledge question (set task_type="chat" — no project workspace needed, answer directly) or a codebase/file task (set task_type="project" and pass workspace_hint when a specific folder applies). Respect each peer’s runtime (Windows vs SSH/WSL) and isolated Git worktree if enabled.',
-        'When the user asks a named peer to contribute, reuse an idle matching pane or spawn one with spawn_agent, then call dispatch_agent (for heavy/parallel work) or ask_agent (for quick work) once its prerequisites are ready. Independent peer tasks can run concurrently across separate panes.',
+        'Host mechanics (local_collaboration MCP):',
+        '- Async sleep & wakeup: dispatch_agent (or ask_agent with async=true) launches peer work in the background and returns a jobId immediately. Once you finish your turn, you sleep at zero quota cost and the host automatically wakes you with a consolidated report on terminal events (completion, failure, or cancellation)—no polling needed. Use synchronous ask_agent only for brief inline exchanges.',
+        '- Slots & Worktree lifecycle: list_agents shows live peer status, active async jobs, slots, and workspaces; spawn_agent opens a new peer pane on demand; close_agent closes an idle peer pane—if it has an unmerged Git Worktree, the pane is parked for user diff review and freed from active auto-spawn slots (subject only to the 9-pane workspace hard limit).',
+        '- Context & routing: decide autonomously whether to handle work yourself or delegate based on capability fit, parallelism, quota, and slot budget. Reuse an existing idle pane for follow-ups or revisions on the same thread; spawn a fresh pane when context isolation matters (e.g., independent review, blind verification, adversarial critique). Set task_type ("chat" or "project") and workspace_hint flexibly as needed—including hybrid tasks that combine discussion with a workspace reference.',
         FILE_HANDOFF,
-        'Send only relevant context and a clear deliverable, never credentials or private reasoning. Each call can spend the peer’s quota.',
-        'Timestamped roster notices are automatic workspace updates. Follow the latest roster and continue the current task without replying to the notice.',
-        'Track required reviews until they reply or report a blocker. Verify consequential claims and distinguish reported work from verified results.'
+        'Hard rules:',
+        '- Respect any "DO NOT auto-spawn" policy strictly unless the user explicitly names that agent.',
+        '- Never pass credentials, secrets, or private reasoning between agents.',
+        '- Distinguish reported peer work from verified results, and never claim work or reviews that did not happen.',
+        '- Timestamped roster notices are automatic host state updates; apply the latest roster without replying to the notice.'
     ].filter(Boolean).join('\n');
     return [
-        `You are ${paneLabel(pane)}, an assisting agent pane in this Collaboration Chat workspace. ${paneLabel(mainPane)} is the main agent and coordinates peers.`,
+        `You are ${paneLabel(pane)}, an assisting agent in this Collaboration Chat workspace coordinated by ${paneLabel(mainPane)}.`,
         aliases,
         envNote,
         FILE_HANDOFF,
-        'For a delegated request, complete the assigned scope and put findings, deliverables, and any blockers in your final public reply. Collaboration Chat returns that reply to the main agent automatically for MCP requests. For a direct user message, reply to the user in this pane.',
-        'Keep other-agent requests as recommendations for the main agent to coordinate. Never report work or reviews that did not happen.'
+        'For delegated requests, complete the assigned scope and put your findings, deliverables, and any blockers in your final public reply—the host returns it automatically to the main agent. For direct user messages, reply directly to the user in this pane.',
+        'Hard rules: never include credentials or private reasoning in public replies; leave cross-agent orchestration as recommendations for the main agent; never report work or verification that did not happen.'
     ].filter(Boolean).join('\n');
 }
 
@@ -1656,15 +1746,17 @@ class AgentSession {
             if (origin?.source) {
                 const sourceName = origin.sourceName || LABEL[origin.source] || origin.source;
                 const routingNote = origin.taskType === 'chat'
-                    ? 'Task type: general chat / knowledge question (no project workspace action required; answer directly without scanning or modifying project files).'
+                    ? `Task hint: primarily discussion / knowledge Q&A (workspace edits are typically unnecessary unless requested).${origin.workspaceHint ? ` Workspace reference: ${origin.workspaceHint}.` : ''}`
                     : origin.taskType === 'project'
-                        ? `Task type: project work. Your active workspace is ${this.effectiveDirectory()}.${origin.workspaceHint ? ` Main agent workspace hint: ${origin.workspaceHint}.` : ''}`
-                        : '';
+                        ? `Task hint: project work in ${this.effectiveDirectory()}.${origin.workspaceHint ? ` Workspace hint: ${origin.workspaceHint}.` : ''}`
+                        : origin.workspaceHint
+                            ? `Workspace hint: ${origin.workspaceHint}.`
+                            : '';
                 context.push(origin.manual
-                    ? `The user sent the following request directly using @${paneLabel(this.pane)}. Reply in this pane for the user.`
+                    ? `Direct user message via @${paneLabel(this.pane)}; reply to the user in this pane.`
                     : origin.asyncJobId
-                        ? `The following request was asynchronously dispatched by the main agent, ${sourceName}. Your final public reply will automatically wake the main agent upon completion.`
-                        : `The following request was delegated by the main agent, ${sourceName}. Your final public reply is the result of its ask_agent call.`);
+                        ? `Async task delegated by ${sourceName}; your final public reply will be delivered to the main agent upon completion.`
+                        : `Synchronous request from ${sourceName}; your final public reply is returned as the tool result.`);
                 if (routingNote) context.push(routingNote);
             }
             if (context.length) input.push({ type: 'text', text: `[Collaboration Chat context]\n${context.join('\n')}\n[End Collaboration Chat context]\n\n` });
@@ -1705,14 +1797,18 @@ class AgentSession {
         const maxMs = this.reviewerMode ? MAIN_REVIEW_TIMEOUT : this.maxTimeoutMs;
         let idleTimer = null;
         let maxTimer = null;
+        let pauseCount = 0;
         let settled = false;
         let rejectGuard = () => {};
 
         const clear = () => {
             settled = true;
+            pauseCount = 0;
             if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
             if (maxTimer) { clearTimeout(maxTimer); maxTimer = null; }
             turn.touch = null;
+            turn.pauseIdle = null;
+            turn.resumeIdle = null;
         };
 
         const trip = reason => {
@@ -1726,7 +1822,7 @@ class AgentSession {
         };
 
         const armIdle = () => {
-            if (settled) return;
+            if (settled || pauseCount > 0) return;
             if (idleTimer) clearTimeout(idleTimer);
             idleTimer = setTimeout(() => {
                 const idleLabel = idleMs >= 60000 ? `${Math.round(idleMs / 60000)} 分钟` : `${idleMs}ms`;
@@ -1735,9 +1831,23 @@ class AgentSession {
             idleTimer.unref?.();
         };
 
+        const pauseIdle = () => {
+            if (settled) return;
+            pauseCount++;
+            if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+        };
+
+        const resumeIdle = () => {
+            if (settled) return;
+            if (pauseCount > 0) pauseCount--;
+            if (pauseCount === 0) armIdle();
+        };
+
         const promise = new Promise((_, reject) => { rejectGuard = reject; });
         promise.catch(() => {});
         turn.touch = armIdle;
+        turn.pauseIdle = pauseIdle;
+        turn.resumeIdle = resumeIdle;
         armIdle();
         if (maxMs > 0) {
             maxTimer = setTimeout(() => {
@@ -1819,6 +1929,19 @@ class AgentSession {
         return null;
     }
 
+    matchesCodexTurn(method, params, turn) {
+        const threadId = params?.threadId ?? params?.thread_id ?? params?.conversationId
+            ?? params?.msg?.threadId ?? params?.msg?.thread_id ?? params?.msg?.conversationId;
+        const turnId = params?.turnId ?? params?.turn_id ?? params?.msg?.turnId ?? params?.msg?.turn_id;
+        if (threadId != null) {
+            if (threadId !== this.sessionId) return false;
+        } else if (!/^(?:item\/|turn\/|codex\/event\/)/.test(String(method || ''))) {
+            return false;
+        }
+        if (turn.id && turnId != null && turnId !== turn.id) return false;
+        return true;
+    }
+
     event(method, params) {
         if (this.definition.protocol === 'codex' && !this.reviewerMode) {
             if (method === 'account/rateLimits/updated') {
@@ -1844,7 +1967,14 @@ class AgentSession {
         const turn = this.turn;
         if (!turn) return;
         if (this.definition.protocol === 'acp') {
-            if (method !== 'session/update' || params.sessionId !== this.sessionId) return;
+            const sid = params?.sessionId ?? params?.session_id;
+            if (method !== 'session/update') {
+                if ((sid && sid === this.sessionId) || (!sid && /^(?:terminal|fs|tool)\//.test(String(method || '')))) {
+                    turn.touch?.();
+                }
+                return;
+            }
+            if (sid !== this.sessionId) return;
             turn.touch?.();
             this.acceptTurn(turn);
             const item = params.update;
@@ -1879,9 +2009,12 @@ class AgentSession {
                 this.handler('reply', { text: turn.text });
             }
         } else {
-            if (params.threadId !== this.sessionId || (turn.id && params.turnId && params.turnId !== turn.id)) return;
+            if (!this.matchesCodexTurn(method, params, turn)) return;
             turn.touch?.();
             if (method === 'item/reasoning/textDelta') { this.emitLiveStatus(turn, 'thinking', '思考中…'); return; }
+            if (method === 'item/commandExecution/outputDelta') { this.emitLiveStatus(turn, 'tool', '命令输出中…'); return; }
+            if (method === 'item/fileChange/outputDelta') { this.emitLiveStatus(turn, 'tool', '文件写入中…'); return; }
+            if (method === 'item/mcpToolCall/progress') { this.emitLiveStatus(turn, 'tool', '工具执行中…'); return; }
             if (method === 'item/started' && params.item) {
                 const info = this.describeCodexItem(params.item);
                 if (info) { if (info.tool) turn.toolCount++; this.emitLiveStatus(turn, info.phase, info.label, info.timeline); }
@@ -1913,10 +2046,19 @@ class AgentSession {
     }
 
     async serverRequest(method, params) {
-        if (!this.turn) throw new Error('没有对应的活动会话。');
-        this.turn.touch?.();
-        const active = !this.turn.cancelled;
-        const approvalMode = normalizeApprovalMode(this.turn.options?.approvalMode ?? this.turn.options?.approvalPolicy);
+        const turn = this.turn;
+        if (!turn) throw new Error('没有对应的活动会话。');
+        turn.touch?.();
+        const active = !turn.cancelled;
+        const approvalMode = normalizeApprovalMode(turn.options?.approvalMode ?? turn.options?.approvalPolicy);
+        const askApprovalWithPause = async payload => {
+            turn.pauseIdle?.();
+            try {
+                return await this.handler('approval', payload);
+            } finally {
+                turn.resumeIdle?.();
+            }
+        };
 
         if (method === 'session/request_permission') {
             const allowOption = params.options?.find(option => option.kind === 'allow_once') || params.options?.find(option => option.kind === 'allow_always');
@@ -1933,39 +2075,39 @@ class AgentSession {
                 const title = tc.title || tc.name || '请求执行工具操作';
                 const rawInput = tc.rawInput ? JSON.stringify(tc.rawInput, null, 2).slice(0, 1200) : '';
                 const locations = Array.isArray(tc.locations) ? tc.locations.map(l => l.path).filter(Boolean).join('\n') : '';
-                allow = await this.handler('approval', {
+                allow = await askApprovalWithPause({
                     kind: tc.kind || 'tool',
                     text: safeError(`[${verb}] ${title}`),
                     detail: [locations, rawInput].filter(Boolean).join('\n')
                 });
             }
             const chosen = allow ? allowOption : denyOption;
-            this.turn?.touch?.();
+            turn.touch?.();
             return { outcome: chosen ? { outcome: 'selected', optionId: chosen.optionId } : { outcome: 'cancelled' } };
         }
 
         const codexActive = active && params.threadId === this.sessionId &&
-            (!params.turnId || !this.turn.id || params.turnId === this.turn.id);
+            (!params.turnId || !turn.id || params.turnId === turn.id);
         const asks = approvalMode !== 'bypass';
         if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
             const isCmd = method === 'item/commandExecution/requestApproval';
-            const allow = !this.reviewerMode && codexActive && (!asks || await this.handler('approval', {
+            const allow = !this.reviewerMode && codexActive && (!asks || await askApprovalWithPause({
                 kind: isCmd ? 'execute' : 'edit',
                 text: safeError(params.command || params.reason || (isCmd ? 'Codex 请求执行命令' : 'Codex 请求修改文件')),
                 detail: [params.cwd, params.grantRoot, params.networkApprovalContext?.host].filter(Boolean).join('\n')
             }));
-            this.turn?.touch?.();
+            turn.touch?.();
             return { decision: allow ? 'accept' : 'decline' };
         }
         if (method === 'item/permissions/requestApproval') {
             const requested = params.permissions;
             const allow = !this.reviewerMode && codexActive && requested && typeof requested === 'object' && !Array.isArray(requested) &&
-                (!asks || await this.handler('approval', {
+                (!asks || await askApprovalWithPause({
                     kind: 'permissions',
                     text: safeError(params.reason || 'Codex 请求额外权限'),
                     detail: JSON.stringify(requested, null, 2).slice(0, 1800)
                 }));
-            this.turn?.touch?.();
+            turn.touch?.();
             return { permissions: allow ? requested : {}, scope: 'turn' };
         }
         if (method === 'mcpServer/elicitation/request') return { action: 'decline', content: null };
@@ -1997,7 +2139,8 @@ function normalizePanesFromSettings(settings) {
                 directory: typeof p.directory === 'string' ? p.directory.trim() : '',
                 worktreePath: typeof p.worktreePath === 'string' ? p.worktreePath.trim() : '',
                 worktreeBranch: typeof p.worktreeBranch === 'string' ? p.worktreeBranch.trim() : '',
-                worktreeBaseDir: typeof p.worktreeBaseDir === 'string' ? p.worktreeBaseDir.trim() : ''
+                worktreeBaseDir: typeof p.worktreeBaseDir === 'string' ? p.worktreeBaseDir.trim() : '',
+                worktreeParked: p.worktreeParked === true && Boolean((typeof p.worktreePath === 'string' && p.worktreePath.trim()) || (typeof p.worktreeBranch === 'string' && p.worktreeBranch.trim()))
             }));
     }
     // Backward compatibility with legacy settings shape
@@ -2011,20 +2154,36 @@ function normalizePanesFromSettings(settings) {
         directory: typeof settings.agentDirectories?.[agent] === 'string' ? settings.agentDirectories[agent].trim() : '',
         worktreePath: '',
         worktreeBranch: '',
-        worktreeBaseDir: ''
+        worktreeBaseDir: '',
+        worktreeParked: false
     }));
 }
 
 class Coordinator {
-    constructor(emit, endpoint, makeAgent = (...args) => new AgentSession(...args)) {
+    constructor(emit, endpoint, makeAgent = (...args) => new AgentSession(...args), options = {}) {
         this.emit = emit;
         this.endpoint = endpoint;
         this.makeAgent = makeAgent;
+        this.spillOutput = typeof options?.spillOutput === 'function' ? options.spillOutput : spillAsyncJobOutput;
         this.rooms = new Map();
         this.approvals = new Map();
         this.bindingAcks = new Map();
         this.pendingSpawns = new Map();
         this.pendingCloses = new Map();
+    }
+
+    slotStats(room, policy) {
+        const openPeers = room.panes.filter(p => p.id !== room.main);
+        const activePeers = openPeers.filter(p => !p.worktreeParked);
+        const parkedPeers = openPeers.filter(p => p.worktreeParked);
+        const remainingByPolicy = Math.max(0, policy.maxAutoPeers - activePeers.length);
+        const remainingByHardLimit = Math.max(0, PANE_HARD_LIMIT - room.panes.length);
+        return {
+            openPeers,
+            activePeers,
+            parkedPeers,
+            remainingAutoSpawnSlots: policy.autoSpawnEnabled ? Math.min(remainingByPolicy, remainingByHardLimit) : 0
+        };
     }
 
     pane(room, paneId) {
@@ -2537,8 +2696,13 @@ class Coordinator {
         if (!pane) throw new Error('请先打开对应的 Agent 聊天框。');
         if (room.turns.has(paneId)) throw new Error(`${paneLabel(pane)} 正在回复，请等本轮结束。`);
         if (room.configuring.has(paneId)) throw new Error(`${paneLabel(pane)} 正在切换设置，请稍等。`);
-        const maxLen = origin?.systemWake ? 24000 : 12000;
+        const maxLen = origin?.systemWake ? 120000 : 12000;
         if (typeof text !== 'string' || !text.trim() || text.length > maxLen) throw new Error(`消息必须在 1 到 ${maxLen} 个字符之间。`);
+        const targetPaneObj = this.pane(room, paneId);
+        if (targetPaneObj?.worktreeParked) {
+            targetPaneObj.worktreeParked = false;
+            this.emit({ type: 'paneParkState', workspace: room.id, pane: paneId, agent: paneId, parked: false });
+        }
         const source = origin?.source;
         const data = {
             id: runId,
@@ -2620,8 +2784,6 @@ class Coordinator {
                 agent: LABEL[job.agent] || job.agent,
                 status: job.status,
                 wakeOn: job.wakeOn,
-                watchdogMinutes: job.watchdogMs > 0 ? Math.round((job.watchdogMs / 60000) * 100) / 100 : 0,
-                watchdogFired: job.watchdogFired,
                 worktreeBranch: job.worktreeBranch || null,
                 elapsedSeconds: Math.max(0, Math.round(((job.finishedAt || now) - job.startedAt) / 1000))
             }));
@@ -2650,6 +2812,7 @@ class Coordinator {
             runtime: p.useSsh ? 'ssh' : 'local',
             workspace: resolvePaneDirectory(p, room),
             worktreeBranch: p.worktreeBranch || null,
+            worktreeParked: Boolean(p.worktreeParked),
             followsMain: !p.directory && !p.worktreePath,
             busy: room.turns.has(p.id) || room.queued.has(p.id) || room.configuring.has(p.id)
         }));
@@ -2662,10 +2825,15 @@ class Coordinator {
         if (name === 'list_agents') {
             const policy = normalizeOrchestrator(room.orchestrator);
             const openPeers = this.list(room, sourcePaneId);
+            const stats = this.slotStats(room, policy);
             return JSON.stringify({
                 agents: openPeers,
                 activeAsyncJobs: this.listAsyncJobs(room),
-                remainingAutoSpawnSlots: policy.autoSpawnEnabled ? Math.max(0, policy.maxAutoPeers - openPeers.length) : 0,
+                activePeerCount: stats.activePeers.length,
+                parkedWorktreePeers: stats.parkedPeers.length,
+                totalPanes: room.panes.length,
+                paneHardLimit: PANE_HARD_LIMIT,
+                remainingAutoSpawnSlots: stats.remainingAutoSpawnSlots,
                 orchestratorPolicy: policy,
                 knownProjects: (room.knownProjects || []).slice(0, 15),
                 roster: this.roster(room)
@@ -2679,22 +2847,16 @@ class Coordinator {
         }
         if (name === 'dispatch_agent' || (name === 'ask_agent' && args?.async === true)) {
             const targetPane = resolveTargetPane(room, args?.agent, sourcePaneId);
-            if (!targetPane) throw new Error('找不到匹配的已打开辅助窗格。请先调用 list_agents 查看已打开窗格，或调用 spawn_agent 按需拉起一个。');
+            if (!targetPane) throw new Error('未找到匹配的已打开辅助窗格（可通过 list_agents 查看现有窗格，或 spawn_agent 新建）。');
             const taskType = args?.task_type === 'chat' || args?.task_type === 'project' ? args.task_type : undefined;
             const workspaceHint = typeof args?.workspace_hint === 'string' && args.workspace_hint.trim()
                 ? clipText(args.workspace_hint, 260) : undefined;
             const wakeOn = args?.wake_on === 'any' ? 'any' : 'all';
-            let watchdogMs = DEFAULT_WATCHDOG_MS;
-            if (typeof args?.watchdog_ms === 'number' && Number.isFinite(args.watchdog_ms)) {
-                watchdogMs = args.watchdog_ms <= 0 ? 0 : Math.min(60 * 60 * 1000, Math.max(10, Math.round(args.watchdog_ms)));
-            } else if (typeof args?.watchdog_minutes === 'number' && Number.isFinite(args.watchdog_minutes)) {
-                watchdogMs = args.watchdog_minutes <= 0 ? 0 : Math.min(60, Math.max(1, args.watchdog_minutes)) * 60 * 1000;
-            }
-            return this.dispatchAsync(room, sourcePaneId, targetPane.id, args?.message, { taskType, workspaceHint, wakeOn, watchdogMs });
+            return this.dispatchAsync(room, sourcePaneId, targetPane.id, args?.message, { taskType, workspaceHint, wakeOn });
         }
         if (name !== 'ask_agent') throw new Error('未知协作工具。');
         const targetPane = resolveTargetPane(room, args?.agent, sourcePaneId);
-        if (!targetPane) throw new Error('找不到匹配的已打开辅助窗格。请先调用 list_agents 查看已打开窗格，或调用 spawn_agent 按需拉起一个。');
+        if (!targetPane) throw new Error('未找到匹配的已打开辅助窗格（可通过 list_agents 查看现有窗格，或 spawn_agent 新建）。');
         const taskType = args?.task_type === 'chat' || args?.task_type === 'project' ? args.task_type : undefined;
         const workspaceHint = typeof args?.workspace_hint === 'string' && args.workspace_hint.trim()
             ? clipText(args.workspace_hint, 260) : undefined;
@@ -2716,11 +2878,17 @@ class Coordinator {
         const userText = room.lastTaskText[sourcePaneId] || '';
         const explicitlyMentioned = userExplicitlyMentionedAgent(userText, family);
         if (rolePolicy && !rolePolicy.allowAutoSpawn && !explicitlyMentioned) {
-            throw new Error(`用户兵种策略禁止主动拉起 ${LABEL[family]}（${rolePolicy.description || '仅限用户明确点名'}）。请改选优先级更高且允许主动拉起的兵种。`);
+            throw new Error(`用户兵种策略禁止主动拉起 ${LABEL[family]}（${rolePolicy.description || '仅限用户明确点名'}）。`);
         }
-        const openPeers = room.panes.filter(p => p.id !== room.main);
-        if (openPeers.length >= policy.maxAutoPeers || room.panes.length >= 6) {
-            throw new Error(`当前辅助窗格已达上限（${openPeers.length}/${policy.maxAutoPeers}）。请复用已有空闲窗格，或先调用 close_agent 关闭已完工的空闲窗格。`);
+        const stats = this.slotStats(room, policy);
+        if (room.panes.length >= PANE_HARD_LIMIT) {
+            const parkedDetail = stats.parkedPeers.length > 0
+                ? `（其中包含 ${stats.parkedPeers.length} 个待合并 Git Worktree 泊车窗格，请先合并或清理后释放工作区窗格上限）`
+                : '';
+            throw new Error(`工作区总窗格数已达硬上限（${room.panes.length}/${PANE_HARD_LIMIT}）${parkedDetail}，无法继续新建。`);
+        }
+        if (stats.activePeers.length >= policy.maxAutoPeers) {
+            throw new Error(`活跃辅助窗格数量已达上限（${stats.activePeers.length}/${policy.maxAutoPeers}），无法继续新建；可先调用 close_agent 释放已完工的空闲窗格，或按需使用已有空闲窗格。`);
         }
         const reason = typeof args.reason === 'string' && args.reason.trim()
             ? clipText(args.reason, 220)
@@ -2776,7 +2944,8 @@ class Coordinator {
             directory: typeof created.directory === 'string' ? created.directory.trim() : '',
             worktreePath: typeof created.worktreePath === 'string' ? created.worktreePath.trim() : '',
             worktreeBranch: typeof created.worktreeBranch === 'string' ? created.worktreeBranch.trim() : '',
-            worktreeBaseDir: typeof created.worktreeBaseDir === 'string' ? created.worktreeBaseDir.trim() : ''
+            worktreeBaseDir: typeof created.worktreeBaseDir === 'string' ? created.worktreeBaseDir.trim() : '',
+            worktreeParked: false
         };
         if (!room.panes.some(p => p.id === normalizedPane.id)) {
             room.panes.push(normalizedPane);
@@ -2788,6 +2957,7 @@ class Coordinator {
             ...(modelHint ? { modelHint } : {}),
             ...(effortHint ? { effortHint } : {})
         };
+        const afterStats = this.slotStats(room, policy);
         return JSON.stringify({
             ok: true,
             pane: {
@@ -2800,7 +2970,8 @@ class Coordinator {
                 modelHint: modelHint || null,
                 effortHint: effortHint || null
             },
-            note: result.note || `已拉起 ${normalizedPane.name}，现在可以直接调用 ask_agent 向其派发任务。`
+            remainingAutoSpawnSlots: afterStats.remainingAutoSpawnSlots,
+            note: result.note || `已创建副窗格 ${normalizedPane.name}。`
         });
     }
 
@@ -2821,11 +2992,31 @@ class Coordinator {
         if (room.turns.has(target.id) || room.queued.has(target.id) || room.configuring.has(target.id)) {
             throw new Error(`${paneLabel(target)} 正在运行，不能关闭。`);
         }
+        const policy = normalizeOrchestrator(room.orchestrator);
         if (target.worktreePath || target.worktreeBranch) {
+            target.worktreeParked = true;
+            // Close underlying CLI process to free resources while preserving sessionIds and worktree metadata for seamless resume
+            const session = room.sessions.get(target.id);
+            if (session) {
+                session.close();
+                room.sessions.delete(target.id);
+            }
+            const reason = typeof args.reason === 'string' ? clipText(args.reason, 180) : '';
+            this.emit({
+                type: 'paneParkState',
+                workspace: room.id,
+                pane: target.id,
+                agent: target.id,
+                parked: true,
+                reason
+            });
+            const stats = this.slotStats(room, policy);
             return JSON.stringify({
-                ok: false,
+                ok: true,
                 keptOpen: true,
-                text: `${paneLabel(target)} 关联了尚未合并的 Git Worktree (${target.worktreeBranch})，已保留窗格等待用户审阅 Diff 或合并。`
+                parked: true,
+                remainingAutoSpawnSlots: stats.remainingAutoSpawnSlots,
+                text: `${paneLabel(target)} 关联了尚未合并的 Git Worktree (${target.worktreeBranch})，已转入待合并保留状态并释放后台进程，不再占用活跃副窗格槽位（当前剩余槽位：${stats.remainingAutoSpawnSlots}；保留窗格供用户查看 Diff 与合并）。`
             });
         }
         const id = randomBytes(12).toString('hex');
@@ -2855,7 +3046,13 @@ class Coordinator {
             session.close();
             room.sessions.delete(target.id);
         }
-        return JSON.stringify({ ok: true, closed: paneLabel(target), text: result.text || `已关闭空闲副窗格 ${paneLabel(target)}。` });
+        const stats = this.slotStats(room, policy);
+        return JSON.stringify({
+            ok: true,
+            closed: paneLabel(target),
+            remainingAutoSpawnSlots: stats.remainingAutoSpawnSlots,
+            text: result.text || `已关闭空闲副窗格 ${paneLabel(target)}。`
+        });
     }
 
     closePaneResult(packet) {
@@ -2886,7 +3083,6 @@ class Coordinator {
 
         const jobId = 'job-' + randomBytes(6).toString('hex');
         const wakeOn = routing.wakeOn === 'any' ? 'any' : 'all';
-        const watchdogMs = typeof routing.watchdogMs === 'number' ? routing.watchdogMs : DEFAULT_WATCHDOG_MS;
         const job = {
             id: jobId,
             batchId: active.id,
@@ -2899,27 +3095,13 @@ class Coordinator {
             worktreeBranch: targetPane.worktreeBranch || '',
             taskSummary: clipText(text, 220),
             wakeOn,
-            watchdogMs,
             startedAt: Date.now(),
             finishedAt: null,
             status: 'running',
             resultText: '',
             errorText: '',
-            watchdogFired: false,
-            watchdogNotified: false,
-            watchdogTimer: null,
             notifiedMain: false
         };
-        if (watchdogMs > 0) {
-            job.watchdogTimer = setTimeout(() => {
-                job.watchdogTimer = null;
-                if (job.status !== 'running' || job.watchdogFired) return;
-                job.watchdogFired = true;
-                this.emitAsyncJobs(room);
-                this.scheduleMainWake(room);
-            }, watchdogMs);
-            job.watchdogTimer.unref?.();
-        }
         room.asyncJobs.set(jobId, job);
 
         const link = (phase, body) => this.emit({ type: 'link', workspace: room.id, source: sourcePaneId, pane: targetPaneId, agent: targetPaneId, run: jobId, phase, text: body, async: true });
@@ -2934,7 +3116,6 @@ class Coordinator {
             taskType: routing.taskType,
             workspaceHint: routing.workspaceHint
         }).then(result => {
-            if (job.watchdogTimer) { clearTimeout(job.watchdogTimer); job.watchdogTimer = null; }
             job.status = 'completed';
             job.resultText = result || '';
             job.finishedAt = Date.now();
@@ -2942,7 +3123,6 @@ class Coordinator {
             this.emitAsyncJobs(room);
             this.evaluateAsyncWake(room, job);
         }, error => {
-            if (job.watchdogTimer) { clearTimeout(job.watchdogTimer); job.watchdogTimer = null; }
             const cancelled = error?.message === '已停止。';
             job.status = cancelled ? 'cancelled' : 'failed';
             job.errorText = safeError(error);
@@ -2959,8 +3139,7 @@ class Coordinator {
             paneName: job.targetName,
             status: 'running',
             wakeOn,
-            watchdogMinutes: watchdogMs > 0 ? Math.round((watchdogMs / 60000) * 100) / 100 : 0,
-            note: `已向 ${job.targetName} 异步派发后台任务（${jobId}）。如还有其他独立子任务可继续调用 dispatch_agent；全部派完后请简要向用户汇报分工并直接结束本轮进入零额度休眠，Baton 宿主将在任务完工（或出错/看门狗提醒）时自动唤醒你，严禁循环轮询。`
+            note: `后台任务 ${jobId} 已在 ${job.targetName} 启动（wakeOn=${wakeOn}）。`
         });
     }
 
@@ -2998,17 +3177,16 @@ class Coordinator {
         if (room.turns.has(room.main) || room.connecting.has(room.main) || room.configuring.has(room.main)) return;
 
         const readyFinished = [...room.asyncJobs.values()].filter(j => j.status !== 'running' && !j.notifiedMain);
-        const readyWatchdogs = [...room.asyncJobs.values()].filter(j => j.status === 'running' && j.watchdogFired && !j.watchdogNotified);
-        if (!readyFinished.length && !readyWatchdogs.length) {
+        if (!readyFinished.length) {
             room.pendingWake = false;
             return;
         }
         room.pendingWake = false;
 
         for (const j of readyFinished) j.notifiedMain = true;
-        for (const j of readyWatchdogs) j.watchdogNotified = true;
 
         const stillRunning = [...room.asyncJobs.values()].filter(j => j.status === 'running');
+        const mainPane = this.pane(room, room.main);
         const wtCounts = new Map();
         await Promise.all(readyFinished.filter(j => j.worktreePath && j.status === 'completed').map(async j => {
             try {
@@ -3022,44 +3200,48 @@ class Coordinator {
 
         const sections = [];
         const summaryParts = [];
-        if (readyFinished.length) {
-            sections.push('[系统事件驱动自动唤醒 · 异步副 Agent 任务结果汇总]');
-            const perItemLimit = Math.max(1200, Math.floor(14000 / Math.max(1, readyFinished.length)));
-            for (const j of readyFinished) {
-                const dur = this.formatElapsed((j.finishedAt || Date.now()) - j.startedAt);
-                const stateLabel = j.status === 'completed' ? '已完成' : j.status === 'failed' ? '执行失败' : '已取消';
-                const wtInfo = j.worktreeBranch
-                    ? ` | Worktree 分支: ${j.worktreeBranch}${wtCounts.has(j.id) ? `（改动 ${wtCounts.get(j.id)} 个文件）` : ''}`
-                    : '';
-                summaryParts.push(`${j.targetName}（${stateLabel} · ${dur}）`);
-                const body = j.status === 'completed'
-                    ? clipText(j.resultText || '（无正文回复）', perItemLimit)
-                    : `错误/终止原因：${j.errorText || '未知错误'}`;
-                sections.push([
-                    `### ${j.targetName} (${j.id}) · ${stateLabel} · 耗时 ${dur}${wtInfo}`,
-                    `原任务摘要：${j.taskSummary}`,
-                    body
-                ].join('\n'));
+        sections.push('[系统事件驱动自动唤醒 · 异步副 Agent 任务结果汇总]');
+        const perItemLimit = Math.min(
+            WAKE_SINGLE_CHAR_LIMIT,
+            Math.max(WAKE_MIN_CHAR_LIMIT, Math.floor(WAKE_TOTAL_CHAR_BUDGET / Math.max(1, readyFinished.length)))
+        );
+        for (const j of readyFinished) {
+            const dur = this.formatElapsed((j.finishedAt || Date.now()) - j.startedAt);
+            const stateLabel = j.status === 'completed' ? '已完成' : j.status === 'failed' ? '执行失败' : '已取消';
+            const wtInfo = j.worktreeBranch
+                ? ` | Worktree 分支: ${j.worktreeBranch}${wtCounts.has(j.id) ? `（改动 ${wtCounts.get(j.id)} 个文件）` : ''}`
+                : '';
+            summaryParts.push(`${j.targetName}（${stateLabel} · ${dur}）`);
+            let body;
+            if (j.status === 'completed') {
+                const rawText = j.resultText || '（无正文回复）';
+                if (rawText.length > perItemLimit) {
+                    const spilled = await this.spillOutput(j, mainPane, room.ssh).catch(() => null);
+                    const clipped = rawText.slice(0, perItemLimit).trimEnd();
+                    const pathNote = spilled?.path
+                        ? `[输出超长已截断：完整原文共 ${rawText.length} 字符，已自动保存至 ${spilled.path}，按需读取]`
+                        : `[输出超长已截断：完整原文共 ${rawText.length} 字符，自动落盘失败]`;
+                    body = `${clipped}\n\n${pathNote}`;
+                } else {
+                    body = rawText;
+                }
+            } else {
+                body = `错误/终止原因：${j.errorText || '未知错误'}`;
             }
-        }
-        if (readyWatchdogs.length) {
-            sections.push('[宿主看门狗超时提醒 · 零空耗定时器触发]');
-            for (const j of readyWatchdogs) {
-                const dur = this.formatElapsed(Date.now() - j.startedAt);
-                summaryParts.push(`${j.targetName}（看门狗超时提醒 · 已运行 ${dur}）`);
-                sections.push(`- ${j.targetName} (${j.id}) 已持续运行 ${dur}（超过看门狗阈值），当前仍在运行中，尚未强行停止。原任务：${j.taskSummary}`);
-            }
+            sections.push([
+                `### ${j.targetName} (${j.id}) · ${stateLabel} · 耗时 ${dur}${wtInfo}`,
+                `原任务摘要：${j.taskSummary}`,
+                body
+            ].join('\n'));
         }
         if (stillRunning.length) {
             const runningDesc = stillRunning.map(j => `${j.targetName}（已运行 ${this.formatElapsed(Date.now() - j.startedAt)}）`).join('、');
             sections.push(`当前仍有 ${stillRunning.length} 个后台副 Agent 在运行：${runningDesc}。`);
         }
-        sections.push('请审阅上述异步副 Agent 的结果或异常，向用户汇报进展/结论，或按需下发下一步任务（若仍有后台任务运行且暂无新操作，汇报后直接结束本轮即可继续零额度休眠，等待剩余任务完工自动唤醒）。');
+        sections.push('以上为本次事件唤醒的全部状态更新，请据此自主推进后续处理或回复用户。');
 
         const wakePrompt = sections.join('\n\n');
-        const displaySummary = readyWatchdogs.length && !readyFinished.length
-            ? `⏰ 看门狗提醒：${summaryParts.join('、')}，已自动唤醒主控检查状态。`
-            : `🔔 后台副 Agent 任务更新：${summaryParts.join('、')}${stillRunning.length ? `（另有 ${stillRunning.length} 个后台运行中）` : ''}，已自动唤醒主控继续审阅。`;
+        const displaySummary = `🔔 后台副 Agent 任务更新：${summaryParts.join('、')}${stillRunning.length ? `（另有 ${stillRunning.length} 个后台运行中）` : ''}，已自动唤醒主控继续审阅。`;
 
         this.pruneAsyncJobs(room);
         this.emitAsyncJobs(room);
@@ -3176,9 +3358,6 @@ class Coordinator {
         const hasRunningAsync = room?.asyncJobs ? [...room.asyncJobs.values()].some(j => j.status === 'running') : false;
         if (!room || room.turns.size || room.connecting.size || room.queued.size || room.configuring.size || hasRunningAsync) return;
         if (room.wakeTimer) { clearTimeout(room.wakeTimer); room.wakeTimer = null; }
-        for (const job of room.asyncJobs?.values() || []) {
-            if (job.watchdogTimer) { clearTimeout(job.watchdogTimer); job.watchdogTimer = null; }
-        }
         for (const session of room.sessions.values()) session.close();
         this.rooms.delete(id);
     }
@@ -3198,9 +3377,6 @@ class Coordinator {
         }
         for (const room of this.rooms.values()) {
             if (room.wakeTimer) { clearTimeout(room.wakeTimer); room.wakeTimer = null; }
-            for (const job of room.asyncJobs?.values() || []) {
-                if (job.watchdogTimer) { clearTimeout(job.watchdogTimer); job.watchdogTimer = null; }
-            }
             room.queued.clear();
             for (const session of room.sessions.values()) session.close();
         }
@@ -3208,57 +3384,55 @@ class Coordinator {
 }
 
 const TOOL_LIST = [
-    { name: 'list_agents', description: 'List open peer panes, active background async delegations, remaining auto-spawn slots, the user’s full personalized agent preference policy (priority, descriptions, preferred models, auto-spawn permissions), and auto-discovered projects. ' + ALIAS_GUIDE,
+    { name: 'list_agents', description: 'Inspect open peer panes (names, runtime, workspace/worktree, parked status, busy state), active background async jobs, remaining auto-spawn slots, current user orchestration policy, and discovered projects.',
         inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true, openWorldHint: false } },
-    { name: 'spawn_agent', description: 'Dynamically open a new peer agent pane on demand according to the user’s personalized agent preferences and priority. Do NOT spawn peers for trivial tasks, and NEVER proactively spawn agents marked as forbidden unless the user explicitly requested them. Returns the exact pane name to use with dispatch_agent / ask_agent. ' + ALIAS_GUIDE,
+    { name: 'spawn_agent', description: 'Open a new peer agent pane on demand per user preferences and priority (obeying any forbidden auto-spawn rules unless explicitly requested by the user). Returns the new pane’s exact name, id, workspace/worktree, and remaining slot count.',
         inputSchema: {
             type: 'object',
             properties: {
                 agent: { type: 'string', description: 'Agent family to spawn: Codex, Antigravity, WorkBuddy (CodeBuddy), or Dsh (DeepSeek)' },
-                role: { type: 'string', description: 'Short concise role title displayed on the pane header, e.g. "Codex · 后端架构" or "CodeBuddy · 批量改造"' },
-                reason: { type: 'string', description: 'Why this specific agent family is chosen based on the user’s preference notes and what task it will own' },
+                role: { type: 'string', description: 'Short pane header title, e.g. "Codex · 后端架构" or "CodeBuddy · 批量改造"' },
+                reason: { type: 'string', description: 'Brief reason for choosing this agent family and its scoped responsibility' },
                 runtime: { type: 'string', enum: ['inherit', 'local', 'ssh'], description: 'Runtime environment (default inherit)' },
-                use_worktree: { type: 'boolean', description: 'Set true to create an isolated Git Worktree branch for code-editing tasks' },
-                model_hint: { type: 'string', description: 'Optional preferred model override; leave blank to use the user’s default model for this agent' },
-                effort_hint: { type: 'string', description: 'Optional reasoning effort override (low/medium/high/xhigh); leave blank to use the user’s default' }
+                use_worktree: { type: 'boolean', description: 'Create an isolated Git Worktree branch for code-editing tasks' },
+                model_hint: { type: 'string', description: 'Optional model override (defaults to user preference for this family)' },
+                effort_hint: { type: 'string', description: 'Optional reasoning effort override (low/medium/high/xhigh; defaults to user preference)' }
             },
             required: ['agent', 'reason'],
             additionalProperties: false
         } },
-    { name: 'dispatch_agent', description: 'PREFERRED for long-running or multi-peer parallel work: asynchronously dispatch a task to an open peer pane and return immediately with a jobId (zero blocking, immune to MCP tool timeouts). After dispatching all independent peer tasks, briefly summarize the plan to the user and end your turn to sleep with ZERO quota cost. Baton will automatically wake you with consolidated results once tasks finish (or on error / host watchdog timeout). NEVER poll in a loop. ' + ALIAS_GUIDE + ' ' + FILE_HANDOFF,
+    { name: 'dispatch_agent', description: 'Asynchronously dispatch a task to an open peer pane and return a jobId immediately without blocking (preferred for long-running or parallel work). Ending your turn puts you in zero-quota sleep until the host wakes you on terminal events (completion, failure, or cancellation).',
         inputSchema: {
             type: 'object',
             properties: {
-                agent: { type: 'string', description: 'Peer pane name, pane id, or agent alias from list_agents / spawn_agent' },
-                message: { type: 'string', description: 'Clear scoped deliverable and instructions' },
-                task_type: { type: 'string', enum: ['chat', 'project'] },
-                workspace_hint: { type: 'string' },
-                wake_on: { type: 'string', enum: ['all', 'any'], description: 'Default "all": sleep with zero quota cost until all tasks in this batch finish, then wake once with all results. Use "any" to wake immediately when this single task finishes. Failures always wake immediately.' },
-                watchdog_minutes: { type: 'number', description: 'Optional host-side zero-token watchdog timeout in minutes (default 15, 0 to disable, max 60). Wakes main agent once if the peer is still running past this threshold.' }
+                agent: { type: 'string', description: 'Target peer pane name, id, or family alias' },
+                message: { type: 'string', description: 'Scoped task instructions and expected deliverable' },
+                task_type: { type: 'string', enum: ['chat', 'project'], description: 'Optional routing hint: "chat" for discussion/knowledge or "project" for workspace work (hybrid tasks may combine with workspace_hint)' },
+                workspace_hint: { type: 'string', description: 'Optional directory or project path hint' },
+                wake_on: { type: 'string', enum: ['all', 'any'], description: 'Default "all": wake once when all jobs in this batch finish; "any": wake as soon as this job finishes. Failures always wake immediately.' }
             },
             required: ['agent', 'message'],
             additionalProperties: false
         } },
-    { name: 'ask_agent', description: 'Send a short/quick request to an open peer pane and wait inline for its reply (or pass async=true for non-blocking background execution with automatic wakeup). For multi-peer parallel or long-running tasks, prefer dispatch_agent. ' + ALIAS_GUIDE + ' ' + FILE_HANDOFF,
+    { name: 'ask_agent', description: 'Synchronously send a brief request to an open peer pane and wait inline for its reply (or set async=true to run asynchronously like dispatch_agent).',
         inputSchema: {
             type: 'object',
             properties: {
-                agent: { type: 'string', description: 'Peer pane name, pane id, or agent alias from list_agents / spawn_agent' },
-                message: { type: 'string' },
-                task_type: { type: 'string', enum: ['chat', 'project'] },
-                workspace_hint: { type: 'string' },
-                async: { type: 'boolean', description: 'Set true to run asynchronously like dispatch_agent with automatic wakeup' },
-                wake_on: { type: 'string', enum: ['all', 'any'] },
-                watchdog_minutes: { type: 'number' }
+                agent: { type: 'string', description: 'Target peer pane name, id, or family alias' },
+                message: { type: 'string', description: 'Scoped request' },
+                task_type: { type: 'string', enum: ['chat', 'project'], description: 'Optional routing hint ("chat" or "project")' },
+                workspace_hint: { type: 'string', description: 'Optional directory or project path hint' },
+                async: { type: 'boolean', description: 'Set true to run asynchronously like dispatch_agent' },
+                wake_on: { type: 'string', enum: ['all', 'any'], description: 'Wake policy when async=true ("all" or "any")' }
             },
             required: ['agent', 'message'],
             additionalProperties: false
         } },
-    { name: 'close_agent', description: 'Close an idle peer pane after its delegated task is completely finished (panes with unmerged Git Worktrees are preserved for user review).',
+    { name: 'close_agent', description: 'Close an idle peer pane. If it has an unmerged Git Worktree, the pane is parked for user diff review and freed from active auto-spawn slots.',
         inputSchema: {
             type: 'object',
             properties: {
-                agent: { type: 'string', description: 'Peer pane name or id to close' },
+                agent: { type: 'string', description: 'Target peer pane name or id' },
                 reason: { type: 'string', description: 'Optional short reason' }
             },
             required: ['agent'],
@@ -3353,6 +3527,7 @@ async function handleWorktreeCommand(emit, packet) {
 }
 
 function runHost(endpoint) {
+    cleanupExpiredOutputs();
     const emit = msg => process.stdout.write(JSON.stringify(msg) + '\n');
     const token = randomBytes(32).toString('hex');
     const host = new Coordinator(emit, endpoint);
@@ -3437,6 +3612,14 @@ module.exports = {
     normalizeApprovalMode,
     parseReviewDecision,
     testSshConnection,
+    getLocalOutputsDir,
+    cleanupExpiredOutputs,
+    spillAsyncJobOutput,
+    TOOL_LIST,
     TURN_IDLE_TIMEOUT,
-    TURN_MAX_TIMEOUT
+    TURN_MAX_TIMEOUT,
+    WAKE_TOTAL_CHAR_BUDGET,
+    WAKE_SINGLE_CHAR_LIMIT,
+    WAKE_MIN_CHAR_LIMIT,
+    PANE_HARD_LIMIT
 };

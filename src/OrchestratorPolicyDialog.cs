@@ -125,7 +125,10 @@ namespace CollaborationChatPreview
             Tuple.Create(2, "2 个"),
             Tuple.Create(3, "3 个"),
             Tuple.Create(4, "4 个"),
-            Tuple.Create(5, "5 个")
+            Tuple.Create(5, "5 个"),
+            Tuple.Create(6, "6 个"),
+            Tuple.Create(7, "7 个"),
+            Tuple.Create(8, "8 个")
         };
 
         private static readonly Tuple<int, string>[] PriorityChoices = {

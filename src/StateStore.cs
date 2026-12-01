@@ -79,7 +79,7 @@ namespace CollaborationChatPreview
         [DataMember] public bool AutoSpawnEnabled = true;
         [DataMember] public bool ConfirmBeforeSpawn;
         [DataMember] public bool AutoWorktreeForPeers = true;
-        [DataMember] public int MaxAutoPeers = 3;
+        [DataMember] public int MaxAutoPeers = 5;
         [DataMember(EmitDefaultValue = false)] public string GlobalGuidance;
         [DataMember(EmitDefaultValue = false)] public List<AgentRolePreference> Roles;
 
@@ -90,11 +90,12 @@ namespace CollaborationChatPreview
                 AutoSpawnEnabled = true,
                 ConfirmBeforeSpawn = false,
                 AutoWorktreeForPeers = true,
-                MaxAutoPeers = 3,
+                MaxAutoPeers = 5,
                 GlobalGuidance =
-                    "默认由主 Agent 独立完成简单问答、解释或小范围改动，绝不要为了“不让副 Agent 空着”而强行拆活。" +
-                    "仅当任务明确命中某兵种特长，或具备真实并行/专业化收益时，再依据各兵种优先级与说明调用 spawn_agent 按需拉起副 Agent，并通过 ask_agent 下发清晰分工。" +
-                    "严禁主动拉起标记为“禁止主动选择/仅用户明确点名”的兵种。",
+                    "根据任务复杂度、专业化与并行收益自主决定独自处理或委派副 Agent；每次委派均消耗对应配额并受槽位限制，优先按兵种特长与优先级选用。" +
+                    "重型或并行子任务优先通过 dispatch_agent 异步派发，短平快交互可用 ask_agent。" +
+                    "同线续作或返工修改可复用原窗格；需要独立审稿、盲测核验或对抗性复核时，应新开干净窗格以隔离上下文。" +
+                    "严禁主动选用或拉起标记为“禁止主动选择/仅用户明确点名”的兵种。",
                 Roles = new List<AgentRolePreference>
                 {
                     new AgentRolePreference
@@ -166,7 +167,7 @@ namespace CollaborationChatPreview
         {
             var defaults = CreateDefault();
             if (MaxAutoPeers < 1) MaxAutoPeers = 1;
-            if (MaxAutoPeers > 5) MaxAutoPeers = 5;
+            if (MaxAutoPeers > 8) MaxAutoPeers = 8;
             if (string.IsNullOrWhiteSpace(GlobalGuidance)) GlobalGuidance = defaults.GlobalGuidance;
             if (Roles == null) Roles = new List<AgentRolePreference>();
             foreach (AgentRolePreference fallback in defaults.Roles)
@@ -264,6 +265,7 @@ namespace CollaborationChatPreview
         [DataMember(EmitDefaultValue = false)] public string WorktreePath;
         [DataMember(EmitDefaultValue = false)] public string WorktreeBranch;
         [DataMember(EmitDefaultValue = false)] public string WorktreeBaseDir;
+        [DataMember(EmitDefaultValue = false)] public bool WorktreeParked;
         [DataMember(EmitDefaultValue = false)] public CanvasNodeState CanvasNode;
         [DataMember(EmitDefaultValue = false)] public string PendingContextHandoff;
         [DataMember(EmitDefaultValue = false)] public string SessionId;

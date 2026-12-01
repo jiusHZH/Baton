@@ -50,8 +50,20 @@ namespace CollaborationChatPreview
 
             PaneView leftMain = main != null && panes.Contains(main) ? main : panes[0];
             var peers = panes.Where(p => p != leftMain).ToList();
-            var rightStack = BuildVerticalStack(peers.Select(p => (UIElement)p.Container).ToList(), splitterStyle);
-            AddHorizontalSplit(host, leftMain.Container, rightStack, 1.15, 1.0, splitterStyle);
+            UIElement rightRegion;
+            if (peers.Count >= 4)
+            {
+                int firstColCount = (peers.Count + 1) / 2;
+                var col1 = BuildVerticalStack(peers.Take(firstColCount).Select(p => (UIElement)p.Container).ToList(), splitterStyle, 110);
+                var col2 = BuildVerticalStack(peers.Skip(firstColCount).Select(p => (UIElement)p.Container).ToList(), splitterStyle, 110);
+                var twoColGrid = new Grid();
+                AddHorizontalSplit(twoColGrid, col1, col2, 1.0, 1.0, splitterStyle);
+                rightRegion = twoColGrid;
+                AddHorizontalSplit(host, leftMain.Container, rightRegion, 0.95, 1.35, splitterStyle);
+                return;
+            }
+            rightRegion = BuildVerticalStack(peers.Select(p => (UIElement)p.Container).ToList(), splitterStyle, 160);
+            AddHorizontalSplit(host, leftMain.Container, rightRegion, 1.15, 1.0, splitterStyle);
         }
 
         internal static void ResetPaneLayoutProperties(PaneView pane)
@@ -100,7 +112,7 @@ namespace CollaborationChatPreview
             host.Children.Add(right);
         }
 
-        private static Grid BuildVerticalStack(IList<UIElement> items, Style splitterStyle)
+        private static Grid BuildVerticalStack(IList<UIElement> items, Style splitterStyle, double minRowHeight)
         {
             var stack = new Grid();
             for (int i = 0; i < items.Count; i++)
@@ -120,7 +132,7 @@ namespace CollaborationChatPreview
                     Grid.SetRow(splitter, stack.RowDefinitions.Count - 1);
                     stack.Children.Add(splitter);
                 }
-                stack.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star), MinHeight = 160 });
+                stack.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star), MinHeight = minRowHeight });
                 Grid.SetRow(items[i], stack.RowDefinitions.Count - 1);
                 stack.Children.Add(items[i]);
             }
