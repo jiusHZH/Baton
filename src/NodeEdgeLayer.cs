@@ -151,14 +151,71 @@ namespace CollaborationChatPreview
 
         private static void UpdateGeometry(EdgeVisual visual, Rect mainRect, Rect peerRect)
         {
-            bool peerOnLeft = (peerRect.X + peerRect.Width) < (mainRect.X + 24);
-            double dir = peerOnLeft ? -1.0 : 1.0;
+            double mainCx = mainRect.X + mainRect.Width * 0.5;
+            double mainCy = mainRect.Y + mainRect.Height * 0.5;
+            double peerCx = peerRect.X + peerRect.Width * 0.5;
+            double peerCy = peerRect.Y + peerRect.Height * 0.5;
+            double dxCenter = peerCx - mainCx;
+            double dyCenter = peerCy - mainCy;
 
-            Point p0 = new Point(peerOnLeft ? mainRect.X : mainRect.Right, mainRect.Y + mainRect.Height * 0.48);
-            Point p3 = new Point(peerOnLeft ? peerRect.Right : peerRect.X, peerRect.Y + peerRect.Height * 0.48);
-            double dx = Math.Max(78, Math.Abs(p3.X - p0.X) * 0.45);
-            Point p1 = new Point(p0.X + dir * dx, p0.Y);
-            Point p2 = new Point(p3.X - dir * dx, p3.Y);
+            bool clearlyBelow = peerRect.Top >= mainRect.Bottom - 24;
+            bool clearlyAbove = peerRect.Bottom <= mainRect.Top + 24;
+            bool clearlyRight = peerRect.Left >= mainRect.Right - 24;
+            bool clearlyLeft = peerRect.Right <= mainRect.Left + 24;
+
+            // Choose best side: 0=Right->Left, 1=Left->Right, 2=Bottom->Top, 3=Top->Bottom
+            int side;
+            if ((clearlyBelow || clearlyAbove) && !(clearlyLeft || clearlyRight))
+            {
+                side = clearlyBelow ? 2 : 3;
+            }
+            else if ((clearlyLeft || clearlyRight) && !(clearlyBelow || clearlyAbove))
+            {
+                side = clearlyRight ? 0 : 1;
+            }
+            else
+            {
+                double normX = Math.Abs(dxCenter) / Math.Max(1.0, (mainRect.Width + peerRect.Width) * 0.5);
+                double normY = Math.Abs(dyCenter) / Math.Max(1.0, (mainRect.Height + peerRect.Height) * 0.5);
+                if (normY > normX)
+                    side = dyCenter >= 0 ? 2 : 3;
+                else
+                    side = dxCenter >= 0 ? 0 : 1;
+            }
+
+            Point p0, p1, p2, p3;
+            if (side == 2) // Bottom of main -> Top of peer
+            {
+                p0 = new Point(mainCx, mainRect.Bottom);
+                p3 = new Point(peerCx, peerRect.Top);
+                double pull = Math.Max(64, Math.Abs(p3.Y - p0.Y) * 0.48);
+                p1 = new Point(p0.X, p0.Y + pull);
+                p2 = new Point(p3.X, p3.Y - pull);
+            }
+            else if (side == 3) // Top of main -> Bottom of peer
+            {
+                p0 = new Point(mainCx, mainRect.Top);
+                p3 = new Point(peerCx, peerRect.Bottom);
+                double pull = Math.Max(64, Math.Abs(p3.Y - p0.Y) * 0.48);
+                p1 = new Point(p0.X, p0.Y - pull);
+                p2 = new Point(p3.X, p3.Y + pull);
+            }
+            else if (side == 1) // Left of main -> Right of peer
+            {
+                p0 = new Point(mainRect.Left, mainCy);
+                p3 = new Point(peerRect.Right, peerCy);
+                double pull = Math.Max(72, Math.Abs(p3.X - p0.X) * 0.45);
+                p1 = new Point(p0.X - pull, p0.Y);
+                p2 = new Point(p3.X + pull, p3.Y);
+            }
+            else // Right of main -> Left of peer
+            {
+                p0 = new Point(mainRect.Right, mainCy);
+                p3 = new Point(peerRect.Left, peerCy);
+                double pull = Math.Max(72, Math.Abs(p3.X - p0.X) * 0.45);
+                p1 = new Point(p0.X + pull, p0.Y);
+                p2 = new Point(p3.X - pull, p3.Y);
+            }
 
             var figure = new PathFigure { StartPoint = p0, IsClosed = false };
             figure.Segments.Add(new BezierSegment(p1, p2, p3, true));

@@ -8,10 +8,10 @@
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
-        <Border x:Name="PaneHeader" BorderThickness="0,0,0,1" BorderBrush="{DynamicResource LineBrush}" CornerRadius="11,11,0,0">
+        <Border x:Name="PaneHeader" Background="Transparent" BorderThickness="0,0,0,1" BorderBrush="{DynamicResource LineBrush}" CornerRadius="11,11,0,0">
             <Grid Margin="11,0,7,0">
                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                <Border x:Name="Grab" Background="Transparent" VerticalAlignment="Center">
+                <Border x:Name="Grab" Background="Transparent" VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                         <ContentControl x:Name="ProviderIcon" Visibility="Collapsed" IsHitTestVisible="False" Focusable="False" Margin="0,0,8,0" VerticalAlignment="Center" />
                         <TextBlock x:Name="Heading" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />

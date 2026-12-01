@@ -210,12 +210,11 @@ namespace CollaborationChatPreview
             public PaneView Pane;
             public Grid Frame;
             public Border ShadowHost;
-            public Thumb RightResize;
+            public Thumb TopResize;
             public Thumb BottomResize;
-            public Thumb CornerResize;
-            public MouseButtonEventHandler GrabDownHandler;
-            public MouseEventHandler GrabMoveHandler;
-            public MouseButtonEventHandler GrabUpHandler;
+            public MouseButtonEventHandler HeaderDownHandler;
+            public MouseEventHandler HeaderMoveHandler;
+            public MouseButtonEventHandler HeaderUpHandler;
             public bool DragArmed;
             public bool Dragging;
             public Point DragStartScreen;
@@ -711,41 +710,48 @@ namespace CollaborationChatPreview
             var frame = new Grid();
             frame.Children.Add(shadowHost);
 
-            var rightResize = MakeResizeThumb(Cursors.SizeWE, HorizontalAlignment.Right, VerticalAlignment.Stretch, 8, double.NaN);
-            var bottomResize = MakeResizeThumb(Cursors.SizeNS, HorizontalAlignment.Stretch, VerticalAlignment.Bottom, double.NaN, 8);
-            var cornerResize = MakeResizeThumb(Cursors.SizeNWSE, HorizontalAlignment.Right, VerticalAlignment.Bottom, 16, 16);
+            // 4 edges (inset so they never steal hits from the 4 corner handles)
+            var leftResize = MakeResizeThumb(Cursors.SizeWE, HorizontalAlignment.Left, VerticalAlignment.Stretch, 8, double.NaN, new Thickness(0, 14, 0, 14));
+            var rightResize = MakeResizeThumb(Cursors.SizeWE, HorizontalAlignment.Right, VerticalAlignment.Stretch, 8, double.NaN, new Thickness(0, 14, 0, 14));
+            var topResize = MakeResizeThumb(Cursors.SizeNS, HorizontalAlignment.Stretch, VerticalAlignment.Top, double.NaN, 6, new Thickness(14, 0, 14, 0));
+            var bottomResize = MakeResizeThumb(Cursors.SizeNS, HorizontalAlignment.Stretch, VerticalAlignment.Bottom, double.NaN, 8, new Thickness(14, 0, 14, 0));
 
-            var cornerGrip = new System.Windows.Shapes.Path
-            {
-                Data = Geometry.Parse("M 11,4 L 4,11 M 11,8 L 8,11"),
-                StrokeThickness = 1.4,
-                StrokeStartLineCap = PenLineCap.Round,
-                StrokeEndLineCap = PenLineCap.Round,
-                Width = 14,
-                Height = 14,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Bottom,
-                Margin = new Thickness(0, 0, 3, 3),
-                Opacity = 0.45,
-                IsHitTestVisible = false
-            };
-            cornerGrip.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "MutedBrush");
-            cornerResize.MouseEnter += (s, e) => cornerGrip.Opacity = 0.95;
-            cornerResize.MouseLeave += (s, e) => cornerGrip.Opacity = 0.45;
+            // All 4 corner handles
+            var topLeftResize = MakeResizeThumb(Cursors.SizeNWSE, HorizontalAlignment.Left, VerticalAlignment.Top, 14, 14, new Thickness(0));
+            var topRightResize = MakeResizeThumb(Cursors.SizeNESW, HorizontalAlignment.Right, VerticalAlignment.Top, 11, 11, new Thickness(0));
+            var bottomLeftResize = MakeResizeThumb(Cursors.SizeNESW, HorizontalAlignment.Left, VerticalAlignment.Bottom, 14, 14, new Thickness(0));
+            var bottomRightResize = MakeResizeThumb(Cursors.SizeNWSE, HorizontalAlignment.Right, VerticalAlignment.Bottom, 16, 16, new Thickness(0));
 
-            frame.Children.Add(cornerGrip);
+            var brGrip = MakeCornerGrip("M 11,4 L 4,11 M 11,8 L 8,11", HorizontalAlignment.Right, VerticalAlignment.Bottom, new Thickness(0, 0, 3, 3), 0.45);
+            var blGrip = MakeCornerGrip("M 3,4 L 10,11 M 3,8 L 6,11", HorizontalAlignment.Left, VerticalAlignment.Bottom, new Thickness(3, 0, 0, 3), 0.18);
+            var tlGrip = MakeCornerGrip("M 3,10 L 10,3 M 3,6 L 6,3", HorizontalAlignment.Left, VerticalAlignment.Top, new Thickness(3, 3, 0, 0), 0.18);
+            var trGrip = MakeCornerGrip("M 11,10 L 4,3 M 11,6 L 8,3", HorizontalAlignment.Right, VerticalAlignment.Top, new Thickness(0, 3, 3, 0), 0.18);
+
+            BindGripHover(bottomRightResize, brGrip, 0.45);
+            BindGripHover(bottomLeftResize, blGrip, 0.18);
+            BindGripHover(topLeftResize, tlGrip, 0.18);
+            BindGripHover(topRightResize, trGrip, 0.18);
+
+            frame.Children.Add(brGrip);
+            frame.Children.Add(blGrip);
+            frame.Children.Add(tlGrip);
+            frame.Children.Add(trGrip);
+            frame.Children.Add(leftResize);
             frame.Children.Add(rightResize);
+            frame.Children.Add(topResize);
             frame.Children.Add(bottomResize);
-            frame.Children.Add(cornerResize);
+            frame.Children.Add(topLeftResize);
+            frame.Children.Add(topRightResize);
+            frame.Children.Add(bottomLeftResize);
+            frame.Children.Add(bottomRightResize);
 
             var entry = new NodeEntry
             {
                 Pane = pane,
                 Frame = frame,
                 ShadowHost = shadowHost,
-                RightResize = rightResize,
-                BottomResize = bottomResize,
-                CornerResize = cornerResize
+                TopResize = topResize,
+                BottomResize = bottomResize
             };
 
             AttachPaneToNodeFrame(entry);
@@ -758,19 +764,22 @@ namespace CollaborationChatPreview
 
             pane.OnFoldToggled = toggled => ToggleNodeFold(entry);
 
-            entry.GrabDownHandler = (s, e) =>
+            // Drag entire card from anywhere on the top header row (excluding header buttons)
+            pane.Header.Cursor = Cursors.SizeAll;
+            entry.HeaderDownHandler = (s, e) =>
             {
                 if (e.ClickCount >= 2 || e.ChangedButton != MouseButton.Left) return;
                 if (focusedPaneView != null) return;
+                if (IsInsideInteractiveControl(e.OriginalSource as DependencyObject)) return;
                 entry.DragArmed = true;
                 entry.Dragging = false;
                 entry.DragStartScreen = e.GetPosition(viewportSurface);
                 entry.DragStartX = pane.Data.CanvasNode.X;
                 entry.DragStartY = pane.Data.CanvasNode.Y;
                 BringToFront(entry);
-                pane.Grab.CaptureMouse();
+                pane.Header.CaptureMouse();
             };
-            entry.GrabMoveHandler = (s, e) =>
+            entry.HeaderMoveHandler = (s, e) =>
             {
                 if (!entry.DragArmed) return;
                 Point curr = e.GetPosition(viewportSurface);
@@ -778,19 +787,17 @@ namespace CollaborationChatPreview
                 double dyScreen = curr.Y - entry.DragStartScreen.Y;
                 if (!entry.Dragging && Math.Abs(dxScreen) < 4 && Math.Abs(dyScreen) < 4) return;
                 entry.Dragging = true;
-                pane.Grab.Cursor = Cursors.SizeAll;
                 pane.Data.CanvasNode.X = entry.DragStartX + dxScreen / zoom;
                 pane.Data.CanvasNode.Y = entry.DragStartY + dyScreen / zoom;
                 Canvas.SetLeft(entry.Frame, pane.Data.CanvasNode.X);
                 Canvas.SetTop(entry.Frame, pane.Data.CanvasNode.Y);
                 UpdateEdges(lastEdgeStates);
             };
-            entry.GrabUpHandler = (s, e) =>
+            entry.HeaderUpHandler = (s, e) =>
             {
                 if (!entry.DragArmed) return;
                 entry.DragArmed = false;
-                pane.Grab.ReleaseMouseCapture();
-                pane.Grab.Cursor = Cursors.Arrow;
+                pane.Header.ReleaseMouseCapture();
                 if (entry.Dragging)
                 {
                     entry.Dragging = false;
@@ -805,15 +812,60 @@ namespace CollaborationChatPreview
                     if (onChanged != null) onChanged();
                 }
             };
-            pane.Grab.MouseLeftButtonDown += entry.GrabDownHandler;
-            pane.Grab.MouseMove += entry.GrabMoveHandler;
-            pane.Grab.MouseLeftButtonUp += entry.GrabUpHandler;
+            pane.Header.MouseLeftButtonDown += entry.HeaderDownHandler;
+            pane.Header.MouseMove += entry.HeaderMoveHandler;
+            pane.Header.MouseLeftButtonUp += entry.HeaderUpHandler;
 
-            WireGhostResize(entry, rightResize, true, false);
-            WireGhostResize(entry, bottomResize, false, true);
-            WireGhostResize(entry, cornerResize, true, true);
+            WireGhostResize(entry, leftResize, -1, 0);
+            WireGhostResize(entry, rightResize, 1, 0);
+            WireGhostResize(entry, topResize, 0, -1);
+            WireGhostResize(entry, bottomResize, 0, 1);
+            WireGhostResize(entry, topLeftResize, -1, -1);
+            WireGhostResize(entry, topRightResize, 1, -1);
+            WireGhostResize(entry, bottomLeftResize, -1, 1);
+            WireGhostResize(entry, bottomRightResize, 1, 1);
 
             return entry;
+        }
+
+        private static bool IsInsideInteractiveControl(DependencyObject source)
+        {
+            DependencyObject current = source;
+            while (current != null)
+            {
+                if (current is ButtonBase || current is Thumb) return true;
+                if (current is Visual || current is System.Windows.Media.Media3D.Visual3D)
+                    current = VisualTreeHelper.GetParent(current);
+                else
+                    current = LogicalTreeHelper.GetParent(current);
+            }
+            return false;
+        }
+
+        private static System.Windows.Shapes.Path MakeCornerGrip(string data, HorizontalAlignment ha, VerticalAlignment va, Thickness margin, double baseOpacity)
+        {
+            var grip = new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse(data),
+                StrokeThickness = 1.4,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                Width = 14,
+                Height = 14,
+                HorizontalAlignment = ha,
+                VerticalAlignment = va,
+                Margin = margin,
+                Opacity = baseOpacity,
+                IsHitTestVisible = false
+            };
+            grip.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "MutedBrush");
+            return grip;
+        }
+
+        private static void BindGripHover(Thumb thumb, System.Windows.Shapes.Path grip, double baseOpacity)
+        {
+            thumb.MouseEnter += (s, e) => grip.Opacity = 0.95;
+            thumb.MouseLeave += (s, e) => grip.Opacity = baseOpacity;
         }
 
         private void AttachPaneToNodeFrame(NodeEntry entry)
@@ -834,21 +886,23 @@ namespace CollaborationChatPreview
         private void DetachNodeEntry(NodeEntry entry)
         {
             if (entry == null) return;
-            entry.Pane.Grab.MouseLeftButtonDown -= entry.GrabDownHandler;
-            entry.Pane.Grab.MouseMove -= entry.GrabMoveHandler;
-            entry.Pane.Grab.MouseLeftButtonUp -= entry.GrabUpHandler;
+            entry.Pane.Header.MouseLeftButtonDown -= entry.HeaderDownHandler;
+            entry.Pane.Header.MouseMove -= entry.HeaderMoveHandler;
+            entry.Pane.Header.MouseLeftButtonUp -= entry.HeaderUpHandler;
+            entry.Pane.Header.Cursor = Cursors.Arrow;
             entry.Pane.OnFoldToggled = null;
             if (entry.ShadowHost.Child == entry.Pane.Container) entry.ShadowHost.Child = null;
             nodeLayer.Children.Remove(entry.Frame);
         }
 
-        private static Thumb MakeResizeThumb(Cursor cursor, HorizontalAlignment ha, VerticalAlignment va, double w, double h)
+        private static Thumb MakeResizeThumb(Cursor cursor, HorizontalAlignment ha, VerticalAlignment va, double w, double h, Thickness margin)
         {
             var thumb = new Thumb
             {
                 Cursor = cursor,
                 HorizontalAlignment = ha,
                 VerticalAlignment = va,
+                Margin = margin,
                 Opacity = 0,
                 Background = Brushes.Transparent
             };
@@ -857,24 +911,32 @@ namespace CollaborationChatPreview
             return thumb;
         }
 
-        private void WireGhostResize(NodeEntry entry, Thumb thumb, bool resizeWidth, bool resizeHeight)
+        private void WireGhostResize(NodeEntry entry, Thumb thumb, int hDir, int vDir)
         {
             Point startScreen = new Point();
+            double startX = 0;
+            double startY = 0;
             double startW = 0;
             double startH = 0;
+            double ghostX = 0;
+            double ghostY = 0;
             double ghostW = 0;
             double ghostH = 0;
             thumb.DragStarted += (s, e) =>
             {
-                if (entry.Pane.IsCollapsed && resizeHeight && !resizeWidth) return;
+                if (entry.Pane.IsCollapsed && vDir != 0 && hDir == 0) return;
                 Rect current = GetNodeRect(entry);
                 startScreen = Mouse.GetPosition(viewportSurface);
+                startX = current.X;
+                startY = current.Y;
                 startW = current.Width;
                 startH = current.Height;
+                ghostX = startX;
+                ghostY = startY;
                 ghostW = startW;
                 ghostH = startH;
-                Canvas.SetLeft(ghostBorder, current.X);
-                Canvas.SetTop(ghostBorder, current.Y);
+                Canvas.SetLeft(ghostBorder, ghostX);
+                Canvas.SetTop(ghostBorder, ghostY);
                 ghostBorder.Width = ghostW;
                 ghostBorder.Height = ghostH;
                 ghostBorder.Visibility = Visibility.Visible;
@@ -885,10 +947,38 @@ namespace CollaborationChatPreview
                 if (ghostBorder.Visibility != Visibility.Visible) return;
                 Point currScreen = Mouse.GetPosition(viewportSurface);
                 double safeZoom = zoom > 0.05 ? zoom : 1.0;
-                if (resizeWidth)
-                    ghostW = Math.Max(MinNodeWidth, Math.Min(1400, startW + (currScreen.X - startScreen.X) / safeZoom));
-                if (resizeHeight && !entry.Pane.IsCollapsed)
-                    ghostH = Math.Max(MinNodeHeight, Math.Min(1200, startH + (currScreen.Y - startScreen.Y) / safeZoom));
+                double dx = (currScreen.X - startScreen.X) / safeZoom;
+                double dy = (currScreen.Y - startScreen.Y) / safeZoom;
+
+                if (hDir > 0)
+                {
+                    ghostW = Math.Max(MinNodeWidth, Math.Min(1400, startW + dx));
+                    ghostX = startX;
+                }
+                else if (hDir < 0)
+                {
+                    double clampedW = Math.Max(MinNodeWidth, Math.Min(1400, startW - dx));
+                    ghostW = clampedW;
+                    ghostX = (startX + startW) - clampedW;
+                }
+
+                if (!entry.Pane.IsCollapsed)
+                {
+                    if (vDir > 0)
+                    {
+                        ghostH = Math.Max(MinNodeHeight, Math.Min(1200, startH + dy));
+                        ghostY = startY;
+                    }
+                    else if (vDir < 0)
+                    {
+                        double clampedH = Math.Max(MinNodeHeight, Math.Min(1200, startH - dy));
+                        ghostH = clampedH;
+                        ghostY = (startY + startH) - clampedH;
+                    }
+                }
+
+                Canvas.SetLeft(ghostBorder, ghostX);
+                Canvas.SetTop(ghostBorder, ghostY);
                 ghostBorder.Width = ghostW;
                 ghostBorder.Height = ghostH;
             };
@@ -896,6 +986,8 @@ namespace CollaborationChatPreview
             {
                 if (ghostBorder.Visibility != Visibility.Visible) return;
                 ghostBorder.Visibility = Visibility.Collapsed;
+                entry.Pane.Data.CanvasNode.X = Math.Round(ghostX);
+                entry.Pane.Data.CanvasNode.Y = Math.Round(ghostY);
                 entry.Pane.Data.CanvasNode.Width = Math.Round(ghostW);
                 if (!entry.Pane.IsCollapsed) entry.Pane.Data.CanvasNode.Height = Math.Round(ghostH);
                 ApplyNodeGeometryFromData(entry);
@@ -916,7 +1008,9 @@ namespace CollaborationChatPreview
             Canvas.SetLeft(entry.Frame, node.X);
             Canvas.SetTop(entry.Frame, node.Y);
             Panel.SetZIndex(entry.Frame, node.ZIndex > 0 ? node.ZIndex : 1);
-            entry.BottomResize.Visibility = entry.Pane.IsCollapsed ? Visibility.Collapsed : Visibility.Visible;
+            Visibility vResize = entry.Pane.IsCollapsed ? Visibility.Collapsed : Visibility.Visible;
+            entry.TopResize.Visibility = vResize;
+            entry.BottomResize.Visibility = vResize;
         }
 
         private Rect GetNodeRect(NodeEntry entry)

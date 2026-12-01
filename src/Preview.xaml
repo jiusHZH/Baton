@@ -479,7 +479,7 @@
             <Button x:Name="AddAgentButton" DockPanel.Dock="Right" Style="{StaticResource AccentButton}" Padding="11,5" VerticalAlignment="Center"
                     Margin="0,0,5,0" ToolTip="添加新的辅助 Agent 窗格（支持同种 Harness 并发多开）" ToolTipService.ShowOnDisabled="True" />
             <Button x:Name="LayoutModeButton" DockPanel.Dock="Right" Style="{StaticResource ChipButton}" MinHeight="30" Padding="9,5"
-                    Margin="0,0,5,0" ToolTip="切换工作区视图（主副分屏 / 均分网格 / 节点画布）" VerticalAlignment="Center" />
+                    Margin="0,0,5,0" ToolTip="一键切换工作区视图（主副分屏 / 节点画布）" VerticalAlignment="Center" />
             <Button x:Name="RefreshQuotaButton" DockPanel.Dock="Right" Style="{StaticResource QuietButton}" Padding="8,5"
                     Margin="0,0,3,0" ToolTip="刷新全部窗格的模型、余额/额度与自动发现项目（不发消息）" ToolTipService.ShowOnDisabled="True" VerticalAlignment="Center" />
             <Button x:Name="ConnectButton" DockPanel.Dock="Right" Style="{StaticResource QuietButton}" Padding="8,5"

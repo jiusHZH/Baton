@@ -137,7 +137,7 @@ namespace CollaborationChatPreview
             Element<Border>("HistoryBackdrop").MouseLeftButtonDown += (sender, args) => CloseHistory();
             themeButton.Click += (sender, args) => ShowThemeMenu();
             addButton.Click += (sender, args) => ShowAddMenu();
-            layoutModeButton.Click += (sender, args) => ShowLayoutModeMenu();
+            layoutModeButton.Click += (sender, args) => ToggleLayoutMode();
             PreviewKeyDown += HandleWindowKey;
             PreviewKeyUp += HandleWindowKeyUp;
             SourceInitialized += (sender, args) => SetCaptionTheme();
@@ -322,40 +322,32 @@ namespace CollaborationChatPreview
             SplitWorkspace.Render(stageHost, paneViews, mainView, focusedView, workspace.LayoutMode ?? "split", splitterStyle);
         }
 
-        private void ShowLayoutModeMenu()
+        private void ToggleLayoutMode()
         {
-            string mode = string.IsNullOrWhiteSpace(workspace.LayoutMode) ? "split" : workspace.LayoutMode.ToLowerInvariant();
-            var menu = CreateMenu(layoutModeButton);
-            menu.Tag = SurfaceMenus.Heading("工作区视图模式", "自由切换传统分屏与可缩放节点流程图画布");
-            AddMenuItem(menu, "节点画布（可缩放流程图 · 主副连线）", () => SetLayoutMode("canvas"), mode == "canvas");
-            AddMenuItem(menu, "主副分屏（左主右副 · 拖拽分隔）", () => SetLayoutMode("split"), mode == "split");
-            AddMenuItem(menu, "均分网格（两列对称分布）", () => SetLayoutMode("grid"), mode == "grid");
-            menu.IsOpen = true;
+            SetLayoutMode(IsCanvasMode() ? "split" : "canvas");
         }
 
         private void SetLayoutMode(string mode)
         {
             focusedPane = null;
-            workspace.LayoutMode = mode;
+            workspace.LayoutMode = string.Equals(mode, "canvas", StringComparison.OrdinalIgnoreCase) ? "canvas" : "split";
             UpdateLayoutModeButton();
             foreach (PaneView pane in views.Values) pane.SetExpanded(false);
             RenderLayout();
             RememberWorkspace();
-            string msg = mode == "canvas"
-                ? "已切换为可缩放节点画布（空白拖拽平移 · Ctrl+滚轮缩放 · 拖标题移动卡片 · 拖边缘调整大小）"
-                : mode == "grid"
-                    ? "已切换为均分网格布局（可拖动横竖分隔线）"
-                    : "已切换为主副分屏布局（左侧主控，右侧副窗格）";
+            string msg = IsCanvasMode()
+                ? "已切换为可缩放节点画布（拖顶栏移动卡片 · 四角/四边调大小 · Ctrl+滚轮缩放）"
+                : "已切换为主副分屏布局（左侧主控，右侧副窗格）";
             SetStatus(msg);
         }
 
         private void UpdateLayoutModeButton()
         {
-            string mode = workspace == null || string.IsNullOrWhiteSpace(workspace.LayoutMode) ? "split" : workspace.LayoutMode.ToLowerInvariant();
-            string icon = mode == "canvas" ? "canvas" : mode == "grid" ? "grid" : "split";
-            string text = mode == "canvas" ? "节点画布" : mode == "grid" ? "网格" : "分屏";
-            layoutModeButton.Content = UiIcons.Label(icon, text, 13, mode == "canvas" ? "TransferBrush" : null, true);
-            layoutModeButton.ToolTip = "当前视图：" + text + "\n点击在「节点画布 / 主副分屏 / 均分网格」间切换";
+            bool canvas = IsCanvasMode();
+            layoutModeButton.Content = UiIcons.Label(canvas ? "canvas" : "split", canvas ? "节点画布" : "主副分屏", 13, canvas ? "TransferBrush" : null);
+            layoutModeButton.ToolTip = canvas
+                ? "当前：节点画布（点击切回主副分屏）"
+                : "当前：主副分屏（点击切换为可缩放节点画布）";
         }
 
         private void ToggleExpandPane(PaneView pane)

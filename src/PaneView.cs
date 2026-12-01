@@ -16,6 +16,7 @@ namespace CollaborationChatPreview
     {
         public readonly ChatPane Data;
         public readonly Border Container;
+        public readonly Border Header;
         public readonly Border Grab;
         public readonly Button Options;
         public readonly Button ExpandButton;
@@ -90,6 +91,7 @@ namespace CollaborationChatPreview
             this.onRead = onRead;
             using (Stream layout = typeof(PaneView).Assembly.GetManifestResourceStream("Pane.xaml"))
                 Container = (Border)XamlReader.Load(layout);
+            Header = Element<Border>("PaneHeader");
             Grab = Element<Border>("Grab");
             Options = Element<Button>("PaneOptions");
             ExpandButton = Element<Button>("ExpandButton");

@@ -48,26 +48,10 @@ namespace CollaborationChatPreview
                 return;
             }
 
-            bool useGrid = string.Equals(layoutMode, "grid", StringComparison.OrdinalIgnoreCase);
-            if (!useGrid)
-            {
-                PaneView leftMain = main != null && panes.Contains(main) ? main : panes[0];
-                var peers = panes.Where(p => p != leftMain).ToList();
-                var rightStack = BuildVerticalStack(peers.Select(p => (UIElement)p.Container).ToList(), splitterStyle);
-                AddHorizontalSplit(host, leftMain.Container, rightStack, 1.15, 1.0, splitterStyle);
-                return;
-            }
-
-            var leftItems = new List<UIElement>();
-            var rightItems = new List<UIElement>();
-            for (int i = 0; i < panes.Count; i++)
-            {
-                if (i % 2 == 0) leftItems.Add(panes[i].Container);
-                else rightItems.Add(panes[i].Container);
-            }
-            UIElement leftCol = leftItems.Count == 1 ? leftItems[0] : BuildVerticalStack(leftItems, splitterStyle);
-            UIElement rightCol = rightItems.Count == 1 ? rightItems[0] : BuildVerticalStack(rightItems, splitterStyle);
-            AddHorizontalSplit(host, leftCol, rightCol, 1.0, 1.0, splitterStyle);
+            PaneView leftMain = main != null && panes.Contains(main) ? main : panes[0];
+            var peers = panes.Where(p => p != leftMain).ToList();
+            var rightStack = BuildVerticalStack(peers.Select(p => (UIElement)p.Container).ToList(), splitterStyle);
+            AddHorizontalSplit(host, leftMain.Container, rightStack, 1.15, 1.0, splitterStyle);
         }
 
         internal static void ResetPaneLayoutProperties(PaneView pane)
