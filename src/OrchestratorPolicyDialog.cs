@@ -109,9 +109,9 @@ namespace CollaborationChatPreview
                     {
                         Header = captured.Item2,
                         IsCheckable = selected,
-                        IsChecked = selected,
-                        Foreground = menu.Foreground
+                        IsChecked = selected
                     };
+                    item.SetResourceReference(Control.ForegroundProperty, "TextBrush");
                     item.Click += (sender, args) => Select(captured.Item1);
                     menu.Items.Add(item);
                 }

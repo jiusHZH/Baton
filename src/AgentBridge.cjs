@@ -1989,6 +1989,7 @@ class Coordinator {
                 flushing: new Set(),
                 configuring: new Set(),
                 sessionIds: { ...settings.sessionIds },
+                contextHandoffs: settings.contextHandoffs && typeof settings.contextHandoffs === 'object' ? { ...settings.contextHandoffs } : {},
                 unconfirmedBindings: new Set(),
                 preferences: { ...settings.preferences },
                 lastTaskText: {}
@@ -2009,16 +2010,33 @@ class Coordinator {
             room.sessionIds = { ...settings.sessionIds };
             room.preferences = { ...settings.preferences };
         } else {
+            const incomingSessionIds = settings.sessionIds && typeof settings.sessionIds === 'object' ? settings.sessionIds : {};
+            const incomingHandoffs = settings.contextHandoffs && typeof settings.contextHandoffs === 'object' ? settings.contextHandoffs : {};
             for (const [paneId, session] of room.sessions.entries()) {
                 const prev = prevPaneMap.get(paneId);
                 const next = panes.find(p => p.id === paneId);
                 const prevDir = prev ? resolvePaneDirectory(prev, room) : '';
                 const nextDir = next ? resolvePaneDirectory(next, { ...room, directory: settings.directory, main: mainPane.id, panes, ssh: nextSsh }) : '';
-                if (!next || prev?.agent !== next.agent || prev?.useSsh !== next.useSsh || sshMetaChanged || prevDir !== nextDir) {
+                const handoffReset = !incomingSessionIds[paneId] && typeof incomingHandoffs[paneId] === 'string' && incomingHandoffs[paneId].trim().length > 0;
+                if (!next || prev?.agent !== next.agent || prev?.useSsh !== next.useSsh || sshMetaChanged || prevDir !== nextDir || handoffReset) {
                     if (!room.turns.has(paneId) && !room.connecting.has(paneId) && !room.configuring.has(paneId)) {
                         session.close();
                         room.sessions.delete(paneId);
+                        if (!next || !incomingSessionIds[paneId]) delete room.sessionIds[paneId];
+                        else room.sessionIds[paneId] = incomingSessionIds[paneId];
                     }
+                }
+            }
+            for (const paneId of Object.keys(room.sessionIds)) {
+                if (room.turns.has(paneId) || room.connecting.has(paneId) || room.configuring.has(paneId)) continue;
+                const prev = prevPaneMap.get(paneId);
+                const next = panes.find(p => p.id === paneId);
+                const prevDir = prev ? resolvePaneDirectory(prev, room) : '';
+                const nextDir = next ? resolvePaneDirectory(next, { ...room, directory: settings.directory, main: mainPane.id, panes, ssh: nextSsh }) : '';
+                const handoffReset = !incomingSessionIds[paneId] && typeof incomingHandoffs[paneId] === 'string' && incomingHandoffs[paneId].trim().length > 0;
+                if (!next || prev?.agent !== next.agent || prev?.useSsh !== next.useSsh || sshMetaChanged || prevDir !== nextDir || handoffReset) {
+                    if (!next || !incomingSessionIds[paneId]) delete room.sessionIds[paneId];
+                    else room.sessionIds[paneId] = incomingSessionIds[paneId];
                 }
             }
         }
@@ -2029,6 +2047,14 @@ class Coordinator {
         room.ssh = nextSsh;
         room.knownProjects = nextKnownProjects;
         room.orchestrator = nextOrchestrator;
+        if (settings.contextHandoffs && typeof settings.contextHandoffs === 'object') {
+            for (const pane of panes) {
+                if (room.turns.has(pane.id)) continue;
+                const handoff = settings.contextHandoffs[pane.id];
+                if (typeof handoff === 'string' && handoff.trim()) room.contextHandoffs[pane.id] = handoff.trim().slice(0, 6000);
+                else delete room.contextHandoffs[pane.id];
+            }
+        }
         if (settings.preferences && typeof settings.preferences === 'object') {
             for (const pane of panes) {
                 if (room.configuring.has(pane.id)) continue;
@@ -2460,9 +2486,14 @@ class Coordinator {
                     if (room.turns.get(paneId) === data && !data.cancelled) notify('settingsPreview', { fields });
                 }).catch(() => {});
             data.roster = paneId === room.main ? this.roster(room) : null;
-            const reply = await session.prompt(text, origin, data.roster, options);
+            const handoff = typeof room.contextHandoffs?.[paneId] === 'string' && room.contextHandoffs[paneId].trim()
+                ? room.contextHandoffs[paneId].trim()
+                : '';
+            const promptText = handoff ? `${handoff}\n\n[用户最新指令]\n${text}` : text;
+            const reply = await session.prompt(promptText, origin, data.roster, options);
             if (data.cancelled) throw new Error('已停止。');
-            notify('finish', { ok: true, text: reply, progress: data.progress });
+            if (handoff) delete room.contextHandoffs[paneId];
+            notify('finish', { ok: true, text: reply, progress: data.progress, handoffConsumed: Boolean(handoff) });
             if (session.readQuota) {
                 void session.readQuota().then(quota => {
                     if (quota) this.emit({ type: 'telemetry', workspace: room.id, pane: paneId, agent: paneId, quota });

@@ -572,4 +572,75 @@ if (process.argv[2] === 'wire') {
             fs.rmSync(tmpRoot, { recursive: true, force: true });
         }
     });
+
+    test('bound session switching to Git worktree resets session cleanly and injects one-time context handoff', async () => {
+        const events = [];
+        const openedDirs = [];
+        const prompts = [];
+        let closedCount = 0;
+        let seq = 0;
+
+        const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-handoff-base-'));
+        const wtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-handoff-wt-'));
+        try {
+            const ws = {
+                id: '55000000000000000000000000000000',
+                main: 'antigravity',
+                directory: baseDir,
+                panes: [{ id: 'antigravity', agent: 'Antigravity', name: 'Antigravity', isMain: true }],
+                preferences: {},
+                sessionIds: {},
+                contextHandoffs: {}
+            };
+
+            const coordinator = new Coordinator(event => events.push(event), 'fixture', (pane, workspace) => {
+                const dir = resolvePaneDirectory(pane, workspace);
+                return {
+                    async connect(oldSessionId) {
+                        openedDirs.push({ dir, oldSessionId: oldSessionId || null });
+                        this.sessionId = oldSessionId || ('sess-' + (++seq));
+                    },
+                    async prompt(text) {
+                        prompts.push({ dir, text });
+                        return 'reply-' + prompts.length;
+                    },
+                    close() { closedCount++; }
+                };
+            });
+
+            // Turn 1: main initializes repo in baseDir
+            await coordinator.fromUser({ workspace: ws, id: 'turn-1', pane: 'antigravity', text: '先帮我初始化 Git 仓库' });
+            ws.sessionIds.antigravity = 'sess-1';
+            assert.equal(openedDirs[0].dir, baseDir);
+            assert.equal(prompts[0].text, '先帮我初始化 Git 仓库');
+
+            // Switch bound main pane into isolated worktree with handoff summary
+            ws.panes[0].worktreePath = wtDir;
+            ws.panes[0].worktreeBranch = 'baton/antigravity-main-1234';
+            delete ws.sessionIds.antigravity;
+            ws.contextHandoffs.antigravity = '[系统上下文交接] 已初始化仓库并切入隔离分支 baton/antigravity-main-1234';
+            coordinator.sync(ws);
+            assert.equal(closedCount, 1);
+
+            // Turn 2: runs in wtDir with fresh session and injected one-time handoff
+            await coordinator.fromUser({ workspace: ws, id: 'turn-2', pane: 'antigravity', text: '现在开始写第一部分代码' });
+            assert.equal(openedDirs[1].dir, wtDir);
+            assert.equal(openedDirs[1].oldSessionId, null);
+            assert.match(prompts[1].text, /系统上下文交接/);
+            assert.match(prompts[1].text, /现在开始写第一部分代码/);
+            const finish2 = events.find(e => e.type === 'finish' && e.run === 'turn-2');
+            assert.equal(finish2.handoffConsumed, true);
+
+            // Turn 3: handoff cleared after consumption; reuses new worktree session without re-injecting
+            delete ws.contextHandoffs.antigravity;
+            ws.sessionIds.antigravity = 'sess-2';
+            await coordinator.fromUser({ workspace: ws, id: 'turn-3', pane: 'antigravity', text: '继续完善测试' });
+            assert.equal(prompts[2].text, '继续完善测试');
+            const finish3 = events.find(e => e.type === 'finish' && e.run === 'turn-3');
+            assert.equal(finish3.handoffConsumed, false);
+        } finally {
+            fs.rmSync(baseDir, { recursive: true, force: true });
+            fs.rmSync(wtDir, { recursive: true, force: true });
+        }
+    });
 }

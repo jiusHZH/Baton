@@ -294,9 +294,9 @@ namespace CollaborationChatPreview
                     Header = captured.DisplayLabel(),
                     InputGestureText = captured.ShortSource(),
                     IsCheckable = selected,
-                    IsChecked = selected,
-                    Foreground = menu.Foreground
+                    IsChecked = selected
                 };
+                item.SetResourceReference(Control.ForegroundProperty, "TextBrush");
                 item.Click += (sender, args) =>
                 {
                     ApplyDiscoveredHost(captured, true);
@@ -313,9 +313,9 @@ namespace CollaborationChatPreview
             {
                 Header = "自定义 SSH 配置（手动输入 Host / 端口）",
                 IsCheckable = isCustom,
-                IsChecked = isCustom,
-                Foreground = menu.Foreground
+                IsChecked = isCustom
             };
+            customItem.SetResourceReference(Control.ForegroundProperty, "TextBrush");
             customItem.Click += (sender, args) =>
             {
                 selectedDiscovered = null;

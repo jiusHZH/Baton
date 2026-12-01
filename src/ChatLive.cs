@@ -225,6 +225,35 @@ namespace CollaborationChatPreview
             }
         }
 
+        private static string BuildWorktreeContextHandoff(ChatPane pane, string headline, string targetDir, string branch)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("[系统上下文交接 · Git Worktree 目录切换]");
+            sb.AppendLine(headline);
+            if (!string.IsNullOrWhiteSpace(targetDir)) sb.AppendLine("当前最新工作目录：" + targetDir);
+            if (!string.IsNullOrWhiteSpace(branch)) sb.AppendLine("当前隔离分支：" + branch);
+            sb.AppendLine("说明：由于工作目录已变更，本窗格已在新目录下重新建立原生会话。以下是切换前本窗格的近期对话摘要，请无缝承接之前已完成的工作与约定（不要重复已完成的初始化步骤）：");
+
+            var relevant = (pane.Messages ?? new List<ChatMessage>())
+                .Where(m => m != null && !string.IsNullOrWhiteSpace(m.Text)
+                    && m.Speaker != "协作工具" && m.Speaker != "连接状态" && m.Speaker != "审批记录" && m.Speaker != "主 Agent 审批")
+                .ToList();
+            int start = Math.Max(0, relevant.Count - 8);
+            int budget = 3400;
+            for (int i = start; i < relevant.Count && budget > 120; i++)
+            {
+                ChatMessage msg = relevant[i];
+                string role = msg.FromUser ? "用户" : (string.IsNullOrWhiteSpace(msg.Speaker) ? PaneView.PaneTitle(pane) : msg.Speaker);
+                string body = msg.Text.Trim();
+                int maxEach = msg.FromUser ? 600 : 900;
+                if (body.Length > maxEach) body = body.Substring(0, maxEach) + "…(已截断)";
+                if (body.Length > budget) body = body.Substring(0, budget) + "…";
+                sb.AppendLine("- " + role + "：" + body);
+                budget -= body.Length;
+            }
+            return sb.ToString().Trim();
+        }
+
         private void HandleWorktreeButton(PaneView pane)
         {
             if (pane.Data.HasWorktree)
@@ -232,14 +261,9 @@ namespace CollaborationChatPreview
                 OpenWorktreeDiff(pane);
                 return;
             }
-            if (liveTurns.ContainsKey(pane.PaneId) || connectionRun != null)
+            if (liveTurns.ContainsKey(pane.PaneId) || pendingAgentSettings.ContainsKey(pane.PaneId) || connectionRun != null)
             {
                 SetStatus("请在该窗格空闲时创建 Git Worktree。");
-                return;
-            }
-            if (!string.IsNullOrEmpty(pane.Data.SessionId))
-            {
-                SetStatus("此窗格已绑定原生会话；请新开一个并发窗格再为其启用独立 Git Worktree。");
                 return;
             }
             string baseDir = EffectiveDirectoryForPane(pane.Data);
@@ -248,10 +272,16 @@ namespace CollaborationChatPreview
                 SetStatus("请先在顶部「项目 ▾」或窗格目录里选择一个 Git 仓库目录，再启用 Worktree 隔离。");
                 return;
             }
+            bool hadSession = !string.IsNullOrEmpty(pane.Data.SessionId);
+            string body = hadSession
+                ? "将在仓库同级的 .baton-worktrees 目录切出独立分支，彻底避免多个并发 Agent 修改同一文件时发生冲突。\n\n"
+                    + "检测到此窗格已绑定原生会话：切入隔离目录后会自动在新目录建立新会话，完整保留当前聊天记录，并在下一轮消息自动附带近期对话上下文摘要无缝衔接。"
+                    + (pane.Data.IsMain ? "\n提示：若主控仅负责指挥与审阅，也可以留在主仓库，只对副窗格启用隔离。" : "")
+                : "将在仓库同级的 .baton-worktrees 目录切出独立分支，彻底避免多个并发 Agent 修改同一个文件时发生冲突。";
             if (!SurfaceDialog.Confirm(this, "为 " + pane.Name + " 创建独立 Git Worktree？",
-                "将在仓库同级的 .baton-worktrees 目录切出独立分支，彻底避免多个并发 Agent 修改同一个文件时发生冲突。",
+                body,
                 "基准仓库：" + baseDir + (pane.Data.UseSsh ? " (SSH/WSL)" : " (本机 Windows)"),
-                "创建隔离分支", "取消")) return;
+                hadSession ? "创建并切换会话" : "创建隔离分支", "取消")) return;
 
             SetStatus("正在为 " + pane.Name + " 创建 Git Worktree…");
             SendWorktreeRequest(pane, "create", baseDir, null, null, (ok, payload) =>
@@ -264,11 +294,23 @@ namespace CollaborationChatPreview
                 pane.Data.WorktreeBaseDir = Read(payload, "baseDir") ?? baseDir;
                 pane.Data.WorktreePath = Read(payload, "worktreePath");
                 pane.Data.WorktreeBranch = Read(payload, "branch");
+                if (!string.IsNullOrEmpty(pane.Data.SessionId))
+                {
+                    pane.Data.PendingContextHandoff = BuildWorktreeContextHandoff(
+                        pane.Data,
+                        "已从原仓库切入独立 Git Worktree 隔离目录。",
+                        pane.Data.WorktreePath,
+                        pane.Data.WorktreeBranch);
+                    pane.Data.SessionId = null;
+                    Append(pane, "已切入独立 Git Worktree 分支 " + pane.Data.WorktreeBranch + "（目录：" + pane.Data.WorktreePath + "）。下一次发送消息时将自动在新目录建立会话并附带近期对话上下文摘要。", "协作工具", false);
+                }
                 connectionResults.Remove(pane.PaneId);
                 RefreshAllRuntimeCaptions();
+                UpdateActivity(pane.PaneId);
                 RememberWorkspace();
                 SyncVisibleAgents();
                 SetStatus("已为 " + pane.Name + " 创建隔离 Worktree 分支：" + pane.Data.WorktreeBranch);
+                ScheduleAutoConnect(new[] { pane.PaneId });
             });
         }
 
@@ -283,14 +325,28 @@ namespace CollaborationChatPreview
                 (action, callback) => SendWorktreeRequest(pane, action, pane.Data.WorktreeBaseDir, pane.Data.WorktreePath, pane.Data.WorktreeBranch, callback),
                 () =>
                 {
+                    string removedBranch = pane.Data.WorktreeBranch;
+                    string restoredDir = pane.Data.WorktreeBaseDir ?? EffectiveDirectoryForPane(pane.Data);
                     pane.Data.WorktreePath = null;
                     pane.Data.WorktreeBranch = null;
                     pane.Data.WorktreeBaseDir = null;
+                    if (!string.IsNullOrEmpty(pane.Data.SessionId))
+                    {
+                        pane.Data.PendingContextHandoff = BuildWorktreeContextHandoff(
+                            pane.Data,
+                            "独立 Git Worktree（" + (removedBranch ?? "") + "）已清理，已切回主工作区。",
+                            restoredDir,
+                            null);
+                        pane.Data.SessionId = null;
+                        Append(pane, "已清理 Worktree 分支 " + (removedBranch ?? "") + " 并切回主工作区，下一次对话将自动在新会话中延续近期上下文。", "协作工具", false);
+                    }
                     connectionResults.Remove(pane.PaneId);
                     RefreshAllRuntimeCaptions();
+                    UpdateActivity(pane.PaneId);
                     RememberWorkspace();
                     SyncVisibleAgents();
                     SetStatus("已清理 " + pane.Name + " 的 Worktree 分支。");
+                    ScheduleAutoConnect(new[] { pane.PaneId });
                 });
             dialog.Show();
         }
@@ -1021,6 +1077,7 @@ namespace CollaborationChatPreview
             SshConfig ssh = EffectiveSsh();
             var prefs = new Dictionary<string, Dictionary<string, string>>();
             var sessionIds = new Dictionary<string, string>();
+            var contextHandoffs = new Dictionary<string, string>();
             var missingBindings = new List<string>();
             var panesPayload = new List<object>();
 
@@ -1031,8 +1088,11 @@ namespace CollaborationChatPreview
                 copy.TryGetValue("approval", out savedApproval);
                 copy["approval"] = PaneView.NormalizeApprovalMode(savedApproval);
                 prefs[item.Id] = copy;
+                if (!string.IsNullOrWhiteSpace(item.PendingContextHandoff))
+                    contextHandoffs[item.Id] = item.PendingContextHandoff;
                 if (!string.IsNullOrEmpty(item.SessionId)) sessionIds[item.Id] = item.SessionId;
-                else if (item.Messages.Any(m => !m.FromUser && (m.Speaker == PaneView.PaneTitle(item) || m.Speaker == PaneView.PaneTitle(item) + " · 进展")))
+                else if (string.IsNullOrWhiteSpace(item.PendingContextHandoff) &&
+                    item.Messages.Any(m => !m.FromUser && (m.Speaker == PaneView.PaneTitle(item) || m.Speaker == PaneView.PaneTitle(item) + " · 进展")))
                     missingBindings.Add(item.Id);
 
                 panesPayload.Add(new
@@ -1086,6 +1146,7 @@ namespace CollaborationChatPreview
                 rosterNotice = workspace.RosterNotice,
                 confirmBinding = true,
                 missingBindings = missingBindings.ToArray(),
+                contextHandoffs,
                 preferences = prefs,
                 sessionIds
             };
@@ -1343,6 +1404,8 @@ namespace CollaborationChatPreview
             {
                 bool success = ReadFlag(packet, "ok");
                 bool cancelled = ReadFlag(packet, "cancelled");
+                if (success && ReadFlag(packet, "handoffConsumed"))
+                    pane.Data.PendingContextHandoff = null;
                 liveTurns.Remove(paneId);
                 UpdateConnectButton();
                 pane.FinishStream(text, success, Read(packet, "progress"));

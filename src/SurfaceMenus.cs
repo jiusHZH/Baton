@@ -34,6 +34,12 @@ namespace CollaborationChatPreview
                 object value = anchor.TryFindResource(brush);
                 if (value != null) menu.Resources[brush] = value;
             }
+            var textBrush = anchor.TryFindResource("TextBrush") as Brush;
+            if (textBrush != null) menu.Foreground = textBrush;
+            var menuBrush = anchor.TryFindResource("MenuBrush") as Brush;
+            if (menuBrush != null) menu.Background = menuBrush;
+            var lineBrush = anchor.TryFindResource("MenuLineBrush") as Brush;
+            if (lineBrush != null) menu.BorderBrush = lineBrush;
         }
 
         public static FrameworkElement Heading(string title, string detail = null)

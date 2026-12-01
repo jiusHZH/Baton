@@ -242,6 +242,7 @@ namespace CollaborationChatPreview
         [DataMember(EmitDefaultValue = false)] public string WorktreePath;
         [DataMember(EmitDefaultValue = false)] public string WorktreeBranch;
         [DataMember(EmitDefaultValue = false)] public string WorktreeBaseDir;
+        [DataMember(EmitDefaultValue = false)] public string PendingContextHandoff;
         [DataMember(EmitDefaultValue = false)] public string SessionId;
         [DataMember(EmitDefaultValue = false)] public Dictionary<string, string> Preferences;
         [DataMember(EmitDefaultValue = false)] public string SettingsCaption;
