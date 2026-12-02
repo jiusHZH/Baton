@@ -16,7 +16,7 @@ namespace CollaborationChatPreview
     {
         private static readonly string[] Palette = {
             "MenuBrush", "MenuLineBrush", "MenuHoverBrush", "TextBrush", "MutedBrush", "TransferBrush", "ScrollThumbBrush",
-            "InputBrush", "CompleteBrush", "AttentionBrush"
+            "InputBrush", "CompleteBrush", "AttentionBrush", "ErrorBrush", "AccentBrush", "ActivePillBgBrush", "ActivePillBorderBrush"
         };
         private static readonly Dictionary<AgentKind, Task<ImageSource>> IconSources = new Dictionary<AgentKind, Task<ImageSource>>();
 
@@ -79,6 +79,16 @@ namespace CollaborationChatPreview
             var label = Text(text, "MutedBrush", 11, true);
             label.Margin = new Thickness(9, 6, 9, 3);
             label.IsHitTestVisible = false;
+            return label;
+        }
+
+        public static UIElement SectionMenuItem(string text)
+        {
+            var label = Text(text, "MutedBrush", 10.8, true);
+            label.Margin = new Thickness(9, 6, 9, 3);
+            label.Opacity = 0.85;
+            label.IsHitTestVisible = false;
+            label.Focusable = false;
             return label;
         }
 

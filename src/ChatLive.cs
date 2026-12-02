@@ -89,7 +89,10 @@ namespace CollaborationChatPreview
         {
             if (policyButton == null) return;
             OrchestratorPolicy policy = EffectivePolicy();
-            policyButton.Content = UiIcons.Label("sliders", policy.AutoSpawnEnabled ? "兵种策略 · 自动" : "兵种策略 · 手动", 13,
+            string label = compactTopBar
+                ? (policy.AutoSpawnEnabled ? "策略 · 自动" : "策略 · 手动")
+                : (policy.AutoSpawnEnabled ? "兵种策略 · 自动" : "兵种策略 · 手动");
+            policyButton.Content = UiIcons.Label("sliders", label, 13,
                 policy.AutoSpawnEnabled ? "TransferBrush" : null);
             var lines = new List<string>
             {
@@ -586,7 +589,7 @@ namespace CollaborationChatPreview
                 if (candidates.Count > 0)
                 {
                     menu.Items.Add(new Separator());
-                    menu.Items.Add(new MenuItem { Header = "快速切换常用项目（自动发现）", IsEnabled = false });
+                    menu.Items.Add(SurfaceMenus.SectionMenuItem("快速切换常用项目（自动发现）"));
                     foreach (KnownProject proj in candidates)
                     {
                         KnownProject target = proj;
@@ -599,7 +602,7 @@ namespace CollaborationChatPreview
                 if (discoveredHosts.Count > 0)
                 {
                     menu.Items.Add(new Separator());
-                    menu.Items.Add(new MenuItem { Header = "自动识别的 ~/.ssh/config 主机", IsEnabled = false });
+                    menu.Items.Add(SurfaceMenus.SectionMenuItem("自动识别的 ~/.ssh/config 主机"));
                     foreach (DiscoveredSshHost host in discoveredHosts.Take(6))
                     {
                         DiscoveredSshHost targetHost = host;
@@ -724,6 +727,7 @@ namespace CollaborationChatPreview
         {
             status.Text = text;
             status.ToolTip = text;
+            UpdateGlobalStatusIndicator();
         }
 
         private void RestoreConnections()
@@ -1066,7 +1070,7 @@ namespace CollaborationChatPreview
             if (recent.Count > 0)
             {
                 menu.Items.Add(new Separator());
-                menu.Items.Add(new MenuItem { Header = "常用项目（自动从历史与 Codex 发现）", IsEnabled = false });
+                menu.Items.Add(SurfaceMenus.SectionMenuItem("常用项目（自动从历史与 Codex 发现）"));
                 foreach (KnownProject proj in recent)
                 {
                     KnownProject target = proj;
@@ -1743,7 +1747,7 @@ namespace CollaborationChatPreview
                 }
                 SetStatus(liveTurns.Count != 0
                     ? (activeAsyncJobsCount > 0 && !liveTurns.ContainsKey(MainPane.Id)
-                        ? "💤 主控零额度休眠中 · 等待 " + activeAsyncJobsCount + " 个后台副 Agent 完工后自动唤醒"
+                        ? "主控零额度休眠中 · 等待 " + activeAsyncJobsCount + " 个后台副 Agent 完工后自动唤醒"
                         : "Agent 正在并发处理请求")
                     : pendingFollowups.Count != 0 ? "追加消息等待续发" : success ? "回复已完成" : text);
                 Persist();

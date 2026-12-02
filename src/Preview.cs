@@ -68,10 +68,17 @@ namespace CollaborationChatPreview
         private readonly Grid view;
         private readonly Grid stageHost;
         private readonly TextBlock status;
+        private readonly System.Windows.Shapes.Ellipse globalStatusDot;
         private readonly TextBlock paneCount;
+        private readonly Button historyButton;
+        private readonly Button newButton;
+        private readonly Button conversationTitleButton;
+        private readonly TextBlock conversationTitleText;
         private readonly Button themeButton;
         private readonly Button addButton;
-        private readonly Button layoutModeButton;
+        private readonly Border layoutSegmented;
+        private readonly Button splitModeButton;
+        private readonly Button canvasModeButton;
         private readonly StackPanel historyList;
         private readonly Grid historyLayer;
         private readonly Grid transitionOverlay;
@@ -79,6 +86,8 @@ namespace CollaborationChatPreview
         private readonly TextBlock transitionLabel;
         private readonly StackPanel toastHost;
         private int transitionToken;
+        private bool compactTopBar;
+        private bool globalDotPulsing;
         private NodeCanvasWorkspace nodeCanvas;
         private bool showArchivedHistory;
         private readonly Dictionary<ChatPane, PaneView> views = new Dictionary<ChatPane, PaneView>();
@@ -115,10 +124,17 @@ namespace CollaborationChatPreview
 
             stageHost = Element<Grid>("StageHost");
             status = Element<TextBlock>("Status");
+            globalStatusDot = Element<System.Windows.Shapes.Ellipse>("GlobalStatusDot");
             paneCount = Element<TextBlock>("PaneCount");
+            historyButton = Element<Button>("HistoryButton");
+            newButton = Element<Button>("NewButton");
+            conversationTitleButton = Element<Button>("ConversationTitleButton");
+            conversationTitleText = Element<TextBlock>("ConversationTitleText");
             themeButton = Element<Button>("ThemeButton");
             addButton = Element<Button>("AddAgentButton");
-            layoutModeButton = Element<Button>("LayoutModeButton");
+            layoutSegmented = Element<Border>("LayoutSegmented");
+            splitModeButton = Element<Button>("SplitModeButton");
+            canvasModeButton = Element<Button>("CanvasModeButton");
             historyList = Element<StackPanel>("HistoryList");
             historyLayer = Element<Grid>("HistoryLayer");
             transitionOverlay = Element<Grid>("TransitionOverlay");
@@ -128,38 +144,36 @@ namespace CollaborationChatPreview
             transitionLabel = Element<TextBlock>("TransitionLabel");
             toastHost = Element<StackPanel>("ToastHost");
 
-            var historyBtn = Element<Button>("HistoryButton");
-            historyBtn.Content = UiIcons.Label("history", "历史", 13.5);
-            historyBtn.Click += (sender, args) => ShowHistory();
-
-            var newBtn = Element<Button>("NewButton");
-            newBtn.Content = UiIcons.Label("plus", "新对话", 13.5);
-            newBtn.Click += (sender, args) => OpenWorkspace(null);
+            historyButton.Click += (sender, args) => ShowHistory();
+            newButton.Click += (sender, args) => OpenWorkspace(null);
+            conversationTitleButton.Click += (sender, args) => RenameHistory(workspace);
 
             var closeHistoryBtn = Element<Button>("CloseHistoryButton");
             closeHistoryBtn.Content = UiIcons.Icon("close", 13.5, "MutedBrush", 1.9);
             closeHistoryBtn.Click += (sender, args) => CloseHistory();
 
-            addButton.Content = UiIcons.Label("plus", "添加窗格", 13.5);
-            Element<Button>("RefreshQuotaButton").Content = UiIcons.Label("refresh", "刷新", 13);
-            Element<Button>("AgentInventoryButton").Content = UiIcons.Label("gear", "安装检测", 12.5);
-            Element<Button>("LaunchAgentButton").Content = UiIcons.Label("external", "一键打开", 12.5);
+            addButton.Content = UiIcons.Label("plus", "添加窗格", 13);
+            Element<Button>("AgentInventoryButton").Content = UiIcons.Label("gear", "安装检测", 12);
+            Element<Button>("LaunchAgentButton").Content = UiIcons.Label("external", "一键打开", 12);
 
             Element<Button>("RecentHistoryButton").Click += (sender, args) => { showArchivedHistory = false; RenderHistory(); };
             Element<Button>("ArchivedHistoryButton").Click += (sender, args) => { showArchivedHistory = true; RenderHistory(); };
             Element<Border>("HistoryBackdrop").MouseLeftButtonDown += (sender, args) => CloseHistory();
             themeButton.Click += (sender, args) => ShowThemeMenu();
             addButton.Click += (sender, args) => ShowAddMenu();
-            layoutModeButton.Click += (sender, args) => ToggleLayoutMode();
+            splitModeButton.Click += (sender, args) => { if (IsCanvasMode()) SetLayoutMode("split"); };
+            canvasModeButton.Click += (sender, args) => { if (!IsCanvasMode()) SetLayoutMode("canvas"); };
+            SizeChanged += (sender, args) => UpdateTopBarDensity(args.NewSize.Width);
             PreviewKeyDown += HandleWindowKey;
             PreviewKeyUp += HandleWindowKeyUp;
             SourceInitialized += (sender, args) => SetCaptionTheme();
             SystemEvents.UserPreferenceChanged += FollowSystemTheme;
             Closed += (sender, args) => SystemEvents.UserPreferenceChanged -= FollowSystemTheme;
-            Loaded += (sender, args) => { RenderLayout(); FocusActivePane(); };
+            Loaded += (sender, args) => { UpdateTopBarDensity(ActualWidth); RenderLayout(); FocusActivePane(); };
 
             InitializeLive();
             InitializeLaunchers();
+            UpdateTopBarDensity(Width);
             ApplyTheme();
             var initial = state.ActiveConversationId == null
                 ? state.Conversations.Where(item => !item.ArchivedAt.HasValue).OrderByDescending(item => item.UpdatedAt).FirstOrDefault()
@@ -286,10 +300,11 @@ namespace CollaborationChatPreview
             addButton.ToolTip = visiblePanes.Count >= PaneLimit
                 ? string.Format("当前工作区最多打开 {0} 个窗格。合并或清理 Worktree 后，仍需关闭一个窗格以腾出位置。", PaneLimit)
                 : "添加新的辅助窗格（支持同种 Harness 并发多开）";
-            layoutModeButton.Visibility = mainSelected ? Visibility.Visible : Visibility.Collapsed;
+            layoutSegmented.Visibility = mainSelected ? Visibility.Visible : Visibility.Collapsed;
             UpdateLayoutModeButton();
+            UpdateConversationTitle();
             paneCount.Visibility = mainSelected ? Visibility.Visible : Visibility.Collapsed;
-            paneCount.Text = visiblePanes.Count(pane => pane.Agent != AgentKind.None) + " / " + PaneLimit + " 个并发窗格";
+            paneCount.Text = visiblePanes.Count(pane => pane.Agent != AgentKind.None) + " / " + PaneLimit + " 窗格";
             foreach (ChatPane pane in visiblePanes)
                 if (pane.Agent != AgentKind.None) UpdateActivity(pane.Id);
             RefreshAllRuntimeCaptions();
@@ -298,6 +313,7 @@ namespace CollaborationChatPreview
             UpdateConnectButton();
             UpdateSshButton();
             UpdateProjectButton();
+            UpdateGlobalStatusIndicator();
         }
 
         private bool IsCanvasMode()
@@ -409,10 +425,84 @@ namespace CollaborationChatPreview
         private void UpdateLayoutModeButton()
         {
             bool canvas = IsCanvasMode();
-            layoutModeButton.Content = UiIcons.Label(canvas ? "canvas" : "split", canvas ? "节点画布" : "主副分屏", 14, "TransferBrush");
-            layoutModeButton.ToolTip = canvas
-                ? "当前：节点画布（点击切回主副分屏）"
-                : "当前：主副分屏（点击切换为可缩放节点画布）";
+            splitModeButton.Tag = canvas ? null : "active";
+            canvasModeButton.Tag = canvas ? "active" : null;
+            splitModeButton.Content = UiIcons.Label("split", compactTopBar ? "" : "分屏", 13, canvas ? "MutedBrush" : "TransferBrush");
+            canvasModeButton.Content = UiIcons.Label("canvas", compactTopBar ? "" : "画布", 13, canvas ? "TransferBrush" : "MutedBrush");
+        }
+
+        private void UpdateConversationTitle()
+        {
+            if (conversationTitleButton == null || conversationTitleText == null || workspace == null) return;
+            double effectiveWidth = ActualWidth > 0 ? ActualWidth : Width;
+            bool show = MainPane.Agent != AgentKind.None && effectiveWidth >= 860;
+            conversationTitleButton.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+            string title = string.IsNullOrWhiteSpace(workspace.Title) ? "新对话" : workspace.Title;
+            conversationTitleText.Text = title;
+            conversationTitleButton.ToolTip = title + "\n点击重命名当前对话";
+        }
+
+        private void UpdateTopBarDensity(double windowWidth)
+        {
+            bool nextCompact = windowWidth > 0 && windowWidth < 1120;
+            compactTopBar = nextCompact;
+            historyButton.Content = nextCompact ? UiIcons.Icon("history", 14) : UiIcons.Label("history", "历史", 13.5);
+            newButton.Content = nextCompact ? UiIcons.Icon("plus", 14) : UiIcons.Label("plus", "新对话", 13.5);
+            var refreshBtn = Element<Button>("RefreshQuotaButton");
+            if (refreshBtn != null)
+                refreshBtn.Content = nextCompact ? UiIcons.Icon("refresh", 13.5) : UiIcons.Label("refresh", "刷新", 13);
+            addButton.Content = UiIcons.Label("plus", nextCompact ? "添加" : "添加窗格", 13);
+            if (conversationTitleButton != null)
+            {
+                conversationTitleButton.MaxWidth = windowWidth < 1020 ? 130 : 210;
+                UpdateConversationTitle();
+            }
+            UpdateThemeButtonVisual();
+            UpdateLayoutModeButton();
+            UpdatePolicyButton();
+        }
+
+        private void UpdateThemeButtonVisual()
+        {
+            if (themeButton == null || state == null) return;
+            string themeIcon = state.Theme == ThemeChoice.System ? "monitor" : state.Theme == ThemeChoice.Light ? "sun" : "moon";
+            string themeName = state.Theme == ThemeChoice.System ? "系统" : state.Theme == ThemeChoice.Light ? "浅色" : "深色";
+            themeButton.Content = compactTopBar
+                ? UiIcons.Icon(themeIcon, 14)
+                : UiIcons.Label(themeIcon, themeName, 13, null, true);
+            themeButton.ToolTip = "外观主题：" + themeName + "（点击切换）";
+        }
+
+        private void UpdateGlobalStatusIndicator(bool isError = false)
+        {
+            if (globalStatusDot == null) return;
+            bool running = liveTurns.Count > 0 || pendingConnections.Count > 0 || connectionRun != null;
+            bool sleeping = !running && activeAsyncJobsCount > 0;
+            string brushKey = isError ? "ErrorBrush"
+                : running ? "TransferBrush"
+                : sleeping ? "AttentionBrush"
+                : "CompleteBrush";
+            globalStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, brushKey);
+            bool shouldPulse = running || sleeping;
+            if (shouldPulse != globalDotPulsing)
+            {
+                globalDotPulsing = shouldPulse;
+                if (shouldPulse)
+                {
+                    var pulse = new DoubleAnimation(1.0, 0.25, new Duration(TimeSpan.FromMilliseconds(900)))
+                    {
+                        AutoReverse = true,
+                        RepeatBehavior = RepeatBehavior.Forever
+                    };
+                    Timeline.SetDesiredFrameRate(pulse, 24);
+                    globalStatusDot.BeginAnimation(UIElement.OpacityProperty, pulse);
+                }
+                else
+                {
+                    globalStatusDot.BeginAnimation(UIElement.OpacityProperty, null);
+                    globalStatusDot.Opacity = 1.0;
+                }
+            }
         }
 
         private void ToggleExpandPane(PaneView pane)
@@ -507,7 +597,7 @@ namespace CollaborationChatPreview
             if (closed.Count > 0)
             {
                 menu.Items.Add(new Separator());
-                menu.Items.Add(new MenuItem { Header = "恢复已关闭的窗格", IsEnabled = false });
+                menu.Items.Add(SurfaceMenus.SectionMenuItem("恢复已关闭的窗格"));
                 foreach (ChatPane hidden in closed)
                 {
                     ChatPane restoreTarget = hidden;
@@ -652,6 +742,7 @@ namespace CollaborationChatPreview
                 string text = pane.Data.Messages.First(message => message.FromUser).Text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[0];
                 var title = new StringInfo(text.Trim());
                 workspace.Title = title.LengthInTextElements > 28 ? title.SubstringByTextElements(0, 28) + "…" : title.String;
+                UpdateConversationTitle();
             }
             RememberWorkspace();
         }
@@ -738,7 +829,8 @@ namespace CollaborationChatPreview
             string previous = item.Title;
             item.Title = renamed.Trim();
             if (!Persist()) item.Title = previous;
-            else SetStatus("历史记录已重命名为：" + item.Title);
+            else SetStatus("对话已重命名为：" + item.Title);
+            if (item == workspace) UpdateConversationTitle();
             RenderHistory();
         }
 
@@ -806,18 +898,35 @@ namespace CollaborationChatPreview
                 : level == "success" ? "check"
                 : "info";
 
+            var slide = new TranslateTransform(24, 0);
             var card = new Border
             {
                 CornerRadius = new CornerRadius(10),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(11, 8, 8, 8),
+                Padding = new Thickness(0),
                 Margin = new Thickness(0, 0, 0, 8),
-                Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 14, ShadowDepth = 3, Opacity = 0.25, Color = Colors.Black }
+                ClipToBounds = true,
+                Opacity = 0,
+                RenderTransform = slide,
+                Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 18, ShadowDepth = 4, Opacity = 0.28, Color = Colors.Black }
             };
             card.SetResourceReference(Border.BackgroundProperty, "MenuBrush");
-            card.SetResourceReference(Border.BorderBrushProperty, accent);
+            card.SetResourceReference(Border.BorderBrushProperty, "MenuLineBrush");
 
-            var row = new DockPanel { LastChildFill = true };
+            var outer = new DockPanel { LastChildFill = true };
+            var bar = new Border { Width = 3.5 };
+            bar.SetResourceReference(Border.BackgroundProperty, accent);
+            DockPanel.SetDock(bar, Dock.Left);
+            outer.Children.Add(bar);
+
+            var row = new DockPanel { LastChildFill = true, Margin = new Thickness(11, 9, 8, 9) };
+            Action dismiss = () =>
+            {
+                if (!toastHost.Children.Contains(card)) return;
+                var fadeOut = new DoubleAnimation(card.Opacity, 0.0, new Duration(TimeSpan.FromMilliseconds(150)));
+                fadeOut.Completed += (s2, e2) => { if (toastHost.Children.Contains(card)) toastHost.Children.Remove(card); };
+                card.BeginAnimation(UIElement.OpacityProperty, fadeOut);
+            };
             var closeBtn = new Button
             {
                 Content = UiIcons.Icon("close", 11.5, "MutedBrush", 1.9),
@@ -828,7 +937,7 @@ namespace CollaborationChatPreview
                 Margin = new Thickness(6, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Top
             };
-            closeBtn.Click += (s, e) => toastHost.Children.Remove(card);
+            closeBtn.Click += (s, e) => dismiss();
             DockPanel.SetDock(closeBtn, Dock.Right);
             row.Children.Add(closeBtn);
 
@@ -847,14 +956,19 @@ namespace CollaborationChatPreview
             };
             textBlock.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
             row.Children.Add(textBlock);
-            card.Child = row;
+            outer.Children.Add(row);
+            card.Child = outer;
             toastHost.Children.Add(card);
+
+            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+            slide.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(24, 0, new Duration(TimeSpan.FromMilliseconds(190))) { EasingFunction = ease });
+            card.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, new Duration(TimeSpan.FromMilliseconds(180))) { EasingFunction = ease });
 
             var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(level == "error" ? 6500 : 4200) };
             timer.Tick += (s, e) =>
             {
                 timer.Stop();
-                if (toastHost.Children.Contains(card)) toastHost.Children.Remove(card);
+                dismiss();
             };
             timer.Start();
         }
@@ -914,28 +1028,37 @@ namespace CollaborationChatPreview
         {
             object windowsLightMode = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1);
             darkTheme = state.Theme == ThemeChoice.Dark || (state.Theme == ThemeChoice.System && 0.Equals(windowsLightMode));
-            // Modern Slate / Linear-inspired palette (Light vs Dark)
-            SetBrush("StageBrush", "#F1F5F9", "#0B0E14");
-            SetBrush("PanelBrush", "#FFFFFF", "#121620");
-            SetBrush("SubHeaderBrush", "#F8FAFC", "#151A26");
-            SetBrush("ChipBrush", "#EEF2F7", "#1C2333");
-            SetBrush("LineBrush", "#E2E8F0", "#252D3F");
+            // Refined Linear / Cursor-inspired palette (Cloud Light vs Obsidian Dark)
+            SetBrush("StageBrush", "#F3F5F9", "#090C11");
+            SetBrush("PanelBrush", "#FFFFFF", "#10141D");
+            SetBrush("SubHeaderBrush", "#F9FAFC", "#131824");
+            SetBrush("ChipBrush", "#EFF2F7", "#181F2E");
+            SetBrush("SegmentTrackBrush", "#EDF1F7", "#0D111A");
+            SetBrush("LineBrush", "#E4E9F1", "#222B3C");
+            SetBrush("SubtleLineBrush", "#EDF1F7", "#1B2230");
             SetBrush("MainOutlineBrush", "#60A5FA", "#3B6FD8");
-            SetBrush("MainHeaderBrush", "#F8FAFF", "#161D2C");
-            SetBrush("TextBrush", "#0F172A", "#EDF2F7");
-            SetBrush("MutedBrush", "#64748B", "#94A3B8");
-            SetBrush("HoverBrush", "#E2E8F0", "#222B3E");
-            SetBrush("InputBrush", "#F8FAFC", "#181E2B");
-            SetBrush("BubbleBrush", "#E0ECFF", "#1E2E4D");
-            SetBrush("FinalReplyBrush", "#ECFDF5", "#102820");
-            SetBrush("FinalReplyBorderBrush", "#34D399", "#2D7A5E");
-            SetBrush("FinalReplyTextBrush", "#064E3B", "#ECFDF5");
-            SetBrush("FinalReplyButtonBrush", "#D1FAE5", "#1C4538");
+            SetBrush("MainHeaderBrush", "#FAFBFD", "#131926");
+            SetBrush("TextBrush", "#0F172A", "#ECF1F8");
+            SetBrush("MutedBrush", "#64748B", "#8D9DB5");
+            SetBrush("HoverBrush", "#E7ECF3", "#1F283A");
+            SetBrush("InputBrush", "#F8FAFC", "#141A26");
+            SetBrush("BubbleBrush", "#E4EEFF", "#1B2C49");
+            SetBrush("FinalReplyBrush", "#F0FDF7", "#0F241D");
+            SetBrush("FinalReplyBorderBrush", "#10B981", "#22916C");
+            SetBrush("FinalReplyTextBrush", "#064E3B", "#E6FBF2");
+            SetBrush("FinalReplyButtonBrush", "#DCFCE7", "#183C30");
+            SetBrush("EventBgBrush", "#F4F6FA", "#141A26");
+            SetBrush("EventBorderBrush", "#E2E8F0", "#222B3D");
+            SetBrush("ProgressBgBrush", "#F8FAFC", "#121722");
+            SetBrush("ProgressBorderBrush", "#CBD5E1", "#28334A");
+            SetBrush("CodeHeaderBrush", "#E8EDF5", "#161D2B");
+            SetBrush("ActivePillBgBrush", "#EBF3FF", "#162642");
+            SetBrush("ActivePillBorderBrush", "#93C5FD", "#2E5699");
             SetBrush("AccentBrush", "#2563EB", "#3B82F6");
             SetBrush("AccentHoverBrush", "#1D4ED8", "#2563EB");
-            SetBrush("AccentSubtleBrush", "#EFF6FF", "#172542");
+            SetBrush("AccentSubtleBrush", "#EFF6FF", "#162440");
             SetBrush("HintBrush", "#182563EB", "#303B82F6");
-            SetBrush("ScrimBrush", "#440F172A", "#9905070B");
+            SetBrush("ScrimBrush", "#440F172A", "#A804060A");
             SetBrush("CompleteBrush", "#059669", "#34D399");
             SetBrush("TransferBrush", "#2563EB", "#60A5FA");
             SetBrush("AttentionBrush", "#D97706", "#FBBF24");
@@ -943,23 +1066,21 @@ namespace CollaborationChatPreview
             SetBrush("DangerBgBrush", "#FEF2F2", "#2A1519");
             SetBrush("DangerBorderBrush", "#FCA5A5", "#692730");
             SetBrush("DiffAddTextBrush", "#166534", "#4ADE80");
-            SetBrush("DiffAddBgBrush", "#DCFCE7", "#2222C55E");
+            SetBrush("DiffAddBgBrush", "#DCFCE7", "#2022C55E");
             SetBrush("DiffDelTextBrush", "#991B1B", "#F87171");
-            SetBrush("DiffDelBgBrush", "#FEE2E2", "#22EF4444");
+            SetBrush("DiffDelBgBrush", "#FEE2E2", "#20EF4444");
             SetBrush("DiffHunkBrush", "#1D4ED8", "#60A5FA");
-            SetBrush("GridDotBrush", "#CBD5E1", "#253047");
+            SetBrush("GridDotBrush", "#CBD5E1", "#222C40");
             SetBrush("ScrollThumbBrush", "#CBD5E1", "#334155");
             SetBrush("MarkdownLinkBrush", "#2563EB", "#60A5FA");
-            SetBrush("MarkdownCodeBrush", "#F1F5F9", "#0D1119");
-            SetBrush("MarkdownHeaderBrush", "#E2E8F0", "#1E2636");
-            SetBrush("MarkdownRuleBrush", "#CBD5E1", "#334155");
+            SetBrush("MarkdownCodeBrush", "#F4F7FB", "#0C1018");
+            SetBrush("MarkdownHeaderBrush", "#EAF0F7", "#1A2232");
+            SetBrush("MarkdownRuleBrush", "#CBD5E1", "#2D384F");
             SetBrush("SelectionBrush", "#BFDBFE", "#2B4C7E");
-            SetBrush("MenuBrush", "#FFFFFF", "#171C28");
-            SetBrush("MenuLineBrush", "#E2E8F0", "#2A3347");
-            SetBrush("MenuHoverBrush", "#EFF6FF", "#232D42");
-            string themeIcon = state.Theme == ThemeChoice.System ? "monitor" : state.Theme == ThemeChoice.Light ? "sun" : "moon";
-            string themeName = state.Theme == ThemeChoice.System ? "系统" : state.Theme == ThemeChoice.Light ? "浅色" : "深色";
-            themeButton.Content = UiIcons.Label(themeIcon, themeName, 13, null, true);
+            SetBrush("MenuBrush", "#FFFFFF", "#161C29");
+            SetBrush("MenuLineBrush", "#E2E8F0", "#293449");
+            SetBrush("MenuHoverBrush", "#EFF5FF", "#202A3F");
+            UpdateThemeButtonVisual();
             SetCaptionTheme();
             RefreshCanvasEdges();
         }
@@ -986,7 +1107,7 @@ namespace CollaborationChatPreview
             int enabled = darkTheme ? 1 : 0;
             if (DwmSetWindowAttribute(handle, 20, ref enabled, sizeof(int)) != 0)
                 DwmSetWindowAttribute(handle, 19, ref enabled, sizeof(int));
-            Color panelColor = darkTheme ? Color.FromRgb(0x12, 0x16, 0x20) : Color.FromRgb(0xFF, 0xFF, 0xFF);
+            Color panelColor = darkTheme ? Color.FromRgb(0x10, 0x14, 0x1D) : Color.FromRgb(0xFF, 0xFF, 0xFF);
             int colorRef = panelColor.R | (panelColor.G << 8) | (panelColor.B << 16);
             DwmSetWindowAttribute(handle, 35, ref colorRef, sizeof(int));
         }

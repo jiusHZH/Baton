@@ -67,7 +67,7 @@ namespace CollaborationChatPreview
             };
             foreach (System.Collections.DictionaryEntry entry in owner.Resources)
                 if (entry.Key is string && entry.Value is Brush) dialog.Resources[entry.Key] = entry.Value;
-            foreach (string name in new[] { "SurfaceMenu", "SurfaceMenuItem", "SurfaceSeparator", "QuietButton", "ChipButton", "InlineMetaButton", "AccentButton", "DangerButton", "EditorTextBox", "SurfaceCheckBox", "SurfaceSelectButton" })
+            foreach (string name in new[] { "SurfaceMenu", "SurfaceMenuItem", "SurfaceSeparator", "QuietButton", "ChipButton", "InlineMetaButton", "AccentButton", "DangerButton", "SegmentedButton", "ToggleChipButton", "EditorTextBox", "SurfaceCheckBox", "SurfaceSelectButton" })
             {
                 object style = styles.TryFindResource(name);
                 if (style != null) dialog.Resources[name] = style;

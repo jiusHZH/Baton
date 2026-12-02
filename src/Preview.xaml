@@ -460,32 +460,124 @@
                 </Setter.Value>
             </Setter>
         </Style>
+        <Style x:Key="SegmentedButton" TargetType="Button">
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderBrush" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="9,3" />
+            <Setter Property="MinHeight" Value="24" />
+            <Setter Property="FontSize" Value="11.5" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Surface" CornerRadius="6" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="Tag" Value="active">
+                                <Setter TargetName="Surface" Property="Background" Value="{DynamicResource PanelBrush}" />
+                                <Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+                                <Setter Property="FontWeight" Value="SemiBold" />
+                            </Trigger>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="IsMouseOver" Value="True" />
+                                    <Condition Property="Tag" Value="{x:Null}" />
+                                </MultiTrigger.Conditions>
+                                <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+                                <Setter TargetName="Surface" Property="Background" Value="{DynamicResource HoverBrush}" />
+                            </MultiTrigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Surface" Property="Opacity" Value="0.85" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.45" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="ToggleChipButton" TargetType="Button" BasedOn="{StaticResource QuietButton}">
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderBrush" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="7,3.5" />
+            <Setter Property="MinHeight" Value="26" />
+            <Setter Property="FontSize" Value="11.5" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Surface" CornerRadius="6.5" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="Tag" Value="active">
+                                <Setter TargetName="Surface" Property="Background" Value="{DynamicResource ActivePillBgBrush}" />
+                                <Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource ActivePillBorderBrush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource TransferBrush}" />
+                            </Trigger>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="IsMouseOver" Value="True" />
+                                    <Condition Property="Tag" Value="{x:Null}" />
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="Surface" Property="Background" Value="{DynamicResource HoverBrush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+                            </MultiTrigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Surface" Property="Opacity" Value="0.82" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
     </Grid.Resources>
 
     <Grid.RowDefinitions>
-        <RowDefinition Height="50" />
+        <RowDefinition Height="48" />
         <RowDefinition Height="*" />
-        <RowDefinition Height="32" />
+        <RowDefinition Height="30" />
     </Grid.RowDefinitions>
 
     <Border Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
         <DockPanel Margin="10,0" LastChildFill="False">
             <Button x:Name="HistoryButton" DockPanel.Dock="Left" Style="{StaticResource QuietButton}" Padding="8,5" ToolTip="打开历史记录 (Ctrl+H)" VerticalAlignment="Center" />
             <Button x:Name="NewButton" DockPanel.Dock="Left" Style="{StaticResource QuietButton}" Padding="8,5" ToolTip="开始新对话 (Ctrl+N)" VerticalAlignment="Center" Margin="2,0,0,0" />
-            <Border DockPanel.Dock="Left" Width="1" Height="18" Background="{DynamicResource LineBrush}" Margin="7,0" VerticalAlignment="Center" />
-            <Button x:Name="ProjectButton" DockPanel.Dock="Left" Style="{StaticResource ChipButton}" MinHeight="30" Padding="10,5" ToolTip="选择本机项目目录或自动发现的常用项目" VerticalAlignment="Center" />
-            <Button x:Name="SshButton" DockPanel.Dock="Left" Style="{StaticResource ChipButton}" MinHeight="30" Padding="10,5" Margin="5,0,0,0" ToolTip="配置 SSH / WSL 远程主机与项目路径" VerticalAlignment="Center" />
-            <Button x:Name="PolicyButton" DockPanel.Dock="Left" Style="{StaticResource ChipButton}" MinHeight="30" Padding="10,5" Margin="5,0,0,0" ToolTip="配置各兵种个性化说明、默认模型、推理强度与主 Agent 动态拉起规则" VerticalAlignment="Center" />
+            <Border DockPanel.Dock="Left" Width="1" Height="16" Background="{DynamicResource LineBrush}" Margin="6,0" VerticalAlignment="Center" />
+            <Button x:Name="ConversationTitleButton" DockPanel.Dock="Left" Style="{StaticResource QuietButton}" Padding="8,4" Margin="0,0,6,0"
+                    MaxWidth="210" MinHeight="28" VerticalAlignment="Center" ToolTip="点击重命名当前对话" Visibility="Collapsed">
+                <TextBlock x:Name="ConversationTitleText" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}"
+                           TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+            </Button>
+            <Button x:Name="ProjectButton" DockPanel.Dock="Left" Style="{StaticResource ChipButton}" MinHeight="28" Padding="9,4" ToolTip="选择本机项目目录或自动发现的常用项目" VerticalAlignment="Center" />
+            <Button x:Name="SshButton" DockPanel.Dock="Left" Style="{StaticResource ChipButton}" MinHeight="28" Padding="9,4" Margin="5,0,0,0" ToolTip="配置 SSH / WSL 远程主机与项目路径" VerticalAlignment="Center" />
+            <Button x:Name="PolicyButton" DockPanel.Dock="Left" Style="{StaticResource ChipButton}" MinHeight="28" Padding="9,4" Margin="5,0,0,0" ToolTip="配置各兵种个性化说明、默认模型、推理强度与主 Agent 动态拉起规则" VerticalAlignment="Center" />
 
-            <Button x:Name="ThemeButton" DockPanel.Dock="Right" Style="{StaticResource QuietButton}" Padding="8,5" AutomationProperties.Name="切换主题" VerticalAlignment="Center" />
-            <Button x:Name="AddAgentButton" DockPanel.Dock="Right" Style="{StaticResource AccentButton}" Padding="11,5" VerticalAlignment="Center"
+            <Button x:Name="ThemeButton" DockPanel.Dock="Right" Style="{StaticResource QuietButton}" Padding="7,5" AutomationProperties.Name="切换主题" VerticalAlignment="Center" />
+            <Button x:Name="AddAgentButton" DockPanel.Dock="Right" Style="{StaticResource AccentButton}" Padding="10,4.5" MinHeight="28" VerticalAlignment="Center"
                     Margin="0,0,5,0" ToolTip="添加新的辅助 Agent 窗格（支持同种 Harness 并发多开）" ToolTipService.ShowOnDisabled="True" />
-            <Button x:Name="LayoutModeButton" DockPanel.Dock="Right" Style="{StaticResource ChipButton}" MinHeight="30" Padding="10,4"
-                    Margin="0,0,5,0" ToolTip="一键切换工作区视图（主副分屏 / 节点画布）" VerticalAlignment="Center" />
-            <Button x:Name="RefreshQuotaButton" DockPanel.Dock="Right" Style="{StaticResource QuietButton}" Padding="8,5"
+            <Border x:Name="LayoutSegmented" DockPanel.Dock="Right" Visibility="Collapsed" VerticalAlignment="Center" Margin="0,0,6,0"
+                    Background="{DynamicResource SegmentTrackBrush}" BorderBrush="{DynamicResource LineBrush}" BorderThickness="1"
+                    CornerRadius="8" Padding="2">
+                <StackPanel Orientation="Horizontal">
+                    <Button x:Name="SplitModeButton" Style="{StaticResource SegmentedButton}" ToolTip="主副分屏布局（左侧主控，右侧副窗格）" />
+                    <Button x:Name="CanvasModeButton" Style="{StaticResource SegmentedButton}" Margin="2,0,0,0" ToolTip="可缩放节点画布（自由拖放、连线与小地图）" />
+                </StackPanel>
+            </Border>
+            <Button x:Name="RefreshQuotaButton" DockPanel.Dock="Right" Style="{StaticResource QuietButton}" Padding="7,5"
                     Margin="0,0,3,0" ToolTip="刷新全部窗格的模型、余额/额度与自动发现项目（不发消息）" ToolTipService.ShowOnDisabled="True" VerticalAlignment="Center" />
             <Button x:Name="ConnectButton" DockPanel.Dock="Right" Style="{StaticResource QuietButton}" Padding="8,5"
-                    Margin="0,0,3,0" ToolTipService.ShowOnDisabled="True" VerticalAlignment="Center" />
+                    Margin="0,0,2,0" ToolTipService.ShowOnDisabled="True" VerticalAlignment="Center" />
         </DockPanel>
     </Border>
 
@@ -511,16 +603,18 @@
     </Grid>
 
     <StackPanel x:Name="ToastHost" Grid.Row="1" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,12,16,0"
-                Panel.ZIndex="15" Width="340" IsHitTestVisible="True" />
+                Panel.ZIndex="15" Width="348" IsHitTestVisible="True" />
 
     <Border Grid.Row="2" Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0">
         <DockPanel LastChildFill="True" Margin="12,0">
             <TextBlock x:Name="PaneCount" DockPanel.Dock="Right" Foreground="{DynamicResource MutedBrush}" FontSize="11" VerticalAlignment="Center" />
             <Button x:Name="LaunchAgentButton" DockPanel.Dock="Right" Style="{StaticResource InlineMetaButton}"
-                    ToolTip="打开官方 Agent 客户端窗口，或修改启动路径" Margin="4,0,10,0" MinHeight="24" FontSize="11.5" Padding="8,2" VerticalAlignment="Center" />
+                    ToolTip="打开官方 Agent 客户端窗口，或修改启动路径" Margin="4,0,10,0" MinHeight="22" FontSize="11.2" Padding="7,2" VerticalAlignment="Center" />
             <Button x:Name="AgentInventoryButton" DockPanel.Dock="Right" Style="{StaticResource InlineMetaButton}"
-                    ToolTip="检测本机已安装的 Harness 入口" MinHeight="24" FontSize="11.5" Padding="8,2" VerticalAlignment="Center" />
-            <TextBlock x:Name="Status" Text="就绪" Foreground="{DynamicResource MutedBrush}" FontSize="11.5" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                    ToolTip="检测本机已安装的 Harness 入口" MinHeight="22" FontSize="11.2" Padding="7,2" VerticalAlignment="Center" />
+            <Ellipse x:Name="GlobalStatusDot" DockPanel.Dock="Left" Width="6.5" Height="6.5" Margin="0,0,7,0"
+                     VerticalAlignment="Center" Fill="{DynamicResource CompleteBrush}" />
+            <TextBlock x:Name="Status" Text="就绪" Foreground="{DynamicResource MutedBrush}" FontSize="11.2" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
         </DockPanel>
     </Border>
 
