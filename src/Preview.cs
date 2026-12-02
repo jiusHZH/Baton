@@ -13,6 +13,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Markup;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
@@ -73,7 +74,11 @@ namespace CollaborationChatPreview
         private readonly Button layoutModeButton;
         private readonly StackPanel historyList;
         private readonly Grid historyLayer;
+        private readonly Grid transitionOverlay;
+        private readonly RotateTransform transitionSpinnerRotate;
+        private readonly TextBlock transitionLabel;
         private readonly StackPanel toastHost;
+        private int transitionToken;
         private NodeCanvasWorkspace nodeCanvas;
         private bool showArchivedHistory;
         private readonly Dictionary<ChatPane, PaneView> views = new Dictionary<ChatPane, PaneView>();
@@ -100,7 +105,10 @@ namespace CollaborationChatPreview
 
             var assembly = typeof(ChatWindow).Assembly;
             using (Stream iconStream = assembly.GetManifestResourceStream("Baton.ico"))
-                Icon = BitmapFrame.Create(iconStream, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+            {
+                var decoder = new IconBitmapDecoder(iconStream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+                Icon = decoder.Frames.OrderByDescending(f => f.PixelWidth).FirstOrDefault() ?? decoder.Frames[0];
+            }
             using (Stream layout = assembly.GetManifestResourceStream("Preview.xaml"))
                 view = (Grid)XamlReader.Load(layout);
             Content = view;
@@ -113,6 +121,11 @@ namespace CollaborationChatPreview
             layoutModeButton = Element<Button>("LayoutModeButton");
             historyList = Element<StackPanel>("HistoryList");
             historyLayer = Element<Grid>("HistoryLayer");
+            transitionOverlay = Element<Grid>("TransitionOverlay");
+            var spinnerArc = Element<System.Windows.Shapes.Path>("TransitionSpinnerArc");
+            transitionSpinnerRotate = new RotateTransform(0);
+            if (spinnerArc != null) spinnerArc.RenderTransform = transitionSpinnerRotate;
+            transitionLabel = Element<TextBlock>("TransitionLabel");
             toastHost = Element<StackPanel>("ToastHost");
 
             var historyBtn = Element<Button>("HistoryButton");
@@ -324,6 +337,51 @@ namespace CollaborationChatPreview
             SplitWorkspace.Render(stageHost, paneViews, mainView, focusedView, workspace.LayoutMode ?? "split", splitterStyle);
         }
 
+        private void RunWithTransitionOverlay(string message, Action work)
+        {
+            if (transitionOverlay == null || !IsLoaded)
+            {
+                work();
+                return;
+            }
+            int token = ++transitionToken;
+            transitionOverlay.BeginAnimation(UIElement.OpacityProperty, null);
+            transitionLabel.Text = string.IsNullOrWhiteSpace(message) ? "正在切换视图…" : message;
+            transitionOverlay.Opacity = 1.0;
+            transitionOverlay.Visibility = Visibility.Visible;
+            if (transitionSpinnerRotate != null)
+            {
+                var spin = new DoubleAnimation(0, 360, new Duration(TimeSpan.FromMilliseconds(780)))
+                {
+                    RepeatBehavior = RepeatBehavior.Forever
+                };
+                transitionSpinnerRotate.BeginAnimation(RotateTransform.AngleProperty, spin);
+            }
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, (Action)(() =>
+            {
+                if (token != transitionToken) return;
+                try { work(); }
+                finally
+                {
+                    Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, (Action)(() =>
+                    {
+                        if (token != transitionToken) return;
+                        var fade = new DoubleAnimation(1.0, 0.0, new Duration(TimeSpan.FromMilliseconds(130)));
+                        fade.Completed += (s, e) =>
+                        {
+                            if (token != transitionToken) return;
+                            transitionOverlay.Visibility = Visibility.Collapsed;
+                            transitionOverlay.BeginAnimation(UIElement.OpacityProperty, null);
+                            transitionOverlay.Opacity = 1.0;
+                            if (transitionSpinnerRotate != null)
+                                transitionSpinnerRotate.BeginAnimation(RotateTransform.AngleProperty, null);
+                        };
+                        transitionOverlay.BeginAnimation(UIElement.OpacityProperty, fade);
+                    }));
+                }
+            }));
+        }
+
         private void ToggleLayoutMode()
         {
             SetLayoutMode(IsCanvasMode() ? "split" : "canvas");
@@ -331,22 +389,27 @@ namespace CollaborationChatPreview
 
         private void SetLayoutMode(string mode)
         {
-            focusedPane = null;
-            workspace.LayoutMode = string.Equals(mode, "canvas", StringComparison.OrdinalIgnoreCase) ? "canvas" : "split";
-            UpdateLayoutModeButton();
-            foreach (PaneView pane in views.Values) pane.SetExpanded(false);
-            RenderLayout();
-            RememberWorkspace();
-            string msg = IsCanvasMode()
-                ? "已切换为可缩放节点画布（拖顶栏移动卡片 · 四角/四边调大小 · Ctrl+滚轮缩放）"
-                : "已切换为主副分屏布局（左侧主控，右侧副窗格）";
-            SetStatus(msg);
+            bool targetCanvas = string.Equals(mode, "canvas", StringComparison.OrdinalIgnoreCase);
+            string overlayText = targetCanvas ? "正在切换为节点画布…" : "正在切换为主副分屏…";
+            RunWithTransitionOverlay(overlayText, () =>
+            {
+                focusedPane = null;
+                workspace.LayoutMode = targetCanvas ? "canvas" : "split";
+                UpdateLayoutModeButton();
+                foreach (PaneView pane in views.Values) pane.SetExpanded(false);
+                RenderLayout();
+                RememberWorkspace();
+                string msg = IsCanvasMode()
+                    ? "已切换为可缩放节点画布（拖顶栏移动卡片 · 四角/四边调大小 · Ctrl+滚轮缩放）"
+                    : "已切换为主副分屏布局（左侧主控，右侧副窗格）";
+                SetStatus(msg);
+            });
         }
 
         private void UpdateLayoutModeButton()
         {
             bool canvas = IsCanvasMode();
-            layoutModeButton.Content = UiIcons.Label(canvas ? "canvas" : "split", canvas ? "节点画布" : "主副分屏", 13, canvas ? "TransferBrush" : null);
+            layoutModeButton.Content = UiIcons.Label(canvas ? "canvas" : "split", canvas ? "节点画布" : "主副分屏", 14, "TransferBrush");
             layoutModeButton.ToolTip = canvas
                 ? "当前：节点画布（点击切回主副分屏）"
                 : "当前：主副分屏（点击切换为可缩放节点画布）";
@@ -380,6 +443,7 @@ namespace CollaborationChatPreview
                     pane.AgentChoices.Children.Add(choice);
                 }
             pane.Options.Click += (sender, args) => ShowPaneMenu(pane);
+            pane.CloseButton.Click += (sender, args) => ClosePane(pane.Data);
             pane.ExpandButton.Click += (sender, args) => ToggleExpandPane(pane);
             pane.RuntimeButton.Click += (sender, args) => ShowRuntimeMenu(pane);
             pane.WorktreeButton.Click += (sender, args) => HandleWorktreeButton(pane);
@@ -497,9 +561,21 @@ namespace CollaborationChatPreview
             if (worktreeMutations.Contains(pane.Id)) { SetStatus("请等待此窗格的 Git Worktree 操作结束。"); return; }
             if (connectionRun != null) { SetStatus("连接检测正在进行，请稍等。"); return; }
             if (pendingAgentSettings.ContainsKey(pane.Id)) { SetStatus("正在更改这个窗格的设置，请稍等。"); return; }
-            if (pane.HasWorktree && !SurfaceDialog.Confirm(this, "关闭带 Worktree 的窗格？",
-                "此窗格关联了独立 Git Worktree (" + pane.WorktreeBranch + ")。关闭窗格不会删除 Worktree，你可以随时恢复窗格或清理它。",
-                pane.WorktreePath, "仍要关闭", "取消")) return;
+            string title = PaneView.PaneTitle(pane);
+            if (pane.HasWorktree)
+            {
+                if (!SurfaceDialog.Confirm(this, "关闭带 Worktree 的窗格？",
+                    "窗格「" + title + "」关联了独立 Git Worktree (" + pane.WorktreeBranch + ")。关闭窗格不会删除 Worktree，你可以随时恢复窗格或清理它。",
+                    pane.WorktreePath, "确认关闭", "取消")) return;
+            }
+            else
+            {
+                bool running = liveTurns.ContainsKey(pane.Id) || pendingFollowups.Contains(pane.Id);
+                string body = running
+                    ? "窗格「" + title + "」当前正在运行任务，关闭后会先停止当前任务并从工作区隐藏（可随时在「添加窗格」中恢复）。"
+                    : "确认关闭窗格「" + title + "」吗？关闭后可随时在右上角「添加窗格」中恢复。";
+                if (!SurfaceDialog.Confirm(this, "关闭窗格？", body, null, "确认关闭", "取消")) return;
+            }
             if (liveTurns.ContainsKey(pane.Id) || pendingFollowups.Contains(pane.Id)) StopLive(FindPaneById(pane.Id));
             pane.IsClosed = true;
             recoveryInputs.Remove(pane.Id);
@@ -570,7 +646,8 @@ namespace CollaborationChatPreview
 
         private void RememberMessage(PaneView pane)
         {
-            if (pane.Data.IsMain && pane.Data.Messages.Count(message => message.FromUser) == 1)
+            if (pane.Data.IsMain && pane.Data.Messages.Count(message => message.FromUser) == 1 &&
+                (string.IsNullOrWhiteSpace(workspace.Title) || workspace.Title == "新对话" || workspace.Title.EndsWith(" 对话", StringComparison.Ordinal)))
             {
                 string text = pane.Data.Messages.First(message => message.FromUser).Text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[0];
                 var title = new StringInfo(text.Trim());
@@ -645,10 +722,24 @@ namespace CollaborationChatPreview
         private void ShowHistoryActions(Button anchor, Conversation item)
         {
             var menu = CreateMenu(anchor);
+            AddMenuItem(menu, "重命名…", () => RenameHistory(item));
             AddMenuItem(menu, item.ArchivedAt.HasValue ? "取消归档" : "归档", () => ToggleArchive(item));
             menu.Items.Add(new Separator());
             AddMenuItem(menu, "删除记录…", () => AskDeleteHistory(item));
             menu.IsOpen = true;
+        }
+
+        private void RenameHistory(Conversation item)
+        {
+            if (item == null) return;
+            string renamed = SurfaceDialog.PromptText(this, "重命名历史记录",
+                "请输入新的对话名称：", item.Title ?? "", "保存", "取消");
+            if (string.IsNullOrWhiteSpace(renamed)) return;
+            string previous = item.Title;
+            item.Title = renamed.Trim();
+            if (!Persist()) item.Title = previous;
+            else SetStatus("历史记录已重命名为：" + item.Title);
+            RenderHistory();
         }
 
         private void ToggleArchive(Conversation item)
@@ -912,23 +1003,19 @@ namespace CollaborationChatPreview
             menu.Tag = SurfaceMenus.Heading(pane.Name, pane.Data.IsMain ? "主控窗格" : "辅助并发窗格");
             AddMenuItem(menu, "重命名窗格…", () => RenamePane(pane));
             AddMenuItem(menu, focusedPane == pane.Data ? "还原分屏视图" : "放大占满工作区", () => ToggleExpandPane(pane));
-            if (visiblePanes.Count > 1)
+            if (!IsCanvasMode() && !pane.Data.IsMain)
             {
-                int idx = workspace.Panes.IndexOf(pane.Data);
-                if (idx > 0 && !pane.Data.IsMain)
+                var visiblePeers = visiblePanes.Where(p => !p.IsMain).ToList();
+                int peerIdx = visiblePeers.IndexOf(pane.Data);
+                if (peerIdx > 0)
                     AddMenuItem(menu, "向前移动位置", () => MovePaneOrder(pane.Data, -1));
-                if (idx >= 0 && idx < workspace.Panes.Count - 1 && !pane.Data.IsMain)
+                if (peerIdx >= 0 && peerIdx < visiblePeers.Count - 1)
                     AddMenuItem(menu, "向后移动位置", () => MovePaneOrder(pane.Data, 1));
             }
             if (pane.Data.IsMain && CanChangeMainAgent())
             {
                 menu.Items.Add(new Separator());
                 AddMenuItem(menu, "更换主控 Agent", () => Dispatcher.BeginInvoke(DispatcherPriority.Input, (Action)(() => ShowMainAgentMenu(pane.Options))));
-            }
-            if (!pane.Data.IsMain)
-            {
-                menu.Items.Add(new Separator());
-                AddMenuItem(menu, "关闭窗格", () => ClosePane(pane.Data));
             }
             menu.IsOpen = true;
         }
@@ -947,14 +1034,24 @@ namespace CollaborationChatPreview
 
         private void MovePaneOrder(ChatPane pane, int delta)
         {
+            if (pane == null || pane.IsMain) return;
+            var visiblePeers = visiblePanes.Where(p => !p.IsMain).ToList();
+            int peerIdx = visiblePeers.IndexOf(pane);
+            int targetPeerIdx = peerIdx + delta;
+            if (peerIdx < 0 || targetPeerIdx < 0 || targetPeerIdx >= visiblePeers.Count) return;
+            ChatPane neighbor = visiblePeers[targetPeerIdx];
             int index = workspace.Panes.IndexOf(pane);
-            int target = index + delta;
-            if (index < 0 || target < 0 || target >= workspace.Panes.Count) return;
-            if (workspace.Panes[target].IsMain) return;
-            workspace.Panes[index] = workspace.Panes[target];
-            workspace.Panes[target] = pane;
-            RememberWorkspace();
-            UpdatePanes();
+            int target = workspace.Panes.IndexOf(neighbor);
+            if (index < 0 || target < 0) return;
+
+            RunWithTransitionOverlay("正在调整窗格位置…", () =>
+            {
+                workspace.Panes[index] = neighbor;
+                workspace.Panes[target] = pane;
+                RememberWorkspace();
+                UpdatePanes();
+                SetStatus(delta < 0 ? "已将窗格「" + PaneView.PaneTitle(pane) + "」向前移动" : "已将窗格「" + PaneView.PaneTitle(pane) + "」向后移动");
+            });
         }
     }
 }

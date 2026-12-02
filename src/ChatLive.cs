@@ -753,11 +753,11 @@ namespace CollaborationChatPreview
             if (pane == null) return;
             CollaborationExchange recent = LastExchange(paneId);
             string state = recent == null ? null : recent.Status;
-            if (liveTurns.ContainsKey(paneId) || state == "sending" || state == "running") pane.SetActivity("运行中", "TransferBrush");
+            if (liveTurns.ContainsKey(paneId) || state == "sending" || state == "running") pane.SetActivity("运行中", "AttentionBrush");
             else if (pane.Data.IsMain && activeAsyncJobsCount > 0)
-                pane.SetActivity("休眠等 " + activeAsyncJobsCount + " 副", "TransferBrush",
+                pane.SetActivity("休眠等 " + activeAsyncJobsCount + " 副", "AttentionBrush",
                     "主控当前处于零额度休眠状态，等待 " + activeAsyncJobsCount + " 个后台异步副 Agent 完工后由宿主自动唤醒（零轮询开销）");
-            else if (pendingConnections.Contains(paneId)) pane.SetActivity("检测中", "TransferBrush");
+            else if (pendingConnections.Contains(paneId)) pane.SetActivity("检测中", "AttentionBrush");
             else if (pane.Data.WorktreeParked && pane.Data.HasWorktree)
                 pane.SetActivity("待合并", "AttentionBrush",
                     "此窗格已转入待合并保留状态并释放后台进程，不占用活跃副窗格槽位。点击顶部 Worktree 按钮可审阅 Diff / 合并，发送消息将自动恢复会话。");
@@ -765,7 +765,7 @@ namespace CollaborationChatPreview
             {
                 ConnectionResult result = connectionResults[paneId];
                 pane.SetActivity(result.Success ? "已连接" : result.Missing ? "未安装" : "连接失败",
-                    result.Success ? "CompleteBrush" : "AttentionBrush", result.Details);
+                    result.Success ? "CompleteBrush" : result.Missing ? "AttentionBrush" : "ErrorBrush", result.Details);
             }
             else if (state == "completed") pane.SetActivity("已完成", "CompleteBrush");
             else if (state == "failed" || state == "cancelled") pane.SetActivity(state == "failed" ? "失败" : "已停止", state == "failed" ? "ErrorBrush" : "AttentionBrush");

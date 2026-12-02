@@ -223,15 +223,16 @@
             <Setter Property="Background" Value="Transparent" />
             <Setter Property="BorderBrush" Value="Transparent" />
             <Setter Property="BorderThickness" Value="1" />
-            <Setter Property="Padding" Value="10,5" />
+            <Setter Property="Padding" Value="9,4" />
             <Setter Property="MinHeight" Value="30" />
             <Setter Property="HorizontalContentAlignment" Value="Center" />
             <Setter Property="Cursor" Value="Hand" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
-                        <Border x:Name="Surface" CornerRadius="8" Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
+                        <Border x:Name="Surface" Margin="1" CornerRadius="8" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                                SnapsToDevicePixels="False">
                             <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center"
                                               Margin="{TemplateBinding Padding}" RecognizesAccessKey="True" />
                         </Border>
@@ -259,13 +260,14 @@
             <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
             <Setter Property="BorderThickness" Value="1" />
             <Setter Property="Padding" Value="8,3" />
-            <Setter Property="MinHeight" Value="26" />
+            <Setter Property="MinHeight" Value="28" />
             <Setter Property="FontSize" Value="11.5" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
-                        <Border x:Name="Surface" CornerRadius="7" Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
+                        <Border x:Name="Surface" Margin="1" CornerRadius="7" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                                SnapsToDevicePixels="False">
                             <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center"
                                               Margin="{TemplateBinding Padding}" RecognizesAccessKey="True" />
                         </Border>
@@ -478,7 +480,7 @@
             <Button x:Name="ThemeButton" DockPanel.Dock="Right" Style="{StaticResource QuietButton}" Padding="8,5" AutomationProperties.Name="切换主题" VerticalAlignment="Center" />
             <Button x:Name="AddAgentButton" DockPanel.Dock="Right" Style="{StaticResource AccentButton}" Padding="11,5" VerticalAlignment="Center"
                     Margin="0,0,5,0" ToolTip="添加新的辅助 Agent 窗格（支持同种 Harness 并发多开）" ToolTipService.ShowOnDisabled="True" />
-            <Button x:Name="LayoutModeButton" DockPanel.Dock="Right" Style="{StaticResource ChipButton}" MinHeight="30" Padding="9,5"
+            <Button x:Name="LayoutModeButton" DockPanel.Dock="Right" Style="{StaticResource ChipButton}" MinHeight="30" Padding="10,4"
                     Margin="0,0,5,0" ToolTip="一键切换工作区视图（主副分屏 / 节点画布）" VerticalAlignment="Center" />
             <Button x:Name="RefreshQuotaButton" DockPanel.Dock="Right" Style="{StaticResource QuietButton}" Padding="8,5"
                     Margin="0,0,3,0" ToolTip="刷新全部窗格的模型、余额/额度与自动发现项目（不发消息）" ToolTipService.ShowOnDisabled="True" VerticalAlignment="Center" />
@@ -488,6 +490,25 @@
     </Border>
 
     <Grid x:Name="StageHost" Grid.Row="1" Margin="10,10,10,6" AutomationProperties.Name="聊天工作区" />
+
+    <Grid x:Name="TransitionOverlay" Grid.Row="1" Panel.ZIndex="12" Visibility="Collapsed" Background="#7A090C12" IsHitTestVisible="True">
+        <Border HorizontalAlignment="Center" VerticalAlignment="Center" CornerRadius="14" Padding="24,18"
+                Background="{DynamicResource MenuBrush}" BorderBrush="{DynamicResource MenuLineBrush}" BorderThickness="1">
+            <Border.Effect>
+                <DropShadowEffect BlurRadius="22" ShadowDepth="4" Opacity="0.32" Color="#000000" />
+            </Border.Effect>
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Grid Width="24" Height="24" Margin="0,0,12,0" VerticalAlignment="Center">
+                    <Ellipse Width="22" Height="22" Stroke="{DynamicResource LineBrush}" StrokeThickness="2.4" />
+                    <Path x:Name="TransitionSpinnerArc" Width="22" Height="22" Stroke="{DynamicResource AccentBrush}" StrokeThickness="2.4"
+                          StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                          Data="M 11,1.2 A 9.8,9.8 0 0 1 20.8,11" RenderTransformOrigin="0.5,0.5" />
+                </Grid>
+                <TextBlock x:Name="TransitionLabel" Text="正在切换视图…" FontSize="13.5" FontWeight="SemiBold"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+            </StackPanel>
+        </Border>
+    </Grid>
 
     <StackPanel x:Name="ToastHost" Grid.Row="1" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,12,16,0"
                 Panel.ZIndex="15" Width="340" IsHitTestVisible="True" />

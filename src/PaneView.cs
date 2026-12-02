@@ -19,6 +19,7 @@ namespace CollaborationChatPreview
         public readonly Border Header;
         public readonly Border Grab;
         public readonly Button Options;
+        public readonly Button CloseButton;
         public readonly Button ExpandButton;
         public readonly Button FoldButton;
         public readonly Button RuntimeButton;
@@ -97,6 +98,7 @@ namespace CollaborationChatPreview
             Header = Element<Border>("PaneHeader");
             Grab = Element<Border>("Grab");
             Options = Element<Button>("PaneOptions");
+            CloseButton = Element<Button>("ClosePaneButton");
             ExpandButton = Element<Button>("ExpandButton");
             FoldButton = Element<Button>("FoldButton");
             RuntimeButton = Element<Button>("RuntimeButton");
@@ -138,6 +140,7 @@ namespace CollaborationChatPreview
             inputArea = Element<Border>("InputArea");
 
             Options.Content = UiIcons.Icon("more", 14, null, 2.0);
+            CloseButton.Content = UiIcons.Icon("close", 12.5, null, 1.9);
             ExpandButton.Content = UiIcons.Icon("expand", 13, null, 1.8);
             FoldButton.Content = UiIcons.Icon("chevron-up", 13, null, 1.9);
             runtimeIconHost.Content = UiIcons.Icon("monitor", 12, null, 1.8);
@@ -350,6 +353,7 @@ namespace CollaborationChatPreview
             telemetryBar.Visibility = selected && !isCollapsed ? Visibility.Visible : Visibility.Collapsed;
             Element<StackPanel>("ChooseAgent").Visibility = selected ? Visibility.Collapsed : Visibility.Visible;
             Options.Visibility = selected ? Visibility.Visible : Visibility.Collapsed;
+            CloseButton.Visibility = selected && !Data.IsMain ? Visibility.Visible : Visibility.Collapsed;
             SettingsButton.Visibility = selected && settingsAvailable ? Visibility.Visible : Visibility.Collapsed;
             RefreshWorktreeCaption();
             RefreshApprovalCaption();
@@ -563,8 +567,8 @@ namespace CollaborationChatPreview
             runStatusText.Text = "就绪";
             runTimerText.Text = "";
             runStatusRow.ToolTip = "当前空闲，等待任务。";
-            runStatusDot.SetResourceReference(Shape.FillProperty, "MutedBrush");
-            runStatusText.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+            runStatusDot.SetResourceReference(Shape.FillProperty, "CompleteBrush");
+            runStatusText.SetResourceReference(TextBlock.ForegroundProperty, "CompleteBrush");
             if (isCollapsed) UpdateCollapsedSummary();
         }
 
@@ -576,8 +580,8 @@ namespace CollaborationChatPreview
             SetDotPulse(true);
             runStatusText.Text = label;
             runStatusRow.ToolTip = label;
-            runStatusDot.SetResourceReference(Shape.FillProperty, "TransferBrush");
-            runStatusText.SetResourceReference(TextBlock.ForegroundProperty, "TransferBrush");
+            runStatusDot.SetResourceReference(Shape.FillProperty, "AttentionBrush");
+            runStatusText.SetResourceReference(TextBlock.ForegroundProperty, "AttentionBrush");
             UpdateRunTimerText();
         }
 
@@ -586,8 +590,8 @@ namespace CollaborationChatPreview
             if (toolCount > lastToolCount) lastToolCount = toolCount;
             if (!string.IsNullOrWhiteSpace(label)) runStatusText.Text = label;
             if (!string.IsNullOrWhiteSpace(detail)) runStatusRow.ToolTip = detail;
-            runStatusDot.SetResourceReference(Shape.FillProperty, "TransferBrush");
-            runStatusText.SetResourceReference(TextBlock.ForegroundProperty, "TransferBrush");
+            runStatusDot.SetResourceReference(Shape.FillProperty, "AttentionBrush");
+            runStatusText.SetResourceReference(TextBlock.ForegroundProperty, "AttentionBrush");
             UpdateRunTimerText();
         }
 
@@ -607,12 +611,13 @@ namespace CollaborationChatPreview
             else if (cancelled)
             {
                 runStatusText.Text = "已停止" + steps;
-                runStatusDot.SetResourceReference(Shape.FillProperty, "AttentionBrush");
-                runStatusText.SetResourceReference(TextBlock.ForegroundProperty, "AttentionBrush");
+                runStatusDot.SetResourceReference(Shape.FillProperty, "MutedBrush");
+                runStatusText.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
             }
             else
             {
-                runStatusText.Text = "运行失败";
+                bool isTimeout = !string.IsNullOrWhiteSpace(errorDetail) && errorDetail.IndexOf("超时", StringComparison.Ordinal) >= 0;
+                runStatusText.Text = (isTimeout ? "运行超时" : "运行失败") + steps;
                 if (!string.IsNullOrWhiteSpace(errorDetail)) runStatusRow.ToolTip = errorDetail;
                 runStatusDot.SetResourceReference(Shape.FillProperty, "ErrorBrush");
                 runStatusText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorBrush");

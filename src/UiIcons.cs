@@ -19,7 +19,7 @@ namespace CollaborationChatPreview
             { "sliders", "M 4,7 L 20,7 M 4,17 L 20,17 M 9,4.5 L 9,9.5 M 15,14.5 L 15,19.5" },
             { "zap", "M 13,2 L 4,14 L 11.5,14 L 11,22 L 20,10 L 12.5,10 Z" },
             { "refresh", "M 20,11 A 8,8 0 0 0 6.3,5.3 L 3.5,8 M 3.5,3.5 L 3.5,8 L 8,8 M 4,13 A 8,8 0 0 0 17.7,18.7 L 20.5,16 M 20.5,20.5 L 20.5,16 L 16,16" },
-            { "split", "M 4,5 C 4,4.4 4.4,4 5,4 L 19,4 C 19.6,4 20,4.4 20,5 L 20,19 C 20,19.6 19.6,20 19,20 L 5,20 C 4.4,20 4,19.6 4,19 Z M 11,4 L 11,20 M 11,12 L 20,12" },
+            { "split", "M 4,5.5 C 4,4.7 4.7,4 5.5,4 L 18.5,4 C 19.3,4 20,4.7 20,5.5 L 20,18.5 C 20,19.3 19.3,20 18.5,20 L 5.5,20 C 4.7,20 4,19.3 4,18.5 Z M 10.5,4.2 L 10.5,19.8 M 10.5,12 L 19.6,12" },
             { "grid", "M 4,4 L 10,4 L 10,10 L 4,10 Z M 14,4 L 20,4 L 20,10 L 14,10 Z M 4,14 L 10,14 L 10,20 L 4,20 Z M 14,14 L 20,14 L 20,20 L 14,20 Z" },
             { "canvas", "M 3.5,9.5 L 9.5,9.5 L 9.5,14.5 L 3.5,14.5 Z M 14.5,4 L 20.5,4 L 20.5,9 L 14.5,9 Z M 14.5,15 L 20.5,15 L 20.5,20 L 14.5,20 Z M 9.5,12 C 12,12 12,6.5 14.5,6.5 M 9.5,12 C 12,12 12,17.5 14.5,17.5" },
             { "sun", "M 12,7.5 A 4.5,4.5 0 1 0 12,16.5 A 4.5,4.5 0 1 0 12,7.5 Z M 12,2.5 L 12,4.5 M 12,19.5 L 12,21.5 M 4.9,4.9 L 6.3,6.3 M 17.7,17.7 L 19.1,19.1 M 2.5,12 L 4.5,12 M 19.5,12 L 21.5,12 M 4.9,19.1 L 6.3,17.7 M 17.7,6.3 L 19.1,4.9" },
@@ -70,7 +70,9 @@ namespace CollaborationChatPreview
                     RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.FindAncestor, typeof(Control), 1)
                 });
 
-            var canvas = new Canvas { Width = 24, Height = 24 };
+            var canvas = new Canvas { Width = 26, Height = 26, ClipToBounds = false };
+            Canvas.SetLeft(path, 1);
+            Canvas.SetTop(path, 1);
             canvas.Children.Add(path);
             return new Viewbox
             {
@@ -78,6 +80,7 @@ namespace CollaborationChatPreview
                 Height = size,
                 Stretch = Stretch.Uniform,
                 VerticalAlignment = VerticalAlignment.Center,
+                UseLayoutRounding = true,
                 Child = canvas,
                 IsHitTestVisible = false
             };
