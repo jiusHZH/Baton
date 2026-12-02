@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -11,21 +12,136 @@ namespace CollaborationChatPreview
 {
     internal sealed class MessageBubble : StackPanel
     {
+        private enum BubbleKind { Standard, SystemEvent, Progress }
+
         private readonly ChatMessage message;
         private readonly bool mainPane;
+        private readonly BubbleKind kind;
         private readonly TextBlock speaker;
         private readonly Border bubble;
+        private readonly Border finalAccentBar;
+        private Border contentPad;
         private readonly Button copyBtn;
+        private readonly ContentControl progressChevron;
+        private readonly TextBlock progressSummary;
+        private readonly Border progressBodyHost;
         private TextBoxBase presentation;
         private string shownText;
         private bool compact;
         private bool narrow;
         private bool configured;
+        private bool progressCollapsed;
 
         public MessageBubble(ChatMessage message, bool mainPane, Func<bool> onRead)
         {
             this.message = message;
             this.mainPane = mainPane;
+            kind = Classify(message);
+
+            if (kind == BubbleKind.SystemEvent)
+            {
+                HorizontalAlignment = HorizontalAlignment.Stretch;
+                bubble = BuildSystemEventPill(message);
+                Children.Add(bubble);
+                return;
+            }
+
+            if (kind == BubbleKind.Progress)
+            {
+                HorizontalAlignment = HorizontalAlignment.Left;
+                bubble = new Border
+                {
+                    CornerRadius = new CornerRadius(8),
+                    BorderThickness = new Thickness(2.5, 1, 1, 1),
+                    ClipToBounds = true
+                };
+                bubble.SetResourceReference(Border.BackgroundProperty, "ProgressBgBrush");
+                bubble.SetResourceReference(Border.BorderBrushProperty, "ProgressBorderBrush");
+
+                var progressStack = new StackPanel();
+                var toggleBar = new Border
+                {
+                    Background = Brushes.Transparent,
+                    Cursor = Cursors.Hand,
+                    Padding = new Thickness(9, 5, 8, 5)
+                };
+                var barDock = new DockPanel { LastChildFill = true };
+
+                progressChevron = new ContentControl
+                {
+                    Content = UiIcons.Icon("chevron-down", 12, "MutedBrush", 1.9),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 6, 0),
+                    IsHitTestVisible = false
+                };
+                DockPanel.SetDock(progressChevron, Dock.Left);
+                barDock.Children.Add(progressChevron);
+
+                var timeLabel = new TextBlock
+                {
+                    Text = message.CreatedAt.ToLocalTime().ToString("HH:mm"),
+                    FontSize = 10.5,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(8, 0, 0, 0)
+                };
+                timeLabel.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+                DockPanel.SetDock(timeLabel, Dock.Right);
+                barDock.Children.Add(timeLabel);
+
+                copyBtn = BuildCopyButton();
+                DockPanel.SetDock(copyBtn, Dock.Right);
+                barDock.Children.Add(copyBtn);
+
+                var titleStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                speaker = new TextBlock
+                {
+                    Text = message.Speaker ?? "进展",
+                    FontSize = 11.2,
+                    FontWeight = FontWeights.SemiBold,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                speaker.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+                titleStack.Children.Add(speaker);
+
+                progressSummary = new TextBlock
+                {
+                    FontSize = 11,
+                    Margin = new Thickness(8, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    Visibility = Visibility.Collapsed
+                };
+                progressSummary.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+                titleStack.Children.Add(progressSummary);
+                barDock.Children.Add(titleStack);
+
+                toggleBar.Child = barDock;
+                toggleBar.ToolTip = "点击折叠或展开过程详情";
+                toggleBar.MouseLeftButtonUp += (s, e) =>
+                {
+                    if (e.OriginalSource is DependencyObject && IsInsideButton((DependencyObject)e.OriginalSource)) return;
+                    SetProgressCollapsed(!progressCollapsed);
+                    e.Handled = true;
+                };
+                progressStack.Children.Add(toggleBar);
+
+                progressBodyHost = new Border
+                {
+                    BorderThickness = new Thickness(0, 1, 0, 0),
+                    Padding = new Thickness(10, 7, 10, 8)
+                };
+                progressBodyHost.SetResourceReference(Border.BorderBrushProperty, "SubtleLineBrush");
+                progressStack.Children.Add(progressBodyHost);
+
+                bubble.Child = progressStack;
+                Children.Add(bubble);
+
+                MouseEnter += (sender, args) => { copyBtn.Opacity = 0.9; copyBtn.IsHitTestVisible = true; };
+                MouseLeave += (sender, args) => { copyBtn.Opacity = 0; copyBtn.IsHitTestVisible = false; };
+                return;
+            }
+
+            // Standard user / assistant / final reply
             HorizontalAlignment = message.FromUser ? HorizontalAlignment.Right : HorizontalAlignment.Left;
             speaker = new TextBlock
             {
@@ -38,32 +154,7 @@ namespace CollaborationChatPreview
                 VerticalAlignment = VerticalAlignment.Center
             };
 
-            copyBtn = new Button
-            {
-                Content = UiIcons.Icon("copy", 12, "MutedBrush", 1.8),
-                MinWidth = 22,
-                MinHeight = 20,
-                Padding = new Thickness(3, 1, 3, 1),
-                Margin = new Thickness(6, 0, 0, 0),
-                ToolTip = "复制此条消息",
-                Opacity = 0,
-                IsHitTestVisible = false,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            copyBtn.SetResourceReference(Button.StyleProperty, "QuietButton");
-            copyBtn.Click += (sender, args) =>
-            {
-                ChatClipboard.CopyMessage(message.Text, presentation);
-                copyBtn.Content = UiIcons.Icon("check", 12, "CompleteBrush", 2.0);
-                var reset = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
-                reset.Tick += (s2, e2) =>
-                {
-                    reset.Stop();
-                    copyBtn.Content = UiIcons.Icon("copy", 12, "MutedBrush", 1.8);
-                };
-                reset.Start();
-            };
-
+            copyBtn = BuildCopyButton();
             var header = new DockPanel { LastChildFill = true };
             DockPanel.SetDock(copyBtn, message.FromUser ? Dock.Left : Dock.Right);
             header.Children.Add(copyBtn);
@@ -72,11 +163,11 @@ namespace CollaborationChatPreview
             {
                 var markRead = new Button
                 {
-                    Content = UiIcons.Icon("check", 12, "CompleteBrush", 2.1),
-                    MinWidth = 24,
-                    MinHeight = 22,
-                    Padding = new Thickness(4, 1, 4, 1),
+                    Content = UiIcons.Label("check", "已读", 11, "CompleteBrush"),
+                    MinHeight = 20,
+                    Padding = new Thickness(6, 1, 6, 1),
                     Margin = new Thickness(4, 0, 0, 0),
+                    FontSize = 10.5,
                     ToolTip = "标为已读并取消高亮",
                     Cursor = Cursors.Hand,
                     VerticalAlignment = VerticalAlignment.Center
@@ -84,6 +175,7 @@ namespace CollaborationChatPreview
                 markRead.SetResourceReference(Button.StyleProperty, "QuietButton");
                 markRead.SetResourceReference(Button.BackgroundProperty, "FinalReplyButtonBrush");
                 markRead.SetResourceReference(Button.BorderBrushProperty, "FinalReplyBorderBrush");
+                markRead.SetResourceReference(Control.ForegroundProperty, "CompleteBrush");
                 System.Windows.Automation.AutomationProperties.SetName(markRead, "将最终回复标为已读");
                 DockPanel.SetDock(markRead, Dock.Right);
                 markRead.Click += (sender, args) =>
@@ -103,7 +195,20 @@ namespace CollaborationChatPreview
             header.Children.Add(speaker);
             Children.Add(header);
 
-            bubble = new Border { CornerRadius = new CornerRadius(10), ClipToBounds = true };
+            bubble = new Border
+            {
+                CornerRadius = message.FromUser ? new CornerRadius(12, 12, 4, 12) : new CornerRadius(10),
+                ClipToBounds = true
+            };
+            if (!message.FromUser)
+            {
+                finalAccentBar = new Border
+                {
+                    Width = 3,
+                    Visibility = Visibility.Collapsed
+                };
+                finalAccentBar.SetResourceReference(Border.BackgroundProperty, "FinalReplyBorderBrush");
+            }
             Children.Add(bubble);
 
             MouseEnter += (sender, args) => { copyBtn.Opacity = 0.9; copyBtn.IsHitTestVisible = true; };
@@ -112,14 +217,166 @@ namespace CollaborationChatPreview
             UpdateHighlight();
         }
 
+        private static BubbleKind Classify(ChatMessage msg)
+        {
+            if (msg == null || msg.FromUser) return BubbleKind.Standard;
+            string sp = msg.Speaker ?? "";
+            if (sp == "协作工具" || sp == "协作工具 · 自动唤醒" || sp == "连接状态" || sp == "审批记录" || sp == "主 Agent 审批")
+                return BubbleKind.SystemEvent;
+            if (sp.EndsWith(" · 进展", StringComparison.Ordinal))
+                return BubbleKind.Progress;
+            return BubbleKind.Standard;
+        }
+
+        private static bool IsInsideButton(DependencyObject source)
+        {
+            DependencyObject current = source;
+            while (current != null)
+            {
+                if (current is ButtonBase) return true;
+                current = VisualTreeHelper.GetParent(current);
+            }
+            return false;
+        }
+
+        private Border BuildSystemEventPill(ChatMessage msg)
+        {
+            string sp = msg.Speaker ?? "系统";
+            string iconName = sp == "连接状态" ? "alert"
+                : sp.IndexOf("审批", StringComparison.Ordinal) >= 0 ? "shield"
+                : sp.IndexOf("唤醒", StringComparison.Ordinal) >= 0 ? "zap"
+                : "info";
+            string iconBrush = sp == "连接状态" ? "AttentionBrush"
+                : sp.IndexOf("审批", StringComparison.Ordinal) >= 0 ? "TransferBrush"
+                : "MutedBrush";
+
+            var pill = new Border
+            {
+                CornerRadius = new CornerRadius(7),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(9, 5, 9, 5)
+            };
+            pill.SetResourceReference(Border.BackgroundProperty, "EventBgBrush");
+            pill.SetResourceReference(Border.BorderBrushProperty, "EventBorderBrush");
+
+            var row = new DockPanel { LastChildFill = true };
+            FrameworkElement glyph = UiIcons.Icon(iconName, 12.5, iconBrush, 1.85);
+            glyph.Margin = new Thickness(0, 1.5, 7, 0);
+            glyph.VerticalAlignment = VerticalAlignment.Top;
+            DockPanel.SetDock(glyph, Dock.Left);
+            row.Children.Add(glyph);
+
+            var time = new TextBlock
+            {
+                Text = msg.CreatedAt.ToLocalTime().ToString("HH:mm"),
+                FontSize = 10.2,
+                Margin = new Thickness(8, 1, 0, 0),
+                VerticalAlignment = VerticalAlignment.Top,
+                Opacity = 0.72
+            };
+            time.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+            DockPanel.SetDock(time, Dock.Right);
+            row.Children.Add(time);
+
+            var contentBox = new TextBox
+            {
+                Text = (msg.Text ?? "").Trim(),
+                IsReadOnly = true,
+                IsReadOnlyCaretVisible = false,
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(0),
+                Background = Brushes.Transparent,
+                FontSize = 11.5,
+                TextWrapping = TextWrapping.Wrap,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
+            };
+            contentBox.SetResourceReference(Control.ForegroundProperty, "MutedBrush");
+            contentBox.SetResourceReference(TextBoxBase.SelectionBrushProperty, "SelectionBrush");
+            SurfaceMenus.AddEditorMenu(contentBox, true);
+            row.Children.Add(contentBox);
+
+            pill.Child = row;
+            pill.ToolTip = sp + " · " + msg.CreatedAt.ToLocalTime().ToString("HH:mm:ss");
+            return pill;
+        }
+
+        private Button BuildCopyButton()
+        {
+            var btn = new Button
+            {
+                Content = UiIcons.Icon("copy", 11.5, "MutedBrush", 1.8),
+                MinWidth = 22,
+                MinHeight = 20,
+                Padding = new Thickness(3, 1, 3, 1),
+                Margin = new Thickness(6, 0, 0, 0),
+                ToolTip = "复制此条消息",
+                Opacity = 0,
+                IsHitTestVisible = false,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            btn.SetResourceReference(Button.StyleProperty, "QuietButton");
+            btn.Click += (sender, args) =>
+            {
+                ChatClipboard.CopyMessage(message.Text, presentation);
+                btn.Content = UiIcons.Icon("check", 11.5, "CompleteBrush", 2.0);
+                var reset = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
+                reset.Tick += (s2, e2) =>
+                {
+                    reset.Stop();
+                    btn.Content = UiIcons.Icon("copy", 11.5, "MutedBrush", 1.8);
+                };
+                reset.Start();
+            };
+            return btn;
+        }
+
+        public void SetProgressCollapsed(bool collapsed)
+        {
+            if (kind != BubbleKind.Progress || progressBodyHost == null) return;
+            progressCollapsed = collapsed;
+            progressBodyHost.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
+            progressChevron.Content = UiIcons.Icon(collapsed ? "chevron-right" : "chevron-down", 12, "MutedBrush", 1.9);
+            UpdateProgressSummary();
+        }
+
+        private void UpdateProgressSummary()
+        {
+            if (progressSummary == null) return;
+            if (!progressCollapsed)
+            {
+                progressSummary.Visibility = Visibility.Collapsed;
+                return;
+            }
+            string raw = (message.Text ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
+            if (raw.Length > 68) raw = raw.Substring(0, 67) + "…";
+            progressSummary.Text = raw;
+            progressSummary.Visibility = string.IsNullOrEmpty(raw) ? Visibility.Collapsed : Visibility.Visible;
+        }
+
         private void UpdateHighlight()
         {
+            if (kind != BubbleKind.Standard) return;
             bool highlighted = message.IsFinalReply && !message.Acknowledged;
             speaker.SetResourceReference(TextBlock.ForegroundProperty, highlighted ? "CompleteBrush" : "MutedBrush");
             bubble.SetResourceReference(Border.BackgroundProperty, highlighted ? "FinalReplyBrush" : message.FromUser ? "BubbleBrush" : "InputBrush");
-            bubble.BorderThickness = new Thickness(highlighted ? 1 : 0);
-            if (highlighted) bubble.SetResourceReference(Border.BorderBrushProperty, "FinalReplyBorderBrush");
-            else bubble.ClearValue(Border.BorderBrushProperty);
+            if (highlighted)
+            {
+                bubble.BorderThickness = new Thickness(1);
+                bubble.SetResourceReference(Border.BorderBrushProperty, "FinalReplyBorderBrush");
+            }
+            else if (!message.FromUser)
+            {
+                bubble.BorderThickness = new Thickness(1);
+                bubble.SetResourceReference(Border.BorderBrushProperty, "SubtleLineBrush");
+            }
+            else
+            {
+                bubble.BorderThickness = new Thickness(0);
+                bubble.ClearValue(Border.BorderBrushProperty);
+            }
+            if (finalAccentBar != null)
+                finalAccentBar.Visibility = highlighted ? Visibility.Visible : Visibility.Collapsed;
 
             if (presentation != null)
             {
@@ -132,27 +389,53 @@ namespace CollaborationChatPreview
 
         public void Configure(double availableWidth, bool compactMode)
         {
-            double ratio = message.FromUser ? 0.86 : 0.96;
-            double width = Math.Min(mainPane ? 860 : 820, Math.Max(120, availableWidth * ratio));
+            if (kind == BubbleKind.SystemEvent)
+            {
+                compact = compactMode;
+                configured = true;
+                MaxWidth = Math.Min(mainPane ? 860 : 820, Math.Max(140, availableWidth));
+                Margin = new Thickness(0, 0, 0, compact ? 5 : 9);
+                return;
+            }
+
+            double ratio = message.FromUser ? 0.84 : 0.98;
+            double width = Math.Min(mainPane ? 860 : 820, Math.Max(140, availableWidth * ratio));
             bool useNarrowTables = width < 360;
             bool reformat = !configured || compact != compactMode || narrow != useNarrowTables;
             compact = compactMode;
             narrow = useNarrowTables;
             configured = true;
             MaxWidth = width;
-            Margin = new Thickness(0, 0, 0, compact ? 7 : 14);
-            speaker.Margin = new Thickness(2, 0, 2, compact ? 3 : 5);
-            bubble.Padding = compact ? new Thickness(8, 5, 8, 5) : new Thickness(12, 9, 12, 9);
+            Margin = new Thickness(0, 0, 0, compact ? 7 : 13);
+
+            if (kind == BubbleKind.Progress)
+            {
+                Width = width;
+                if (reformat) Render(true);
+                FitDocument();
+                return;
+            }
+
+            speaker.Margin = new Thickness(2, 0, 2, compact ? 3 : 4);
+            if (finalAccentBar == null)
+                bubble.Padding = compact ? new Thickness(9, 6, 9, 6) : new Thickness(12, 9, 12, 9);
+            else
+            {
+                bubble.Padding = new Thickness(0);
+                if (contentPad != null)
+                    contentPad.Padding = compact ? new Thickness(9, 6, 9, 6) : new Thickness(12, 9, 12, 9);
+            }
             if (reformat) Render(true);
             FitDocument();
         }
 
         public void Render(bool force = false)
         {
+            if (kind == BubbleKind.SystemEvent) return;
             string source = message.Text ?? "";
             if (!force && shownText == source) return;
             shownText = source;
-            bool highlighted = message.IsFinalReply && !message.Acknowledged;
+            bool highlighted = kind == BubbleKind.Standard && message.IsFinalReply && !message.Acknowledged;
             FlowDocument document = new MarkdownFlow(compact, narrow).Render(source);
             if (document == null)
             {
@@ -162,36 +445,46 @@ namespace CollaborationChatPreview
                     plain = new TextBox { TextWrapping = TextWrapping.Wrap };
                     ApplyReaderStyle(plain);
                 }
-                plain.FontSize = compact ? 12.5 : 13.5;
-                plain.SetResourceReference(Control.ForegroundProperty, highlighted ? "FinalReplyTextBrush" : "TextBrush");
+                plain.FontSize = kind == BubbleKind.Progress ? (compact ? 11.5 : 12.2) : (compact ? 12.5 : 13.5);
+                plain.SetResourceReference(Control.ForegroundProperty, highlighted ? "FinalReplyTextBrush" : kind == BubbleKind.Progress ? "MutedBrush" : "TextBrush");
                 plain.Text = source;
             }
             else
             {
-                document.SetResourceReference(TextElement.ForegroundProperty, highlighted ? "FinalReplyTextBrush" : "TextBrush");
+                if (kind == BubbleKind.Progress) document.FontSize = compact ? 11.5 : 12.2;
+                document.SetResourceReference(TextElement.ForegroundProperty, highlighted ? "FinalReplyTextBrush" : kind == BubbleKind.Progress ? "MutedBrush" : "TextBrush");
                 var rich = presentation as RichTextBox;
                 if (rich == null)
                 {
                     rich = new RichTextBox { IsDocumentEnabled = true };
                     ApplyReaderStyle(rich);
                 }
-                rich.SetResourceReference(Control.ForegroundProperty, highlighted ? "FinalReplyTextBrush" : "TextBrush");
+                rich.SetResourceReference(Control.ForegroundProperty, highlighted ? "FinalReplyTextBrush" : kind == BubbleKind.Progress ? "MutedBrush" : "TextBrush");
                 rich.Document = document;
                 FitDocument();
             }
+            if (kind == BubbleKind.Progress && progressCollapsed) UpdateProgressSummary();
         }
 
         private void FitDocument()
         {
             var rich = presentation as RichTextBox;
             if (rich == null || !configured) return;
-            double maxInner = Math.Max(1, MaxWidth - bubble.Padding.Left - bubble.Padding.Right - bubble.BorderThickness.Left - bubble.BorderThickness.Right);
+            double horizontalChrome = kind == BubbleKind.Progress
+                ? 24
+                : (compact ? 22 : 28) + (finalAccentBar != null && finalAccentBar.Visibility == Visibility.Visible ? 3 : 0);
+            double maxInner = Math.Max(1, MaxWidth - horizontalChrome);
+            if (kind == BubbleKind.Progress)
+            {
+                rich.Width = maxInner;
+                return;
+            }
             string src = shownText ?? "";
-            bool shortInline = src.Length < 48 && src.IndexOf('\n') < 0 && src.IndexOf('|') < 0 && src.IndexOf("```", StringComparison.Ordinal) < 0;
+            bool shortInline = src.Length < 64 && src.IndexOf('\n') < 0 && src.IndexOf('|') < 0 && src.IndexOf("```", StringComparison.Ordinal) < 0;
             if (shortInline)
             {
-                double est = Math.Min(maxInner, Math.Max(110, src.Length * (compact ? 11.5 : 13.0) + 28));
-                rich.Width = est;
+                double measured = MeasureSingleLineWidth(src, compact ? 12.5 : 13.8);
+                rich.Width = Math.Min(maxInner, Math.Max(72, measured + 16));
             }
             else
             {
@@ -199,9 +492,30 @@ namespace CollaborationChatPreview
             }
         }
 
+        private double MeasureSingleLineWidth(string text, double fontSize)
+        {
+            try
+            {
+                double ppd = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+                var ft = new FormattedText(
+                    text,
+                    CultureInfo.CurrentUICulture,
+                    FlowDirection.LeftToRight,
+                    new Typeface(new FontFamily("Segoe UI, Microsoft YaHei UI"), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal),
+                    fontSize,
+                    Brushes.Black,
+                    ppd);
+                return Math.Ceiling(ft.WidthIncludingTrailingWhitespace);
+            }
+            catch
+            {
+                return text.Length * fontSize;
+            }
+        }
+
         private void ApplyReaderStyle(TextBoxBase box)
         {
-            bool highlighted = message.IsFinalReply && !message.Acknowledged;
+            bool highlighted = kind == BubbleKind.Standard && message.IsFinalReply && !message.Acknowledged;
             box.IsReadOnly = true;
             box.IsReadOnlyCaretVisible = false;
             box.BorderThickness = new Thickness(0);
@@ -209,7 +523,7 @@ namespace CollaborationChatPreview
             box.Background = Brushes.Transparent;
             box.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
             box.VerticalScrollBarVisibility = ScrollBarVisibility.Disabled;
-            box.SetResourceReference(Control.ForegroundProperty, highlighted ? "FinalReplyTextBrush" : "TextBrush");
+            box.SetResourceReference(Control.ForegroundProperty, highlighted ? "FinalReplyTextBrush" : kind == BubbleKind.Progress ? "MutedBrush" : "TextBrush");
             box.SetResourceReference(TextBoxBase.SelectionBrushProperty, "SelectionBrush");
 
             var menu = new ContextMenu();
@@ -231,7 +545,24 @@ namespace CollaborationChatPreview
             menu.Items.Add(copySource);
             box.ContextMenu = menu;
             presentation = box;
-            bubble.Child = box;
+
+            if (kind == BubbleKind.Progress)
+            {
+                progressBodyHost.Child = box;
+            }
+            else if (finalAccentBar != null)
+            {
+                var dock = new DockPanel { LastChildFill = true };
+                DockPanel.SetDock(finalAccentBar, Dock.Left);
+                dock.Children.Add(finalAccentBar);
+                contentPad = new Border { Child = box, Padding = compact ? new Thickness(9, 6, 9, 6) : new Thickness(12, 9, 12, 9) };
+                dock.Children.Add(contentPad);
+                bubble.Child = dock;
+            }
+            else
+            {
+                bubble.Child = box;
+            }
         }
     }
 }

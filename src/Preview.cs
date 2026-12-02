@@ -541,9 +541,33 @@ namespace CollaborationChatPreview
             pane.ApprovalButton.Click += (sender, args) => ShowApprovalMenu(pane);
             pane.QuotaButton.Click += (sender, args) => RefreshTelemetry(pane.PaneId);
             pane.OnRenameRequested = RenamePane;
+            if (data.IsMain)
+                pane.MentionCandidatesProvider = BuildMentionCandidates;
             pane.Composer.GotKeyboardFocus += (sender, args) => SetActivePaneFocus(data);
             pane.Container.PreviewMouseDown += (sender, args) => SetActivePaneFocus(data);
             return pane;
+        }
+
+        private IList<MentionCandidate> BuildMentionCandidates()
+        {
+            var list = new List<MentionCandidate>();
+            if (visiblePanes == null) return list;
+            foreach (ChatPane p in visiblePanes)
+            {
+                if (p.IsMain || p.Agent == AgentKind.None) continue;
+                bool isBusy = liveTurns.ContainsKey(p.Id) || pendingFollowups.Contains(p.Id);
+                string st = isBusy ? "运行中" : p.WorktreeParked ? "待合并" : "空闲";
+                list.Add(new MentionCandidate
+                {
+                    PaneId = p.Id,
+                    Name = PaneView.PaneTitle(p),
+                    Agent = p.Agent,
+                    Status = st,
+                    Busy = isBusy,
+                    WorktreeBranch = p.HasWorktree ? p.WorktreeBranch : null
+                });
+            }
+            return list;
         }
 
         private void SetActivePaneFocus(ChatPane data)

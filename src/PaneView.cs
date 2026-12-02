@@ -1,17 +1,31 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Markup;
+using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Media.Effects;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 
 namespace CollaborationChatPreview
 {
+    internal sealed class MentionCandidate
+    {
+        public string PaneId;
+        public string Name;
+        public AgentKind Agent;
+        public string Status;
+        public bool Busy;
+        public string WorktreeBranch;
+    }
+
     internal sealed class PaneView
     {
         public readonly ChatPane Data;
@@ -28,18 +42,28 @@ namespace CollaborationChatPreview
         public readonly Button ApprovalButton;
         public readonly Button QuotaButton;
         public readonly UniformGrid AgentChoices;
+        public readonly StackPanel RecentProjectsHost;
+        public readonly WrapPanel RecentProjectPills;
+        public readonly ContentControl WelcomeLogoHost;
         public readonly TextBox Composer;
 
         public Action<PaneView> OnRenameRequested;
         public Action<PaneView> OnFoldToggled;
+        public Func<IList<MentionCandidate>> MentionCandidatesProvider;
 
+        private readonly Border topAccentBar;
         private readonly ScrollViewer scroll;
         private readonly StackPanel messages;
+        private readonly Button scrollToBottomButton;
         private readonly Border collapsedSummary;
+        private readonly Ellipse collapsedStatusDot;
         private readonly TextBlock collapsedStatusLine;
         private readonly TextBlock collapsedPreviewLine;
         private readonly TextBlock collapsedMetaLine;
+        private readonly Border collapsedWorktreeTag;
+        private readonly TextBlock collapsedWorktreeText;
         private readonly TextBlock placeholder;
+        private readonly TextBlock charCounter;
         private readonly Button sendButton;
         private readonly Button stopButton;
         private readonly Border telemetryBar;
@@ -53,9 +77,7 @@ namespace CollaborationChatPreview
         private readonly TextBlock settingsCaption;
         private readonly TextBlock approvalCaption;
         private readonly TextBlock quotaCaption;
-        private readonly DockPanel runStatusRow;
         private readonly Ellipse runStatusDot;
-        private readonly TextBlock runStatusText;
         private readonly TextBlock runTimerText;
         private readonly Border activityBadge;
         private readonly TextBlock activity;
@@ -71,6 +93,7 @@ namespace CollaborationChatPreview
         private bool isActiveFocus;
         private bool singlePaneMode;
         private bool consumeWheelInCanvas;
+        private bool hasUnreadWhileScrolledUp;
         private AgentKind shownIcon;
         private ChatMessage streaming;
         private MessageBubble streamingBubble;
@@ -82,12 +105,26 @@ namespace CollaborationChatPreview
         private readonly DispatcherTimer resizeDebounce;
         private readonly Stopwatch runWatch = new Stopwatch();
         private int lastToolCount;
+        private string currentRunStatus = "就绪";
+        private string currentRunDetail = "当前空闲，等待任务。";
+        private string currentActivityText = "";
+        private string currentActivityBrush = "MutedBrush";
+        private string currentActivityDetail;
+        private string currentRunBrush = "CompleteBrush";
+
+        // @ mention popup state (main pane only)
+        private Popup mentionPopup;
+        private StackPanel mentionList;
+        private readonly List<MentionCandidate> filteredMentions = new List<MentionCandidate>();
+        private readonly List<Border> mentionRows = new List<Border>();
+        private int mentionSelectedIndex = -1;
+        private bool suppressMentionRefresh;
 
         public bool IsCollapsed { get { return isCollapsed; } }
         public bool IsBusy { get { return busy; } }
         public int LastToolCount { get { return lastToolCount; } }
         public TimeSpan RunElapsed { get { return runWatch.Elapsed; } }
-        public string CurrentRunStatus { get { return runStatusText.Text; } }
+        public string CurrentRunStatus { get { return currentRunStatus; } }
 
         public PaneView(ChatPane pane, Action<PaneView, string> onMessage, Action<PaneView> onStop, Func<bool> onRead)
         {
@@ -96,6 +133,7 @@ namespace CollaborationChatPreview
             using (Stream layout = typeof(PaneView).Assembly.GetManifestResourceStream("Pane.xaml"))
                 Container = (Border)XamlReader.Load(layout);
             Header = Element<Border>("PaneHeader");
+            topAccentBar = Element<Border>("TopAccentBar");
             Grab = Element<Border>("Grab");
             Options = Element<Button>("PaneOptions");
             CloseButton = Element<Button>("ClosePaneButton");
@@ -117,25 +155,31 @@ namespace CollaborationChatPreview
             QuotaButton = Element<Button>("QuotaButton");
             quotaIconHost = Element<ContentControl>("QuotaIconHost");
             quotaCaption = Element<TextBlock>("QuotaCaption");
-            runStatusRow = Element<DockPanel>("RunStatusRow");
             runStatusDot = Element<Ellipse>("RunStatusDot");
-            runStatusText = Element<TextBlock>("RunStatusText");
             runTimerText = Element<TextBlock>("RunTimerText");
             activityBadge = Element<Border>("ActivityBadge");
             activity = Element<TextBlock>("Activity");
             currentSettingsCaption = pane.SettingsCaption;
             AgentChoices = Element<UniformGrid>("AgentChoices");
+            RecentProjectsHost = Element<StackPanel>("RecentProjectsHost");
+            RecentProjectPills = Element<WrapPanel>("RecentProjectPills");
+            WelcomeLogoHost = Element<ContentControl>("WelcomeLogoHost");
             Composer = Element<TextBox>("Composer");
             sendButton = Element<Button>("SendButton");
             stopButton = Element<Button>("StopButton");
             scroll = Element<ScrollViewer>("MessageScroll");
             messages = Element<StackPanel>("Messages");
+            scrollToBottomButton = Element<Button>("ScrollToBottomButton");
             collapsedSummary = Element<Border>("CollapsedSummary");
+            collapsedStatusDot = Element<Ellipse>("CollapsedStatusDot");
             collapsedStatusLine = Element<TextBlock>("CollapsedStatusLine");
             collapsedPreviewLine = Element<TextBlock>("CollapsedPreviewLine");
             collapsedMetaLine = Element<TextBlock>("CollapsedMetaLine");
+            collapsedWorktreeTag = Element<Border>("CollapsedWorktreeTag");
+            collapsedWorktreeText = Element<TextBlock>("CollapsedWorktreeText");
             placeholder = Element<TextBlock>("Placeholder");
-            if (Data.IsMain) placeholder.Text = "写消息…  ·  @窗格名 直接派发";
+            charCounter = Element<TextBlock>("CharCounter");
+            if (Data.IsMain) placeholder.Text = "写消息…  ·  输入 @ 唤起副窗格派发";
             headerRow = (RowDefinition)Container.FindName("HeaderRow");
             inputArea = Element<Border>("InputArea");
 
@@ -143,11 +187,32 @@ namespace CollaborationChatPreview
             CloseButton.Content = UiIcons.Icon("close", 12.5, null, 1.9);
             ExpandButton.Content = UiIcons.Icon("expand", 13, null, 1.8);
             FoldButton.Content = UiIcons.Icon("chevron-up", 13, null, 1.9);
-            runtimeIconHost.Content = UiIcons.Icon("monitor", 12, null, 1.8);
-            worktreeIconHost.Content = UiIcons.Icon("branch", 12, null, 1.8);
-            settingsIconHost.Content = UiIcons.Icon("cpu", 12, null, 1.8);
-            approvalIconHost.Content = UiIcons.Icon("shield", 12, null, 1.8);
-            quotaIconHost.Content = UiIcons.Icon("gauge", 12, null, 1.8);
+            runtimeIconHost.Content = UiIcons.Icon("monitor", 11.5, null, 1.8);
+            worktreeIconHost.Content = UiIcons.Icon("branch", 11.5, null, 1.8);
+            settingsIconHost.Content = UiIcons.Icon("cpu", 11.5, null, 1.8);
+            approvalIconHost.Content = UiIcons.Icon("shield", 11.5, null, 1.8);
+            quotaIconHost.Content = UiIcons.Icon("gauge", 11.5, null, 1.8);
+            scrollToBottomButton.Content = UiIcons.Icon("arrow-down", 14, "TextBrush", 1.9);
+            scrollToBottomButton.SetResourceReference(Control.BorderBrushProperty, "MenuLineBrush");
+            if (WelcomeLogoHost != null)
+                WelcomeLogoHost.Content = UiIcons.Icon("sparkles", 18, "TransferBrush", 1.85);
+
+            scrollToBottomButton.Click += (sender, args) =>
+            {
+                hasUnreadWhileScrolledUp = false;
+                ScrollToEnd();
+                UpdateScrollToBottomButton();
+            };
+            scroll.ScrollChanged += (sender, args) => UpdateScrollToBottomButton();
+
+            collapsedSummary.MouseLeftButtonDown += (sender, args) =>
+            {
+                if (args.ClickCount == 2 && isCollapsed && OnFoldToggled != null)
+                {
+                    args.Handled = true;
+                    OnFoldToggled(this);
+                }
+            };
 
             Grab.MouseLeftButtonDown += (sender, args) =>
             {
@@ -194,7 +259,12 @@ namespace CollaborationChatPreview
                 ResizeMessages();
             };
 
-            Container.Unloaded += (sender, args) => { streamRefresh.Stop(); runClock.Stop(); };
+            Container.Unloaded += (sender, args) =>
+            {
+                streamRefresh.Stop();
+                runClock.Stop();
+                CloseMentionPopup();
+            };
             Container.Loaded += (sender, args) =>
             {
                 if (runWatch.IsRunning && !runClock.IsEnabled) runClock.Start();
@@ -211,6 +281,8 @@ namespace CollaborationChatPreview
             {
                 placeholder.Visibility = Composer.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
                 sendButton.IsEnabled = !string.IsNullOrWhiteSpace(Composer.Text);
+                UpdateCharCounter();
+                if (Data.IsMain && !suppressMentionRefresh) RefreshMentionPopup();
             };
             Composer.GotKeyboardFocus += (sender, args) =>
             {
@@ -220,11 +292,43 @@ namespace CollaborationChatPreview
             Composer.LostKeyboardFocus += (sender, args) =>
             {
                 inputArea.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
+                Container.Dispatcher.BeginInvoke(DispatcherPriority.Background, (Action)(() =>
+                {
+                    if (!Composer.IsKeyboardFocusWithin && (mentionPopup == null || !mentionPopup.IsMouseOver))
+                        CloseMentionPopup();
+                }));
             };
             DataObject.AddPastingHandler(Composer, ChatClipboard.PasteOriginal);
             SurfaceMenus.AddEditorMenu(Composer);
             Composer.PreviewKeyDown += (sender, args) =>
             {
+                if (mentionPopup != null && mentionPopup.IsOpen && filteredMentions.Count > 0)
+                {
+                    if (args.Key == Key.Down)
+                    {
+                        MoveMentionSelection(1);
+                        args.Handled = true;
+                        return;
+                    }
+                    if (args.Key == Key.Up)
+                    {
+                        MoveMentionSelection(-1);
+                        args.Handled = true;
+                        return;
+                    }
+                    if (args.Key == Key.Tab || (args.Key == Key.Enter && Keyboard.Modifiers == ModifierKeys.None))
+                    {
+                        ApplyMentionSelection();
+                        args.Handled = true;
+                        return;
+                    }
+                    if (args.Key == Key.Escape)
+                    {
+                        CloseMentionPopup();
+                        args.Handled = true;
+                        return;
+                    }
+                }
                 if (args.Key != Key.Enter || Keyboard.Modifiers != ModifierKeys.None) return;
                 args.Handled = true;
                 Send(onMessage);
@@ -237,6 +341,241 @@ namespace CollaborationChatPreview
                 messages.Children.Add(new MessageBubble(message, Data.IsMain, onRead));
             Refresh();
             ScrollToEnd();
+        }
+
+        private void UpdateCharCounter()
+        {
+            if (charCounter == null) return;
+            int len = Composer.Text == null ? 0 : Composer.Text.Length;
+            if (len < 8000)
+            {
+                charCounter.Visibility = Visibility.Collapsed;
+                return;
+            }
+            int limit = Data.IsMain && Composer.Text.StartsWith("@", StringComparison.Ordinal) ? 10000 : 12000;
+            charCounter.Text = string.Format("{0:0.0}k/{1}k", len / 1000.0, limit / 1000);
+            charCounter.SetResourceReference(TextBlock.ForegroundProperty, len > limit ? "ErrorBrush" : "AttentionBrush");
+            charCounter.Visibility = Visibility.Visible;
+        }
+
+        private void EnsureMentionPopup()
+        {
+            if (mentionPopup != null) return;
+            mentionList = new StackPanel();
+            var scroller = new ScrollViewer
+            {
+                Content = mentionList,
+                MaxHeight = 220,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+            };
+            var title = SurfaceMenus.Text("直接派发给副窗格（↑↓ 选择 · Enter / Tab 补全）", "MutedBrush", 10.5, true);
+            title.Margin = new Thickness(8, 5, 8, 5);
+            var dock = new DockPanel { LastChildFill = true };
+            DockPanel.SetDock(title, Dock.Top);
+            dock.Children.Add(title);
+            dock.Children.Add(scroller);
+
+            var card = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(4),
+                MinWidth = 256,
+                MaxWidth = 360,
+                Child = dock,
+                Effect = new DropShadowEffect { BlurRadius = 16, ShadowDepth = 3, Opacity = 0.28, Color = Colors.Black }
+            };
+            card.SetResourceReference(Border.BackgroundProperty, "MenuBrush");
+            card.SetResourceReference(Border.BorderBrushProperty, "MenuLineBrush");
+
+            mentionPopup = new Popup
+            {
+                PlacementTarget = inputArea,
+                Placement = PlacementMode.Top,
+                VerticalOffset = -4,
+                AllowsTransparency = true,
+                StaysOpen = true,
+                Focusable = false,
+                Child = card
+            };
+        }
+
+        private void RefreshMentionPopup()
+        {
+            if (!Data.IsMain || MentionCandidatesProvider == null || Data.Agent == AgentKind.None)
+            {
+                CloseMentionPopup();
+                return;
+            }
+            string text = Composer.Text ?? "";
+            int caret = Composer.CaretIndex;
+            if (!text.StartsWith("@", StringComparison.Ordinal) || caret <= 0)
+            {
+                CloseMentionPopup();
+                return;
+            }
+            string prefix = text.Substring(1, Math.Min(caret - 1, text.Length - 1));
+            if (prefix.IndexOfAny(new[] { ' ', '\t', '\r', '\n' }) >= 0)
+            {
+                CloseMentionPopup();
+                return;
+            }
+
+            IList<MentionCandidate> all = MentionCandidatesProvider();
+            if (all == null || all.Count == 0)
+            {
+                CloseMentionPopup();
+                return;
+            }
+
+            filteredMentions.Clear();
+            foreach (MentionCandidate c in all)
+            {
+                if (string.IsNullOrEmpty(prefix)
+                    || (c.Name != null && c.Name.IndexOf(prefix, StringComparison.OrdinalIgnoreCase) >= 0)
+                    || (c.PaneId != null && c.PaneId.IndexOf(prefix, StringComparison.OrdinalIgnoreCase) >= 0)
+                    || AgentName(c.Agent).IndexOf(prefix, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    filteredMentions.Add(c);
+                }
+            }
+
+            if (filteredMentions.Count == 0)
+            {
+                CloseMentionPopup();
+                return;
+            }
+
+            EnsureMentionPopup();
+            SyncPopupResources();
+            mentionList.Children.Clear();
+            mentionRows.Clear();
+            for (int i = 0; i < filteredMentions.Count; i++)
+            {
+                MentionCandidate candidate = filteredMentions[i];
+                int capturedIndex = i;
+                var rowDock = new DockPanel { LastChildFill = true };
+
+                if (!string.IsNullOrWhiteSpace(candidate.Status))
+                {
+                    var st = SurfaceMenus.Text(candidate.Status, candidate.Busy ? "AttentionBrush" : "MutedBrush", 10.5, candidate.Busy);
+                    st.VerticalAlignment = VerticalAlignment.Center;
+                    st.Margin = new Thickness(8, 0, 0, 0);
+                    DockPanel.SetDock(st, Dock.Right);
+                    rowDock.Children.Add(st);
+                }
+
+                FrameworkElement icon = SurfaceMenus.AgentIcon(candidate.Agent, 22);
+                icon.Margin = new Thickness(0, 0, 8, 0);
+                DockPanel.SetDock(icon, Dock.Left);
+                rowDock.Children.Add(icon);
+
+                var labelStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                var nameText = SurfaceMenus.Text(candidate.Name, "TextBrush", 12.2, true);
+                nameText.TextTrimming = TextTrimming.CharacterEllipsis;
+                labelStack.Children.Add(nameText);
+                if (!string.IsNullOrWhiteSpace(candidate.WorktreeBranch))
+                {
+                    var wtText = SurfaceMenus.Text(candidate.WorktreeBranch, "CompleteBrush", 10.2);
+                    wtText.TextTrimming = TextTrimming.CharacterEllipsis;
+                    labelStack.Children.Add(wtText);
+                }
+                rowDock.Children.Add(labelStack);
+
+                var rowBorder = new Border
+                {
+                    CornerRadius = new CornerRadius(7),
+                    Padding = new Thickness(8, 5, 8, 5),
+                    Margin = new Thickness(0, 1, 0, 1),
+                    Background = Brushes.Transparent,
+                    Cursor = Cursors.Hand,
+                    Child = rowDock
+                };
+                rowBorder.MouseEnter += (s, e) => HighlightMentionRow(capturedIndex);
+                rowBorder.MouseLeftButtonDown += (s, e) =>
+                {
+                    e.Handled = true;
+                    mentionSelectedIndex = capturedIndex;
+                    ApplyMentionSelection();
+                };
+                mentionRows.Add(rowBorder);
+                mentionList.Children.Add(rowBorder);
+            }
+
+            HighlightMentionRow(0);
+            mentionPopup.IsOpen = true;
+        }
+
+        private void SyncPopupResources()
+        {
+            if (mentionPopup == null) return;
+            var card = mentionPopup.Child as FrameworkElement;
+            if (card == null) return;
+            foreach (string key in new[] { "MenuBrush", "MenuLineBrush", "MenuHoverBrush", "TextBrush", "MutedBrush", "CompleteBrush", "AttentionBrush", "TransferBrush", "InputBrush" })
+            {
+                object val = Container.TryFindResource(key);
+                if (val != null) card.Resources[key] = val;
+            }
+        }
+
+        private void HighlightMentionRow(int index)
+        {
+            if (mentionRows.Count == 0) { mentionSelectedIndex = -1; return; }
+            mentionSelectedIndex = Math.Max(0, Math.Min(index, mentionRows.Count - 1));
+            for (int i = 0; i < mentionRows.Count; i++)
+            {
+                if (i == mentionSelectedIndex)
+                    mentionRows[i].SetResourceReference(Border.BackgroundProperty, "MenuHoverBrush");
+                else
+                    mentionRows[i].Background = Brushes.Transparent;
+            }
+        }
+
+        private void MoveMentionSelection(int delta)
+        {
+            if (mentionRows.Count == 0) return;
+            int next = (mentionSelectedIndex + delta + mentionRows.Count) % mentionRows.Count;
+            HighlightMentionRow(next);
+        }
+
+        private void ApplyMentionSelection()
+        {
+            if (mentionSelectedIndex < 0 || mentionSelectedIndex >= filteredMentions.Count) return;
+            MentionCandidate chosen = filteredMentions[mentionSelectedIndex];
+            string text = Composer.Text ?? "";
+            int caret = Composer.CaretIndex;
+            string rest = caret < text.Length ? text.Substring(caret) : "";
+            string insert = "@" + chosen.Name + (rest.StartsWith(" ", StringComparison.Ordinal) ? "" : " ");
+            suppressMentionRefresh = true;
+            try
+            {
+                Composer.Text = insert + rest;
+                Composer.CaretIndex = insert.Length;
+            }
+            finally
+            {
+                suppressMentionRefresh = false;
+            }
+            CloseMentionPopup();
+            Composer.Focus();
+        }
+
+        private void CloseMentionPopup()
+        {
+            if (mentionPopup != null) mentionPopup.IsOpen = false;
+            filteredMentions.Clear();
+            mentionRows.Clear();
+            mentionSelectedIndex = -1;
+        }
+
+        private void UpdateScrollToBottomButton()
+        {
+            if (scrollToBottomButton == null || isCollapsed) return;
+            bool scrolledUp = scroll.ScrollableHeight > 60 && (scroll.ScrollableHeight - scroll.VerticalOffset) > 72;
+            if (!scrolledUp) hasUnreadWhileScrolledUp = false;
+            scrollToBottomButton.Visibility = scrolledUp ? Visibility.Visible : Visibility.Collapsed;
+            scrollToBottomButton.SetResourceReference(Control.BorderBrushProperty, hasUnreadWhileScrolledUp ? "AccentBrush" : "MenuLineBrush");
         }
 
         public void SetSinglePaneMode(bool single)
@@ -339,7 +678,7 @@ namespace CollaborationChatPreview
             {
                 var icon = Element<ContentControl>("ProviderIcon");
                 icon.Visibility = selected ? Visibility.Visible : Visibility.Collapsed;
-                icon.Content = selected ? SurfaceMenus.AgentIcon(Data.Agent, 24) : null;
+                icon.Content = selected ? SurfaceMenus.AgentIcon(Data.Agent, 22) : null;
                 shownIcon = Data.Agent;
                 currentSettingsCaption = Data.SettingsCaption;
                 settingsAvailable = true;
@@ -362,15 +701,27 @@ namespace CollaborationChatPreview
             Element<StackPanel>("EmptyConversation").Visibility = selected && !isCollapsed && messages.Children.Count == 0 && streaming == null ? Visibility.Visible : Visibility.Collapsed;
             inputArea.Visibility = selected && !isCollapsed ? Visibility.Visible : Visibility.Collapsed;
             scroll.Visibility = selected && !isCollapsed ? Visibility.Visible : Visibility.Collapsed;
+            if (isCollapsed || !selected) scrollToBottomButton.Visibility = Visibility.Collapsed;
             if (selected && isCollapsed) UpdateCollapsedSummary();
         }
 
         public void UpdateCollapsedSummary()
         {
             if (!isCollapsed) return;
-            string statusLine = string.IsNullOrWhiteSpace(runStatusText.Text) ? "就绪" : runStatusText.Text;
+            string statusLine = string.IsNullOrWhiteSpace(currentRunStatus) ? "就绪" : currentRunStatus;
             if (!string.IsNullOrWhiteSpace(runTimerText.Text)) statusLine += " · " + runTimerText.Text;
             collapsedStatusLine.Text = statusLine;
+            collapsedStatusDot.SetResourceReference(Shape.FillProperty, busy ? "TransferBrush" : currentRunBrush);
+
+            if (Data.HasWorktree)
+            {
+                collapsedWorktreeText.Text = worktreeCaption.Text;
+                collapsedWorktreeTag.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                collapsedWorktreeTag.Visibility = Visibility.Collapsed;
+            }
 
             string preview = "暂无对话消息";
             if (streaming != null && !string.IsNullOrWhiteSpace(streaming.Text))
@@ -391,7 +742,6 @@ namespace CollaborationChatPreview
             collapsedPreviewLine.Text = preview;
 
             string meta = runtimeCaption.Text;
-            if (Data.HasWorktree) meta += "  ·  " + worktreeCaption.Text;
             if (!string.IsNullOrWhiteSpace(currentSettingsCaption)) meta += "  ·  " + currentSettingsCaption;
             collapsedMetaLine.Text = meta;
         }
@@ -429,7 +779,7 @@ namespace CollaborationChatPreview
         {
             string folder = ExtractFolderName(effectiveDirectory);
             string envPrefix = Data.UseSsh ? "SSH" : "本机";
-            runtimeIconHost.Content = UiIcons.Icon(Data.UseSsh ? "globe" : "monitor", 12, null, 1.8);
+            runtimeIconHost.Content = UiIcons.Icon(Data.UseSsh ? "globe" : "monitor", 11.5, null, 1.8);
             runtimeCaption.Text = string.IsNullOrEmpty(folder) ? envPrefix : envPrefix + " · " + folder;
             RuntimeButton.SetResourceReference(Control.ForegroundProperty, Data.UseSsh || isCustomOverride ? "TransferBrush" : "MutedBrush");
             string modeNote = Data.HasWorktree ? "（Git Worktree 隔离中）"
@@ -448,7 +798,7 @@ namespace CollaborationChatPreview
             int slash = Math.Max(trimmed.LastIndexOf('\\'), trimmed.LastIndexOf('/'));
             string name = slash >= 0 ? trimmed.Substring(slash + 1) : trimmed;
             if (string.IsNullOrWhiteSpace(name)) return null;
-            return name.Length > 15 ? name.Substring(0, 14) + "…" : name;
+            return name.Length > 14 ? name.Substring(0, 13) + "…" : name;
         }
 
         public void RefreshApprovalCaption()
@@ -483,6 +833,7 @@ namespace CollaborationChatPreview
         {
             string text = Composer.Text;
             if (Data.Agent == AgentKind.None || string.IsNullOrWhiteSpace(text)) return;
+            CloseMentionPopup();
             onMessage(this, text);
         }
 
@@ -494,6 +845,11 @@ namespace CollaborationChatPreview
             Refresh();
             ResizeMessages();
             if (follow) ScrollToEnd();
+            else
+            {
+                hasUnreadWhileScrolledUp = true;
+                UpdateScrollToBottomButton();
+            }
         }
 
         public void SetBusy(bool value)
@@ -508,6 +864,7 @@ namespace CollaborationChatPreview
             RuntimeButton.IsEnabled = !busy;
             WorktreeButton.IsEnabled = !busy;
             RefreshSettingsCaption();
+            SyncHeaderStatusVisual();
         }
 
         public void SetSettingsCaption(string value)
@@ -525,7 +882,7 @@ namespace CollaborationChatPreview
 
         public void SetQuota(string summary, string detail, string level, bool remember = true)
         {
-            quotaCaption.Text = string.IsNullOrWhiteSpace(summary) ? "额度: 待连接" : summary;
+            quotaCaption.Text = string.IsNullOrWhiteSpace(summary) ? "待连接" : summary;
             string brush = level == "warn" ? "AttentionBrush" : level == "ok" ? "CompleteBrush" : "MutedBrush";
             QuotaButton.SetResourceReference(Control.ForegroundProperty, brush);
             QuotaButton.ToolTip = string.IsNullOrWhiteSpace(detail)
@@ -558,17 +915,95 @@ namespace CollaborationChatPreview
             }
         }
 
+        private void SetTopAccentBar(bool visible, string brushKey, bool pulsing)
+        {
+            if (topAccentBar == null) return;
+            if (!visible)
+            {
+                topAccentBar.BeginAnimation(UIElement.OpacityProperty, null);
+                topAccentBar.Opacity = 1.0;
+                topAccentBar.Visibility = Visibility.Collapsed;
+                return;
+            }
+            topAccentBar.SetResourceReference(Border.BackgroundProperty, brushKey);
+            topAccentBar.Visibility = Visibility.Visible;
+            if (pulsing)
+            {
+                var anim = new DoubleAnimation(1.0, 0.35, new Duration(TimeSpan.FromMilliseconds(1050)))
+                {
+                    AutoReverse = true,
+                    RepeatBehavior = RepeatBehavior.Forever
+                };
+                Timeline.SetDesiredFrameRate(anim, 24);
+                topAccentBar.BeginAnimation(UIElement.OpacityProperty, anim);
+            }
+            else
+            {
+                topAccentBar.BeginAnimation(UIElement.OpacityProperty, null);
+                topAccentBar.Opacity = 0.9;
+            }
+        }
+
+        private void SyncHeaderStatusVisual()
+        {
+            string display;
+            string brush;
+            string tip;
+            bool showTimer = !string.IsNullOrWhiteSpace(runTimerText.Text);
+
+            if (busy || runWatch.IsRunning)
+            {
+                display = !string.IsNullOrWhiteSpace(currentRunStatus) && currentRunStatus != "就绪"
+                    ? currentRunStatus
+                    : (string.IsNullOrWhiteSpace(currentActivityText) ? "运行中" : currentActivityText);
+                brush = currentRunBrush == "AttentionBrush" ? "AttentionBrush" : "TransferBrush";
+                tip = string.IsNullOrWhiteSpace(currentRunDetail) ? display : currentRunDetail;
+                bool isApprovalWait = display.IndexOf("审批", StringComparison.Ordinal) >= 0;
+                SetTopAccentBar(true, isApprovalWait ? "AttentionBrush" : "TransferBrush", true);
+            }
+            else if (!string.IsNullOrWhiteSpace(currentActivityText))
+            {
+                display = currentActivityText;
+                brush = string.IsNullOrWhiteSpace(currentActivityBrush) ? "MutedBrush" : currentActivityBrush;
+                tip = !string.IsNullOrWhiteSpace(currentActivityDetail) ? currentActivityDetail
+                    : (!string.IsNullOrWhiteSpace(currentRunDetail) ? currentRunDetail : display);
+                bool showBar = brush == "ErrorBrush" || display == "待合并" || display.StartsWith("休眠", StringComparison.Ordinal);
+                SetTopAccentBar(showBar, brush, display.StartsWith("休眠", StringComparison.Ordinal));
+            }
+            else if (!string.IsNullOrWhiteSpace(currentRunStatus) && currentRunStatus != "就绪")
+            {
+                display = currentRunStatus;
+                brush = currentRunBrush;
+                tip = currentRunDetail;
+                SetTopAccentBar(brush == "ErrorBrush", brush, false);
+            }
+            else
+            {
+                display = "";
+                brush = "CompleteBrush";
+                tip = currentRunDetail;
+                SetTopAccentBar(false, "TransferBrush", false);
+            }
+
+            activity.Text = display;
+            activityBadge.Visibility = string.IsNullOrEmpty(display) ? Visibility.Collapsed : Visibility.Visible;
+            activity.SetResourceReference(TextBlock.ForegroundProperty, brush);
+            runStatusDot.SetResourceReference(Shape.FillProperty, brush);
+            runTimerText.Visibility = showTimer && !string.IsNullOrEmpty(display) ? Visibility.Visible : Visibility.Collapsed;
+            activityBadge.ToolTip = tip;
+        }
+
         public void ResetRunStatus()
         {
             runClock.Stop();
             runWatch.Reset();
             SetDotPulse(false);
             lastToolCount = 0;
-            runStatusText.Text = "就绪";
+            currentRunStatus = "就绪";
+            currentRunDetail = "当前空闲，等待任务。";
+            currentRunBrush = "CompleteBrush";
             runTimerText.Text = "";
-            runStatusRow.ToolTip = "当前空闲，等待任务。";
-            runStatusDot.SetResourceReference(Shape.FillProperty, "CompleteBrush");
-            runStatusText.SetResourceReference(TextBlock.ForegroundProperty, "CompleteBrush");
+            SyncHeaderStatusVisual();
             if (isCollapsed) UpdateCollapsedSummary();
         }
 
@@ -578,21 +1013,23 @@ namespace CollaborationChatPreview
             runWatch.Restart();
             runClock.Start();
             SetDotPulse(true);
-            runStatusText.Text = label;
-            runStatusRow.ToolTip = label;
-            runStatusDot.SetResourceReference(Shape.FillProperty, "AttentionBrush");
-            runStatusText.SetResourceReference(TextBlock.ForegroundProperty, "AttentionBrush");
+            currentRunStatus = label;
+            currentRunDetail = label;
+            currentRunBrush = "TransferBrush";
             UpdateRunTimerText();
+            SyncHeaderStatusVisual();
         }
 
         public void UpdateLiveStatus(string label, int toolCount, string detail)
         {
             if (toolCount > lastToolCount) lastToolCount = toolCount;
-            if (!string.IsNullOrWhiteSpace(label)) runStatusText.Text = label;
-            if (!string.IsNullOrWhiteSpace(detail)) runStatusRow.ToolTip = detail;
-            runStatusDot.SetResourceReference(Shape.FillProperty, "AttentionBrush");
-            runStatusText.SetResourceReference(TextBlock.ForegroundProperty, "AttentionBrush");
+            if (!string.IsNullOrWhiteSpace(label)) currentRunStatus = label;
+            if (!string.IsNullOrWhiteSpace(detail)) currentRunDetail = detail;
+            currentRunBrush = (!string.IsNullOrWhiteSpace(currentRunStatus) && currentRunStatus.IndexOf("审批", StringComparison.Ordinal) >= 0)
+                ? "AttentionBrush"
+                : "TransferBrush";
             UpdateRunTimerText();
+            SyncHeaderStatusVisual();
         }
 
         public void FinishRunStatus(bool success, bool cancelled, string errorDetail = null)
@@ -601,28 +1038,28 @@ namespace CollaborationChatPreview
             runWatch.Stop();
             SetDotPulse(false);
             string elapsed = FormatElapsed(runWatch.Elapsed);
-            string steps = lastToolCount > 0 ? string.Format(" · {0} 次工具", lastToolCount) : "";
+            string steps = lastToolCount > 0 ? string.Format(" · {0}步", lastToolCount) : "";
             if (success)
             {
-                runStatusText.Text = "本轮完成" + steps;
-                runStatusDot.SetResourceReference(Shape.FillProperty, "CompleteBrush");
-                runStatusText.SetResourceReference(TextBlock.ForegroundProperty, "CompleteBrush");
+                currentRunStatus = "本轮完成" + steps;
+                currentRunDetail = "本轮已完成（耗时 " + elapsed + (lastToolCount > 0 ? "，执行 " + lastToolCount + " 次工具" : "") + "）";
+                currentRunBrush = "CompleteBrush";
             }
             else if (cancelled)
             {
-                runStatusText.Text = "已停止" + steps;
-                runStatusDot.SetResourceReference(Shape.FillProperty, "MutedBrush");
-                runStatusText.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+                currentRunStatus = "已停止" + steps;
+                currentRunDetail = "本轮已停止（耗时 " + elapsed + "）";
+                currentRunBrush = "MutedBrush";
             }
             else
             {
                 bool isTimeout = !string.IsNullOrWhiteSpace(errorDetail) && errorDetail.IndexOf("超时", StringComparison.Ordinal) >= 0;
-                runStatusText.Text = (isTimeout ? "运行超时" : "运行失败") + steps;
-                if (!string.IsNullOrWhiteSpace(errorDetail)) runStatusRow.ToolTip = errorDetail;
-                runStatusDot.SetResourceReference(Shape.FillProperty, "ErrorBrush");
-                runStatusText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorBrush");
+                currentRunStatus = (isTimeout ? "运行超时" : "运行失败") + steps;
+                currentRunDetail = string.IsNullOrWhiteSpace(errorDetail) ? currentRunStatus : errorDetail;
+                currentRunBrush = "ErrorBrush";
             }
             runTimerText.Text = elapsed;
+            SyncHeaderStatusVisual();
             if (isCollapsed) UpdateCollapsedSummary();
         }
 
@@ -631,6 +1068,7 @@ namespace CollaborationChatPreview
             if (!runWatch.IsRunning) return;
             string elapsed = FormatElapsed(runWatch.Elapsed);
             runTimerText.Text = lastToolCount > 0 ? string.Format("{0} · {1}步", elapsed, lastToolCount) : elapsed;
+            runTimerText.Visibility = Visibility.Visible;
             if (isCollapsed) UpdateCollapsedSummary();
         }
 
@@ -643,17 +1081,17 @@ namespace CollaborationChatPreview
 
         private void RefreshSettingsCaption()
         {
-            settingsCaption.Text = string.IsNullOrEmpty(currentSettingsCaption) ? "模型: 默认" : currentSettingsCaption;
+            settingsCaption.Text = string.IsNullOrEmpty(currentSettingsCaption) ? "默认模型" : currentSettingsCaption;
             SettingsButton.ToolTip = busy ? "本轮结束后可以调整模型与权限设置" :
                 string.IsNullOrEmpty(currentSettingsCaption) ? "点击选择模型、思考强度、模式与权限" : currentSettingsCaption + "\n(点击切换)";
         }
 
         public void SetActivity(string text, string brush, string detail = null)
         {
-            activity.Text = text ?? "";
-            activityBadge.Visibility = string.IsNullOrEmpty(text) ? Visibility.Collapsed : Visibility.Visible;
-            activity.SetResourceReference(TextBlock.ForegroundProperty, brush);
-            activityBadge.ToolTip = detail;
+            currentActivityText = text ?? "";
+            currentActivityBrush = string.IsNullOrWhiteSpace(brush) ? "MutedBrush" : brush;
+            currentActivityDetail = detail;
+            SyncHeaderStatusVisual();
         }
 
         private sealed class ReplyStream
@@ -698,6 +1136,11 @@ namespace CollaborationChatPreview
                 Refresh();
                 ResizeMessages();
                 if (follow) ScrollToEnd();
+                else
+                {
+                    hasUnreadWhileScrolledUp = true;
+                    UpdateScrollToBottomButton();
+                }
             }
             if (!streamRefresh.IsEnabled) streamRefresh.Start();
             return true;
@@ -748,11 +1191,16 @@ namespace CollaborationChatPreview
             streamingBubble.Render();
             if (isCollapsed) UpdateCollapsedSummary();
             if (follow) ScrollToEnd();
+            else
+            {
+                hasUnreadWhileScrolledUp = true;
+                UpdateScrollToBottomButton();
+            }
         }
 
         private bool AtEnd()
         {
-            return scroll.ScrollableHeight - scroll.VerticalOffset <= 4;
+            return scroll.ScrollableHeight - scroll.VerticalOffset <= 6;
         }
 
         internal void ScrollToEnd()
@@ -766,14 +1214,14 @@ namespace CollaborationChatPreview
             if (compact != useCompactLayout)
             {
                 compact = useCompactLayout;
-                headerRow.Height = new GridLength(compact ? 35 : 42);
-                inputArea.Margin = compact ? new Thickness(6, 3, 6, 6) : new Thickness(12, 4, 12, 12);
+                headerRow.Height = new GridLength(compact ? 34 : 40);
+                inputArea.Margin = compact ? new Thickness(6, 3, 6, 6) : new Thickness(12, 4, 12, 11);
                 inputArea.Padding = new Thickness(compact ? 2 : 4);
-                messages.Margin = compact ? new Thickness(8, 6, 8, 2) : new Thickness(16, 14, 16, 8);
-                Composer.MinHeight = compact ? 28 : 38;
-                Composer.Padding = compact ? new Thickness(6, 4, 3, 4) : new Thickness(9, 8, 4, 7);
-                placeholder.Margin = compact ? new Thickness(8, 5, 4, 0) : new Thickness(11, 9, 4, 0);
-                sendButton.MinHeight = compact ? 26 : 32;
+                messages.Margin = compact ? new Thickness(8, 6, 8, 2) : new Thickness(16, 12, 16, 8);
+                Composer.MinHeight = compact ? 28 : 36;
+                Composer.Padding = compact ? new Thickness(6, 4, 3, 4) : new Thickness(9, 7, 4, 7);
+                placeholder.Margin = compact ? new Thickness(8, 5, 4, 0) : new Thickness(11, 8, 4, 0);
+                sendButton.MinHeight = compact ? 26 : 30;
                 ScrollToEnd();
             }
             bool narrow = Container.ActualWidth > 0 && Container.ActualWidth < 240;

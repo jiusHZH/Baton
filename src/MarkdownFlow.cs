@@ -3,9 +3,12 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Documents;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Navigation;
+using System.Windows.Threading;
 using Markdig;
 using Markdig.Syntax;
 using Markdig.Syntax.Inlines;
@@ -37,7 +40,7 @@ namespace CollaborationChatPreview
             {
                 PagePadding = new Thickness(0),
                 ColumnWidth = double.PositiveInfinity,
-                FontSize = compact ? 12 : 14,
+                FontSize = compact ? 12 : 13.5,
                 IsHyphenationEnabled = false
             };
             flow.SetResourceReference(TextElement.ForegroundProperty, "TextBrush");
@@ -69,23 +72,25 @@ namespace CollaborationChatPreview
             if (heading != null)
             {
                 Paragraph title = MakeParagraph(heading.Inline);
-                title.FontSize = (compact ? 13 : 15) + Math.Max(0, 3 - heading.Level) * (compact ? 1 : 2);
+                title.FontSize = (compact ? 13 : 14.5) + Math.Max(0, 3 - heading.Level) * (compact ? 1 : 1.8);
                 title.FontWeight = FontWeights.SemiBold;
-                title.Margin = new Thickness(0, compact ? 6 : 11, 0, compact ? 4 : 7);
+                title.Margin = new Thickness(0, compact ? 6 : 11, 0, compact ? 4 : 6);
                 return title;
             }
 
             var body = source as ParagraphBlock;
             if (body != null) return MakeParagraph(body.Inline);
+            var fenced = source as FencedCodeBlock;
+            if (fenced != null) return MakeCodeBlock(fenced.Lines.ToString(), fenced.Info);
             var code = source as CodeBlock;
-            if (code != null) return MakeCodeBlock(code.Lines.ToString());
+            if (code != null) return MakeCodeBlock(code.Lines.ToString(), null);
             var list = source as ListBlock;
             if (list != null) return MakeList(list);
             var table = source as Md.Table;
             if (table != null) return narrow ? RenderNarrowTable(table) : RenderTable(table);
             if (source is ThematicBreakBlock)
             {
-                var line = new Paragraph { FontSize = 1, Margin = new Thickness(0, 4, 0, 8), BorderThickness = new Thickness(0, 1, 0, 0) };
+                var line = new Paragraph { FontSize = 1, Margin = new Thickness(0, 6, 0, 10), BorderThickness = new Thickness(0, 1, 0, 0) };
                 line.SetResourceReference(WpfBlock.BorderBrushProperty, "MarkdownRuleBrush");
                 return line;
             }
@@ -96,10 +101,11 @@ namespace CollaborationChatPreview
                 AddBlocks(container, section.Blocks);
                 if (container is QuoteBlock)
                 {
-                    section.BorderThickness = new Thickness(2, 0, 0, 0);
-                    section.SetResourceReference(WpfBlock.BorderBrushProperty, "MarkdownRuleBrush");
-                    section.Padding = new Thickness(8, 1, 0, 1);
-                    section.Margin = new Thickness(0, 0, 0, 7);
+                    section.BorderThickness = new Thickness(3, 0, 0, 0);
+                    section.SetResourceReference(WpfBlock.BorderBrushProperty, "MainOutlineBrush");
+                    section.SetResourceReference(TextElement.BackgroundProperty, "ProgressBgBrush");
+                    section.Padding = new Thickness(10, 5, 8, 5);
+                    section.Margin = new Thickness(0, 2, 0, 8);
                 }
                 return section;
             }
@@ -111,34 +117,118 @@ namespace CollaborationChatPreview
         {
             var paragraph = new Paragraph
             {
-                Margin = new Thickness(0, 0, 0, compact ? 5 : 9),
-                LineHeight = compact ? 17 : 21
+                Margin = new Thickness(0, 0, 0, compact ? 5 : 8),
+                LineHeight = compact ? 17.5 : 21.5
             };
             AddInlines(source, paragraph.Inlines);
             return paragraph;
         }
 
-        private WpfBlock MakeCodeBlock(string source)
+        private WpfBlock MakeCodeBlock(string source, string rawInfo)
         {
-            string codeText = source.Replace("\r\n", "\n").TrimEnd('\r', '\n');
-            var paragraph = new Paragraph
+            string codeText = (source ?? "").Replace("\r\n", "\n").TrimEnd('\r', '\n');
+            string language = "";
+            if (!string.IsNullOrWhiteSpace(rawInfo))
             {
-                FontFamily = mono,
-                FontSize = compact ? 11.5 : 12.5,
-                LineHeight = compact ? 16 : 19,
-                Padding = compact ? new Thickness(8, 6, 8, 6) : new Thickness(11, 8, 11, 8),
-                Margin = new Thickness(0, 2, 0, compact ? 6 : 10),
-                BorderThickness = new Thickness(1)
-            };
-            paragraph.SetResourceReference(TextElement.BackgroundProperty, "MarkdownCodeBrush");
-            paragraph.SetResourceReference(WpfBlock.BorderBrushProperty, "LineBrush");
-            string[] lines = codeText.Split('\n');
-            for (int index = 0; index < lines.Length; index++)
-            {
-                if (index != 0) paragraph.Inlines.Add(new LineBreak());
-                paragraph.Inlines.Add(new Run(lines[index]));
+                string trimmed = rawInfo.Trim();
+                int space = trimmed.IndexOfAny(new[] { ' ', '\t' });
+                language = space > 0 ? trimmed.Substring(0, space) : trimmed;
             }
-            return paragraph;
+            string displayLang = string.IsNullOrEmpty(language) ? "code" : language.ToLowerInvariant();
+
+            var card = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                BorderThickness = new Thickness(1),
+                ClipToBounds = true
+            };
+            card.SetResourceReference(Border.BackgroundProperty, "MarkdownCodeBrush");
+            card.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
+
+            var stack = new StackPanel();
+
+            // Code header bar with language tag and copy button
+            var headerBar = new Border
+            {
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Padding = compact ? new Thickness(8, 3, 5, 3) : new Thickness(10, 4, 6, 4)
+            };
+            headerBar.SetResourceReference(Border.BackgroundProperty, "CodeHeaderBrush");
+            headerBar.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
+
+            var headerDock = new DockPanel { LastChildFill = true };
+            var copyBtn = new Button
+            {
+                Content = UiIcons.Label("copy", "复制", 11.5, "MutedBrush"),
+                MinHeight = 20,
+                Padding = new Thickness(6, 1.5, 6, 1.5),
+                FontSize = 10.8,
+                Cursor = Cursors.Hand,
+                ToolTip = "复制此代码块"
+            };
+            copyBtn.SetResourceReference(FrameworkElement.StyleProperty, "InlineMetaButton");
+            copyBtn.SetResourceReference(Control.ForegroundProperty, "MutedBrush");
+            string capturedCode = codeText;
+            copyBtn.Click += (s, e) =>
+            {
+                try { Clipboard.SetText(capturedCode); } catch { }
+                copyBtn.Content = UiIcons.Label("check", "已复制", 11.5, "CompleteBrush");
+                copyBtn.SetResourceReference(Control.ForegroundProperty, "CompleteBrush");
+                var reset = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
+                reset.Tick += (s2, e2) =>
+                {
+                    reset.Stop();
+                    copyBtn.Content = UiIcons.Label("copy", "复制", 11.5, "MutedBrush");
+                    copyBtn.SetResourceReference(Control.ForegroundProperty, "MutedBrush");
+                };
+                reset.Start();
+            };
+            DockPanel.SetDock(copyBtn, Dock.Right);
+            headerDock.Children.Add(copyBtn);
+
+            var langRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            FrameworkElement codeGlyph = UiIcons.Icon("code", 11.5, "MutedBrush", 1.7);
+            codeGlyph.Margin = new Thickness(0, 0, 5, 0);
+            langRow.Children.Add(codeGlyph);
+            var langText = new TextBlock
+            {
+                Text = displayLang,
+                FontFamily = mono,
+                FontSize = 10.8,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            langText.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+            langRow.Children.Add(langText);
+            headerDock.Children.Add(langRow);
+            headerBar.Child = headerDock;
+            stack.Children.Add(headerBar);
+
+            // Horizontally scrollable read-only code box
+            var codeBox = new TextBox
+            {
+                Text = codeText,
+                IsReadOnly = true,
+                IsReadOnlyCaretVisible = false,
+                FontFamily = mono,
+                FontSize = compact ? 11.2 : 12.2,
+                Padding = compact ? new Thickness(8, 6, 8, 6) : new Thickness(11, 8, 11, 9),
+                BorderThickness = new Thickness(0),
+                Background = Brushes.Transparent,
+                TextWrapping = TextWrapping.NoWrap,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
+            };
+            codeBox.SetResourceReference(Control.ForegroundProperty, "TextBrush");
+            codeBox.SetResourceReference(System.Windows.Controls.Primitives.TextBoxBase.SelectionBrushProperty, "SelectionBrush");
+            SurfaceMenus.AddEditorMenu(codeBox, true);
+            stack.Children.Add(codeBox);
+
+            card.Child = stack;
+            return new BlockUIContainer(card)
+            {
+                Margin = new Thickness(0, 3, 0, compact ? 6 : 10)
+            };
         }
 
         private System.Windows.Documents.List MakeList(ListBlock source)
@@ -149,7 +239,7 @@ namespace CollaborationChatPreview
                 MarkerStyle = source.IsOrdered ? TextMarkerStyle.Decimal : TextMarkerStyle.Disc,
                 StartIndex = int.TryParse(source.OrderedStart, out start) ? Math.Max(1, start) : 1,
                 MarkerOffset = compact ? 4 : 6,
-                Padding = new Thickness(compact ? 17 : 23, 0, 0, 0),
+                Padding = new Thickness(compact ? 17 : 22, 0, 0, 0),
                 Margin = new Thickness(0, 0, 0, compact ? 5 : 8)
             };
             foreach (ListItemBlock entry in source.OfType<ListItemBlock>())
@@ -164,7 +254,7 @@ namespace CollaborationChatPreview
 
         private WpfBlock RenderTable(Md.Table source)
         {
-            var table = new Table { CellSpacing = 0, Margin = new Thickness(0, 1, 0, 9) };
+            var table = new Table { CellSpacing = 0, Margin = new Thickness(0, 2, 0, 9) };
             int width = Math.Max(source.ColumnDefinitions.Count, source.OfType<Md.TableRow>().Select(row => row.Count).DefaultIfEmpty(0).Max());
             for (int index = 0; index < width; index++) table.Columns.Add(new TableColumn { Width = new GridLength(1, GridUnitType.Star) });
             var group = new TableRowGroup();
@@ -182,8 +272,9 @@ namespace CollaborationChatPreview
                         BorderThickness = new Thickness(1, topBorder, 0, 1),
                         FontWeight = entry.IsHeader ? FontWeights.SemiBold : FontWeights.Normal
                     };
-                    cell.SetResourceReference(TableCell.BorderBrushProperty, "MarkdownRuleBrush");
+                    cell.SetResourceReference(TableCell.BorderBrushProperty, "LineBrush");
                     if (entry.IsHeader) cell.SetResourceReference(TextElement.BackgroundProperty, "MarkdownHeaderBrush");
+                    else if (rowIndex % 2 == 0) cell.SetResourceReference(TextElement.BackgroundProperty, "ProgressBgBrush");
                     AddBlocks(node, cell.Blocks);
                     if (cell.Blocks.Count > 0) cell.Blocks.LastBlock.Margin = new Thickness(0);
                     row.Cells.Add(cell);
@@ -210,9 +301,9 @@ namespace CollaborationChatPreview
                 }
             foreach (Md.TableRow row in source.OfType<Md.TableRow>().Where(item => !item.IsHeader))
             {
-                var record = new Section { Padding = new Thickness(7, 4, 5, 3), BorderThickness = new Thickness(2, 0, 0, 0), Margin = new Thickness(0, 0, 0, 6) };
-                record.SetResourceReference(WpfBlock.BorderBrushProperty, "MarkdownRuleBrush");
-                record.SetResourceReference(TextElement.BackgroundProperty, "MarkdownHeaderBrush");
+                var record = new Section { Padding = new Thickness(8, 5, 6, 4), BorderThickness = new Thickness(2.5, 0, 0, 0), Margin = new Thickness(0, 0, 0, 6) };
+                record.SetResourceReference(WpfBlock.BorderBrushProperty, "MainOutlineBrush");
+                record.SetResourceReference(TextElement.BackgroundProperty, "ProgressBgBrush");
                 int position = 0;
                 foreach (Md.TableCell cell in row.OfType<Md.TableCell>())
                 {
@@ -255,7 +346,7 @@ namespace CollaborationChatPreview
             var code = source as CodeInline;
             if (code != null)
             {
-                var label = new Run(code.Content) { FontFamily = mono };
+                var label = new Run(" " + code.Content + " ") { FontFamily = mono, FontSize = compact ? 11.2 : 12.2 };
                 label.SetResourceReference(TextElement.BackgroundProperty, "MarkdownCodeBrush");
                 return label;
             }
