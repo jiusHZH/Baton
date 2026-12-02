@@ -170,7 +170,8 @@ namespace CollaborationChatPreview
                 else if (st == "approval") fill = warnBrush;
                 else if (st == "failed") fill = errBrush;
                 else if (st == "completed" || st == "returning") fill = okBrush;
-                dc.DrawRoundedRectangle(fill, null, r, 2.5, 2.5);
+                Pen nodeOutline = item.Item2 ? new Pen(Brushes.White, 1.0) : null;
+                dc.DrawRoundedRectangle(fill, nodeOutline, r, 2.5, 2.5);
             }
 
             if (!viewportWorld.IsEmpty)
@@ -328,18 +329,21 @@ namespace CollaborationChatPreview
 
             hudStack.Children.Add(MakeHudButton(ownerWindow, UiIcons.Icon("plus", 12.5), "放大画布 (Ctrl+滚轮)", () => ZoomAroundViewportCenter(zoom * 1.18)));
             hudStack.Children.Add(MakeHudSeparator());
+            hudStack.Children.Add(MakeHudButton(ownerWindow, UiIcons.Label("target", "主控", 12.5), "将视图平滑定位到主控卡片中心", CenterOnMainNode));
             hudStack.Children.Add(MakeHudButton(ownerWindow, UiIcons.Label("fit", "适应", 12.5), "自动缩放使全部节点完整可见 (双击空白画布)", () => FitToContent(true)));
-            hudStack.Children.Add(MakeHudButton(ownerWindow, UiIcons.Label("layout", "自动排布", 12.5), "按主左副右重新整齐排布所有节点", AutoArrangeAndFit));
+            hudStack.Children.Add(MakeHudButton(ownerWindow, UiIcons.Label("layout", "排布", 12.5), "按主左副右重新整齐排布所有节点", AutoArrangeAndFit));
 
             foldAllButton = MakeHudButton(ownerWindow, UiIcons.Label("chevron-up", "折叠", 12.5), "一键全部折叠为摘要卡 / 全部展开完整对话", ToggleFoldAll);
             hudStack.Children.Add(foldAllButton);
             hudStack.Children.Add(MakeHudSeparator());
 
-            gridToggleButton = MakeHudButton(ownerWindow, UiIcons.Label("grid", "网格", 12), "显示或隐藏画布点阵网格", ToggleGrid);
+            gridToggleButton = MakeHudButton(ownerWindow, UiIcons.Label("grid", "网格", 12), "显示或隐藏画布点阵网格", ToggleGrid, "ToggleChipButton");
             hudStack.Children.Add(gridToggleButton);
 
-            minimapToggleButton = MakeHudButton(ownerWindow, UiIcons.Label("map", "小地图", 12), "显示或隐藏右下角导航小地图", ToggleMinimap);
+            minimapToggleButton = MakeHudButton(ownerWindow, UiIcons.Label("map", "小地图", 12), "显示或隐藏右下角导航小地图", ToggleMinimap, "ToggleChipButton");
+            minimapToggleButton.Margin = new Thickness(3, 0, 0, 0);
             hudStack.Children.Add(minimapToggleButton);
+            SyncHudToggleStates();
 
             hudBar = new Border
             {
@@ -394,7 +398,7 @@ namespace CollaborationChatPreview
             };
         }
 
-        private static Button MakeHudButton(Window ownerWindow, object content, string tooltip, Action onClick)
+        private static Button MakeHudButton(Window ownerWindow, object content, string tooltip, Action onClick, string styleKey = "QuietButton")
         {
             var btn = new Button
             {
@@ -405,10 +409,23 @@ namespace CollaborationChatPreview
                 MinWidth = 26,
                 FontSize = 11.5
             };
-            var style = ownerWindow != null ? (ownerWindow.Content as FrameworkElement ?? ownerWindow).TryFindResource("QuietButton") as Style : null;
+            var style = ownerWindow != null ? (ownerWindow.Content as FrameworkElement ?? ownerWindow).TryFindResource(styleKey) as Style : null;
             if (style != null) btn.Style = style;
             btn.Click += (s, e) => onClick();
             return btn;
+        }
+
+        private void SyncHudToggleStates()
+        {
+            if (gridToggleButton != null) gridToggleButton.Tag = showGrid ? "active" : null;
+            if (minimapToggleButton != null) minimapToggleButton.Tag = showMinimap ? "active" : null;
+        }
+
+        private void CenterOnMainNode()
+        {
+            if (mainPaneView == null || !nodes.ContainsKey(mainPaneView.PaneId)) return;
+            Rect r = GetNodeRect(nodes[mainPaneView.PaneId]);
+            NavigateWorldCenter(new Point(r.X + r.Width * 0.5, r.Y + r.Height * 0.5));
         }
 
         private static Border MakeHudSeparator()
@@ -531,6 +548,7 @@ namespace CollaborationChatPreview
                     showMinimap = true;
                 }
                 minimap.Visibility = showMinimap ? Visibility.Visible : Visibility.Collapsed;
+                SyncHudToggleStates();
             }
 
             if (root.Parent != host)
@@ -786,7 +804,11 @@ namespace CollaborationChatPreview
                 double dxScreen = curr.X - entry.DragStartScreen.X;
                 double dyScreen = curr.Y - entry.DragStartScreen.Y;
                 if (!entry.Dragging && Math.Abs(dxScreen) < 4 && Math.Abs(dyScreen) < 4) return;
-                entry.Dragging = true;
+                if (!entry.Dragging)
+                {
+                    entry.Dragging = true;
+                    SetCardElevation(entry.ShadowHost, true);
+                }
                 pane.Data.CanvasNode.X = entry.DragStartX + dxScreen / zoom;
                 pane.Data.CanvasNode.Y = entry.DragStartY + dyScreen / zoom;
                 Canvas.SetLeft(entry.Frame, pane.Data.CanvasNode.X);
@@ -801,13 +823,21 @@ namespace CollaborationChatPreview
                 if (entry.Dragging)
                 {
                     entry.Dragging = false;
-                    if (Math.Abs(zoom - 1.0) < 0.005)
+                    SetCardElevation(entry.ShadowHost, false);
+                    bool snapToGrid = (Keyboard.Modifiers & ModifierKeys.Alt) == 0;
+                    if (snapToGrid)
+                    {
+                        const double snap = 16.0;
+                        pane.Data.CanvasNode.X = Math.Round(pane.Data.CanvasNode.X / snap) * snap;
+                        pane.Data.CanvasNode.Y = Math.Round(pane.Data.CanvasNode.Y / snap) * snap;
+                    }
+                    else if (Math.Abs(zoom - 1.0) < 0.005)
                     {
                         pane.Data.CanvasNode.X = Math.Round(pane.Data.CanvasNode.X);
                         pane.Data.CanvasNode.Y = Math.Round(pane.Data.CanvasNode.Y);
-                        Canvas.SetLeft(entry.Frame, pane.Data.CanvasNode.X);
-                        Canvas.SetTop(entry.Frame, pane.Data.CanvasNode.Y);
                     }
+                    Canvas.SetLeft(entry.Frame, pane.Data.CanvasNode.X);
+                    Canvas.SetTop(entry.Frame, pane.Data.CanvasNode.Y);
                     UpdateEdges(lastEdgeStates);
                     if (onChanged != null) onChanged();
                 }
@@ -1061,10 +1091,20 @@ namespace CollaborationChatPreview
             foldAllButton.Content = UiIcons.Label(anyExpanded ? "chevron-up" : "chevron-down", anyExpanded ? "全部折叠" : "全部展开", 12.5);
         }
 
+        private static void SetCardElevation(Border shadowHost, bool lifted)
+        {
+            var fx = shadowHost.Effect as DropShadowEffect;
+            if (fx == null) return;
+            fx.BlurRadius = lifted ? 28 : 18;
+            fx.ShadowDepth = lifted ? 8 : 4;
+            fx.Opacity = lifted ? 0.34 : 0.22;
+        }
+
         private void ToggleGrid()
         {
             showGrid = !showGrid;
             dotGrid.UpdateTransform(zoom, offsetX, offsetY, showGrid);
+            SyncHudToggleStates();
             PersistViewport();
         }
 
@@ -1072,6 +1112,7 @@ namespace CollaborationChatPreview
         {
             showMinimap = !showMinimap;
             minimap.Visibility = showMinimap ? Visibility.Visible : Visibility.Collapsed;
+            SyncHudToggleStates();
             if (showMinimap) RefreshMinimap();
             PersistViewport();
         }

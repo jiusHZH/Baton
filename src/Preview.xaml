@@ -620,28 +620,50 @@
 
     <Grid x:Name="HistoryLayer" Grid.RowSpan="3" Panel.ZIndex="5" Visibility="Collapsed">
         <Border x:Name="HistoryBackdrop" Background="{DynamicResource ScrimBrush}" />
-        <Border HorizontalAlignment="Left" Width="320" Margin="0,50,0,0" CornerRadius="0,12,0,0" Background="{DynamicResource MenuBrush}"
+        <Border x:Name="HistoryDrawer" HorizontalAlignment="Left" Width="344" Margin="0,48,0,0" CornerRadius="0,12,0,0" Background="{DynamicResource MenuBrush}"
                 BorderBrush="{DynamicResource MenuLineBrush}" BorderThickness="0,1,1,0">
+            <Border.RenderTransform>
+                <TranslateTransform x:Name="HistorySlide" X="0" />
+            </Border.RenderTransform>
             <Border.Effect>
-                <DropShadowEffect BlurRadius="18" ShadowDepth="4" Opacity="0.26" Color="#000000" />
+                <DropShadowEffect BlurRadius="22" ShadowDepth="4" Opacity="0.30" Color="#000000" />
             </Border.Effect>
-            <Grid Margin="14">
+            <Grid Margin="14,12,14,14">
                 <Grid.RowDefinitions>
+                    <RowDefinition Height="36" />
                     <RowDefinition Height="40" />
-                    <RowDefinition Height="38" />
+                    <RowDefinition Height="36" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
                 <DockPanel LastChildFill="True">
                     <Button x:Name="CloseHistoryButton" DockPanel.Dock="Right" Style="{StaticResource QuietButton}" MinWidth="28" MinHeight="28" Padding="5"
                             ToolTip="关闭历史记录 (Esc)" AutomationProperties.Name="关闭历史记录" VerticalAlignment="Center" />
-                    <TextBlock Text="历史记录" FontSize="17" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" Margin="4,0,0,0" VerticalAlignment="Center" />
+                    <TextBlock Text="历史记录" FontSize="16" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" Margin="2,0,0,0" VerticalAlignment="Center" />
                 </DockPanel>
-                <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="2,0,0,3">
-                    <Button x:Name="RecentHistoryButton" Content="最近" Style="{StaticResource QuietButton}" MinWidth="68" Margin="0,0,6,0" />
-                    <Button x:Name="ArchivedHistoryButton" Content="已归档" Style="{StaticResource QuietButton}" MinWidth="78" />
-                </StackPanel>
-                <ScrollViewer Grid.Row="2" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
-                    <StackPanel x:Name="HistoryList" Margin="0,8,0,0" />
+                <Border Grid.Row="1" Margin="0,4,0,4" CornerRadius="8" Background="{DynamicResource InputBrush}"
+                        BorderBrush="{DynamicResource LineBrush}" BorderThickness="1" Padding="8,0">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <ContentControl x:Name="HistorySearchIcon" VerticalAlignment="Center" Margin="0,0,6,0" IsHitTestVisible="False" />
+                        <TextBox x:Name="HistorySearchBox" Grid.Column="1" Style="{DynamicResource EditorTextBox}" BorderThickness="0" Background="Transparent"
+                                 Foreground="{DynamicResource TextBrush}" CaretBrush="{DynamicResource TextBrush}" FontSize="12" Padding="0,6,0,6"
+                                 VerticalContentAlignment="Center" AutomationProperties.Name="搜索历史对话" />
+                        <TextBlock x:Name="HistorySearchPlaceholder" Grid.Column="1" Text="搜索对话标题或项目…" FontSize="12"
+                                   Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" IsHitTestVisible="False" />
+                    </Grid>
+                </Border>
+                <Border Grid.Row="2" Margin="0,2,0,4" CornerRadius="8" Padding="2.5"
+                        Background="{DynamicResource SegmentTrackBrush}" BorderBrush="{DynamicResource LineBrush}" BorderThickness="1">
+                    <UniformGrid Columns="2">
+                        <Button x:Name="RecentHistoryButton" Content="最近" Style="{StaticResource SegmentedButton}" />
+                        <Button x:Name="ArchivedHistoryButton" Content="已归档" Style="{StaticResource SegmentedButton}" Margin="2,0,0,0" />
+                    </UniformGrid>
+                </Border>
+                <ScrollViewer Grid.Row="3" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                    <StackPanel x:Name="HistoryList" Margin="0,6,0,0" />
                 </ScrollViewer>
             </Grid>
         </Border>

@@ -81,6 +81,10 @@ namespace CollaborationChatPreview
         private readonly Button canvasModeButton;
         private readonly StackPanel historyList;
         private readonly Grid historyLayer;
+        private readonly Border historyBackdrop;
+        private readonly TranslateTransform historySlide;
+        private readonly TextBox historySearchBox;
+        private readonly TextBlock historySearchPlaceholder;
         private readonly Grid transitionOverlay;
         private readonly RotateTransform transitionSpinnerRotate;
         private readonly TextBlock transitionLabel;
@@ -137,6 +141,22 @@ namespace CollaborationChatPreview
             canvasModeButton = Element<Button>("CanvasModeButton");
             historyList = Element<StackPanel>("HistoryList");
             historyLayer = Element<Grid>("HistoryLayer");
+            historyBackdrop = Element<Border>("HistoryBackdrop");
+            historySlide = (TranslateTransform)view.FindName("HistorySlide");
+            historySearchBox = Element<TextBox>("HistorySearchBox");
+            historySearchPlaceholder = Element<TextBlock>("HistorySearchPlaceholder");
+            var searchIconHost = Element<ContentControl>("HistorySearchIcon");
+            if (searchIconHost != null) searchIconHost.Content = UiIcons.Icon("search", 13, "MutedBrush", 1.8);
+            if (historySearchBox != null)
+            {
+                SurfaceMenus.AddEditorMenu(historySearchBox);
+                historySearchBox.TextChanged += (sender, args) =>
+                {
+                    if (historySearchPlaceholder != null)
+                        historySearchPlaceholder.Visibility = string.IsNullOrEmpty(historySearchBox.Text) ? Visibility.Visible : Visibility.Collapsed;
+                    RenderHistory();
+                };
+            }
             transitionOverlay = Element<Grid>("TransitionOverlay");
             var spinnerArc = Element<System.Windows.Shapes.Path>("TransitionSpinnerArc");
             transitionSpinnerRotate = new RotateTransform(0);
@@ -517,21 +537,10 @@ namespace CollaborationChatPreview
         {
             var pane = new PaneView(data, SendLive, StopLive, Persist);
             if (data.IsMain)
-                foreach (AgentKind agent in Agents)
-                {
-                    var choice = new Button
-                    {
-                        Content = SurfaceMenus.AgentRow(agent),
-                        Style = (Style)view.Resources["ChipButton"],
-                        MinHeight = 50,
-                        HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                        Padding = new Thickness(10, 7, 10, 7),
-                        Margin = new Thickness(5)
-                    };
-                    AutomationProperties.SetName(choice, PaneView.AgentName(agent));
-                    choice.Click += (sender, args) => SelectMainAgent(agent);
-                    pane.AgentChoices.Children.Add(choice);
-                }
+            {
+                PopulateWelcomeChoices(pane);
+                PopulateWelcomeRecentProjects(pane);
+            }
             pane.Options.Click += (sender, args) => ShowPaneMenu(pane);
             pane.CloseButton.Click += (sender, args) => ClosePane(pane.Data);
             pane.ExpandButton.Click += (sender, args) => ToggleExpandPane(pane);
@@ -546,6 +555,136 @@ namespace CollaborationChatPreview
             pane.Composer.GotKeyboardFocus += (sender, args) => SetActivePaneFocus(data);
             pane.Container.PreviewMouseDown += (sender, args) => SetActivePaneFocus(data);
             return pane;
+        }
+
+        private void PopulateWelcomeChoices(PaneView pane)
+        {
+            if (pane == null || pane.AgentChoices == null) return;
+            pane.AgentChoices.Children.Clear();
+            OrchestratorPolicy policy = EffectivePolicy();
+            foreach (AgentKind agent in Agents)
+            {
+                AgentKind captured = agent;
+                AgentRolePreference role = policy.RoleFor(agent);
+                var choice = new Button
+                {
+                    Content = BuildWelcomeAgentCard(agent, role),
+                    Style = (Style)view.Resources["ChipButton"],
+                    MinHeight = 76,
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                    Padding = new Thickness(11, 9, 11, 9),
+                    Margin = new Thickness(5)
+                };
+                AutomationProperties.SetName(choice, PaneView.AgentName(agent));
+                choice.Click += (sender, args) => SelectMainAgent(captured);
+                pane.AgentChoices.Children.Add(choice);
+            }
+        }
+
+        private static FrameworkElement BuildWelcomeAgentCard(AgentKind agent, AgentRolePreference role)
+        {
+            var stack = new StackPanel();
+            var topRow = new DockPanel { LastChildFill = true };
+
+            if (role != null)
+            {
+                var badges = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                var pBadge = new Border
+                {
+                    CornerRadius = new CornerRadius(5),
+                    Padding = new Thickness(5, 1, 5, 1),
+                    BorderThickness = new Thickness(1),
+                    Margin = new Thickness(4, 0, 0, 0)
+                };
+                pBadge.SetResourceReference(Border.BackgroundProperty, role.Priority == 1 ? "ActivePillBgBrush" : "InputBrush");
+                pBadge.SetResourceReference(Border.BorderBrushProperty, role.Priority == 1 ? "ActivePillBorderBrush" : "LineBrush");
+                pBadge.Child = SurfaceMenus.Text("P" + role.Priority, role.Priority == 1 ? "TransferBrush" : "MutedBrush", 10, true);
+                badges.Children.Add(pBadge);
+
+                if (!role.AllowAutoSpawn)
+                {
+                    var gateBadge = new Border
+                    {
+                        CornerRadius = new CornerRadius(5),
+                        Padding = new Thickness(5, 1, 5, 1),
+                        BorderThickness = new Thickness(1),
+                        Margin = new Thickness(4, 0, 0, 0)
+                    };
+                    gateBadge.SetResourceReference(Border.BackgroundProperty, "InputBrush");
+                    gateBadge.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
+                    gateBadge.Child = SurfaceMenus.Text("仅点名", "AttentionBrush", 9.8, true);
+                    badges.Children.Add(gateBadge);
+                }
+                DockPanel.SetDock(badges, Dock.Right);
+                topRow.Children.Add(badges);
+            }
+
+            FrameworkElement icon = SurfaceMenus.AgentIcon(agent, 28);
+            icon.Margin = new Thickness(0, 0, 9, 0);
+            DockPanel.SetDock(icon, Dock.Left);
+            topRow.Children.Add(icon);
+
+            var titleStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            var nameText = SurfaceMenus.Text(PaneView.AgentName(agent), "TextBrush", 13.5, true);
+            nameText.TextTrimming = TextTrimming.CharacterEllipsis;
+            titleStack.Children.Add(nameText);
+
+            string modelHint = role != null && !string.IsNullOrWhiteSpace(role.DefaultModel)
+                ? role.DefaultModel
+                : AgentCatalog.Get(agent).FullName;
+            var modelText = SurfaceMenus.Text(modelHint, "MutedBrush", 10.8);
+            modelText.TextTrimming = TextTrimming.CharacterEllipsis;
+            modelText.Margin = new Thickness(0, 1, 0, 0);
+            titleStack.Children.Add(modelText);
+
+            topRow.Children.Add(titleStack);
+            stack.Children.Add(topRow);
+
+            string desc = role != null && !string.IsNullOrWhiteSpace(role.Description)
+                ? role.Description.Trim()
+                : AgentCatalog.Get(agent).FullName;
+            if (desc.Length > 42) desc = desc.Substring(0, 41) + "…";
+            var descText = SurfaceMenus.Text(desc, "MutedBrush", 11);
+            descText.TextTrimming = TextTrimming.CharacterEllipsis;
+            descText.Margin = new Thickness(0, 7, 0, 0);
+            descText.Opacity = 0.88;
+            stack.Children.Add(descText);
+
+            return stack;
+        }
+
+        private void PopulateWelcomeRecentProjects(PaneView pane)
+        {
+            if (pane == null || pane.RecentProjectsHost == null || pane.RecentProjectPills == null) return;
+            pane.RecentProjectPills.Children.Clear();
+            var recent = AllKnownProjects().Take(4).ToList();
+            if (recent.Count == 0)
+            {
+                pane.RecentProjectsHost.Visibility = Visibility.Collapsed;
+                return;
+            }
+            pane.RecentProjectsHost.Visibility = Visibility.Visible;
+            foreach (KnownProject proj in recent)
+            {
+                KnownProject captured = proj;
+                bool active = (!captured.UseSsh && string.Equals(workspace.ProjectDirectory, captured.Path, StringComparison.OrdinalIgnoreCase))
+                    || (captured.UseSsh && workspace.Ssh != null && string.Equals(workspace.Ssh.Directory, captured.Path, StringComparison.Ordinal));
+                var pill = new Button
+                {
+                    Content = UiIcons.Label(captured.UseSsh ? "globe" : "folder", captured.Name, 12, active ? "TransferBrush" : "MutedBrush"),
+                    Style = (Style)view.Resources["ToggleChipButton"],
+                    Tag = active ? "active" : null,
+                    Margin = new Thickness(3),
+                    Padding = new Thickness(9, 4, 9, 4),
+                    ToolTip = (captured.UseSsh ? "SSH (" + captured.SshHost + "): " : "本机: ") + captured.Path + "\n点击绑定为当前对话项目"
+                };
+                pill.Click += (sender, args) =>
+                {
+                    ApplyKnownProject(captured);
+                    PopulateWelcomeRecentProjects(pane);
+                };
+                pane.RecentProjectPills.Children.Add(pill);
+            }
         }
 
         private IList<MentionCandidate> BuildMentionCandidates()
@@ -784,48 +923,153 @@ namespace CollaborationChatPreview
 
         private void ShowHistory()
         {
+            if (historySearchBox != null) historySearchBox.Text = "";
             RenderHistory();
             historyLayer.Visibility = Visibility.Visible;
-            Element<Button>("CloseHistoryButton").Focus();
+            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+            if (historyBackdrop != null)
+            {
+                historyBackdrop.Opacity = 0;
+                historyBackdrop.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, new Duration(TimeSpan.FromMilliseconds(160))) { EasingFunction = ease });
+            }
+            if (historySlide != null)
+            {
+                historySlide.X = -28;
+                historySlide.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(-28, 0, new Duration(TimeSpan.FromMilliseconds(180))) { EasingFunction = ease });
+            }
+            if (historySearchBox != null) historySearchBox.Focus();
+            else Element<Button>("CloseHistoryButton").Focus();
         }
 
         private void RenderHistory()
         {
-            Element<Button>("RecentHistoryButton").SetResourceReference(Button.BackgroundProperty, showArchivedHistory ? "PanelBrush" : "MenuHoverBrush");
-            Element<Button>("ArchivedHistoryButton").SetResourceReference(Button.BackgroundProperty, showArchivedHistory ? "MenuHoverBrush" : "PanelBrush");
+            int recentCount = state.Conversations.Count(item => !item.ArchivedAt.HasValue);
+            int archivedCount = state.Conversations.Count(item => item.ArchivedAt.HasValue);
+            var recentBtn = Element<Button>("RecentHistoryButton");
+            var archivedBtn = Element<Button>("ArchivedHistoryButton");
+            recentBtn.Content = "最近 (" + recentCount + ")";
+            archivedBtn.Content = "已归档 (" + archivedCount + ")";
+            recentBtn.Tag = showArchivedHistory ? null : "active";
+            archivedBtn.Tag = showArchivedHistory ? "active" : null;
+
+            string query = historySearchBox == null ? "" : (historySearchBox.Text ?? "").Trim();
             historyList.Children.Clear();
-            var entries = state.Conversations.Where(item => item.ArchivedAt.HasValue == showArchivedHistory).OrderByDescending(item => item.UpdatedAt).ToList();
+            var entries = state.Conversations
+                .Where(item => item.ArchivedAt.HasValue == showArchivedHistory)
+                .Where(item => string.IsNullOrEmpty(query)
+                    || (item.Title != null && item.Title.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
+                    || (item.ProjectDirectory != null && item.ProjectDirectory.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
+                    || (item.Ssh != null && item.Ssh.Directory != null && item.Ssh.Directory.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0))
+                .OrderByDescending(item => item.UpdatedAt)
+                .ToList();
+
             if (entries.Count == 0)
             {
-                var empty = new TextBlock { Text = showArchivedHistory ? "还没有归档的对话。" : "还没有保存的对话。", Margin = new Thickness(7, 12, 0, 0) };
+                string emptyText = !string.IsNullOrEmpty(query)
+                    ? "没有匹配“" + query + "”的历史对话。"
+                    : (showArchivedHistory ? "还没有归档的对话。" : "还没有保存的对话。");
+                var empty = new TextBlock { Text = emptyText, Margin = new Thickness(7, 14, 0, 0), FontSize = 12 };
                 empty.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
                 historyList.Children.Add(empty);
+                return;
             }
+
+            DateTime today = DateTime.Now.Date;
+            DateTime weekAgo = today.AddDays(-7);
+            string lastGroup = null;
+
             foreach (Conversation item in entries)
             {
+                DateTime localTime = item.UpdatedAt.ToLocalTime();
+                string group = localTime.Date == today ? "今天" : localTime.Date >= weekAgo ? "最近 7 天" : "更早";
+                if (group != lastGroup)
+                {
+                    lastGroup = group;
+                    var groupLabel = SurfaceMenus.Text(group, "MutedBrush", 10.8, true);
+                    groupLabel.Margin = new Thickness(6, historyList.Children.Count == 0 ? 2 : 10, 0, 5);
+                    groupLabel.Opacity = 0.85;
+                    historyList.Children.Add(groupLabel);
+                }
+
                 ChatPane main = item.Panes == null ? null : item.Panes.FirstOrDefault(pane => pane.IsMain);
                 AgentKind agent = main == null ? AgentKind.None : main.Agent;
-                var title = SurfaceMenus.Text(item.Title, "TextBrush", 13, true);
+                int openPanes = item.Panes == null ? 0 : item.Panes.Count(p => !p.IsClosed && p.Agent != AgentKind.None);
+                bool hasWt = item.Panes != null && item.Panes.Any(p => !p.IsClosed && p.HasWorktree);
+                string projName = !string.IsNullOrWhiteSpace(item.ProjectDirectory)
+                    ? ProjectFolderName(item.ProjectDirectory)
+                    : (item.Ssh != null && item.Ssh.IsConfigured ? ProjectFolderName(item.Ssh.Directory) : null);
+
+                var title = SurfaceMenus.Text(item.Title, "TextBrush", 12.8, true);
                 title.TextTrimming = TextTrimming.CharacterEllipsis;
-                string metadata = (agent == AgentKind.None ? "" : PaneView.PaneTitle(main) + "  ·  ") + item.UpdatedAt.ToLocalTime().ToString("M月d日 HH:mm");
-                var date = SurfaceMenus.Text(metadata, "MutedBrush", 11);
-                date.Margin = new Thickness(0, 4, 0, 0);
+
+                var metaParts = new List<string>();
+                if (agent != AgentKind.None) metaParts.Add(PaneView.PaneTitle(main));
+                if (!string.IsNullOrWhiteSpace(projName)) metaParts.Add(projName);
+                if (openPanes > 1) metaParts.Add(openPanes + " 窗格");
+                metaParts.Add(localTime.Date == today ? localTime.ToString("HH:mm") : localTime.ToString("M月d日"));
+
+                var metaRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 3, 0, 0) };
+                if (hasWt)
+                {
+                    var wtDot = new System.Windows.Shapes.Ellipse
+                    {
+                        Width = 6,
+                        Height = 6,
+                        Margin = new Thickness(0, 0, 5, 0),
+                        VerticalAlignment = VerticalAlignment.Center,
+                        ToolTip = "包含 Git Worktree 隔离分支"
+                    };
+                    wtDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "CompleteBrush");
+                    metaRow.Children.Add(wtDot);
+                }
+                var date = SurfaceMenus.Text(string.Join(" · ", metaParts), "MutedBrush", 10.8);
+                date.TextTrimming = TextTrimming.CharacterEllipsis;
+                metaRow.Children.Add(date);
+
                 var label = new StackPanel();
                 label.Children.Add(title);
-                label.Children.Add(date);
+                label.Children.Add(metaRow);
+
                 var row = new DockPanel();
-                FrameworkElement icon = SurfaceMenus.AgentIcon(agent);
-                icon.Margin = new Thickness(0, 0, 9, 0);
+                if (item == workspace)
+                {
+                    var indicator = new Border { Width = 3, CornerRadius = new CornerRadius(1.5), Margin = new Thickness(-2, 2, 7, 2) };
+                    indicator.SetResourceReference(Border.BackgroundProperty, "AccentBrush");
+                    DockPanel.SetDock(indicator, Dock.Left);
+                    row.Children.Add(indicator);
+                }
+                FrameworkElement icon = SurfaceMenus.AgentIcon(agent, 26);
+                icon.Margin = new Thickness(0, 0, 8, 0);
                 DockPanel.SetDock(icon, Dock.Left);
                 row.Children.Add(icon);
                 row.Children.Add(label);
-                var button = new Button { Content = row, Margin = new Thickness(0, 0, 0, 4), Style = (Style)view.Resources["QuietButton"], Padding = new Thickness(8, 7, 8, 7), HorizontalContentAlignment = HorizontalAlignment.Stretch };
-                AutomationProperties.SetName(button, item.Title);
-                if (item == workspace) button.SetResourceReference(Button.BackgroundProperty, "MenuHoverBrush");
-                button.Click += (sender, args) => { if (item == workspace) CloseHistory(); else OpenWorkspace(item); };
-                var actions = new Button { Content = "⋯", Style = (Style)view.Resources["QuietButton"], Padding = new Thickness(6, 0, 6, 0), Margin = new Thickness(4, 0, 0, 4) };
-                AutomationProperties.SetName(actions, item.Title + " 的历史操作");
-                actions.Click += (sender, args) => ShowHistoryActions(actions, item);
+
+                Conversation capturedItem = item;
+                var button = new Button
+                {
+                    Content = row,
+                    Margin = new Thickness(0, 0, 0, 3),
+                    Style = (Style)view.Resources["QuietButton"],
+                    Padding = new Thickness(8, 6.5, 6, 6.5),
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch
+                };
+                AutomationProperties.SetName(button, capturedItem.Title);
+                if (capturedItem == workspace) button.SetResourceReference(Button.BackgroundProperty, "MenuHoverBrush");
+                button.Click += (sender, args) => { if (capturedItem == workspace) CloseHistory(); else OpenWorkspace(capturedItem); };
+
+                var actions = new Button
+                {
+                    Content = UiIcons.Icon("more", 13, "MutedBrush", 1.9),
+                    Style = (Style)view.Resources["QuietButton"],
+                    MinWidth = 26,
+                    MinHeight = 26,
+                    Padding = new Thickness(4),
+                    Margin = new Thickness(2, 0, 0, 3),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                AutomationProperties.SetName(actions, capturedItem.Title + " 的历史操作");
+                actions.Click += (sender, args) => ShowHistoryActions(actions, capturedItem);
+
                 var entry = new DockPanel { LastChildFill = true };
                 DockPanel.SetDock(actions, Dock.Right);
                 entry.Children.Add(actions);

@@ -119,6 +119,8 @@ namespace CollaborationChatPreview
                 state.Orchestrator = saved.Clone();
                 Persist();
                 UpdatePolicyButton();
+                PaneView mainView = FindPaneById(MainPane.Id);
+                if (mainView != null && MainPane.Agent == AgentKind.None) PopulateWelcomeChoices(mainView);
                 SyncVisibleAgents();
                 SetStatus("已保存兵种偏好策略并同步给主 Agent（下次工具调用或发言立即生效）");
             });
