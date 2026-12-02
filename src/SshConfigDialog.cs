@@ -20,6 +20,8 @@ namespace CollaborationChatPreview
         private readonly TextBox portBox;
         private readonly TextBox dirBox;
         private readonly CheckBox defaultCheck;
+        private readonly Border statusBanner;
+        private readonly ContentControl statusIconHost;
         private readonly TextBlock statusText;
         private readonly Button testButton;
         private readonly Button saveButton;
@@ -126,16 +128,29 @@ namespace CollaborationChatPreview
             presetDetailText.Margin = new Thickness(0, 4, 0, 0);
             fields.Children.Add(presetDetailText);
 
-            fields.Children.Add(Label("SSH Host（可从上方选择或手动自定义地址/别名）", 8));
+            var hostPortGrid = new Grid { Margin = new Thickness(0, 9, 0, 0) };
+            hostPortGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3.2, GridUnitType.Star) });
+            hostPortGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+            hostPortGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+
+            var hostCol = new StackPanel();
+            hostCol.Children.Add(Label("SSH Host（预设别名或 user@host）"));
             hostBox = InputBox("SSH Host", current == null ? "" : current.Host);
             hostBox.TextChanged += (sender, args) => OnHostTextChanged();
-            fields.Children.Add(hostBox);
+            hostCol.Children.Add(hostBox);
+            Grid.SetColumn(hostCol, 0);
+            hostPortGrid.Children.Add(hostCol);
 
-            fields.Children.Add(Label("SSH 端口（选填；留空默认沿用 ~/.ssh/config 或 22）", 8));
+            var portCol = new StackPanel();
+            portCol.Children.Add(Label("端口（选填）"));
             portBox = InputBox("SSH 端口", current == null ? "" : current.Port);
-            fields.Children.Add(portBox);
+            portBox.ToolTip = "留空默认沿用 ~/.ssh/config 或 22";
+            portCol.Children.Add(portBox);
+            Grid.SetColumn(portCol, 2);
+            hostPortGrid.Children.Add(portCol);
+            fields.Children.Add(hostPortGrid);
 
-            fields.Children.Add(Label("远端 / WSL 项目绝对路径（以 / 开头；留空点“测试连接”可自动探测 $HOME）", 8));
+            fields.Children.Add(Label("远端 / WSL 项目绝对路径（以 / 开头；留空点“测试连接”可自动探测 $HOME）", 9));
             dirBox = InputBox("远端项目目录", current == null ? "" : current.Directory);
             fields.Children.Add(dirBox);
 
@@ -148,10 +163,30 @@ namespace CollaborationChatPreview
             };
             fields.Children.Add(defaultCheck);
 
+            statusBanner = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(9, 7, 9, 7),
+                Margin = new Thickness(0, 10, 0, 0)
+            };
+            statusBanner.SetResourceReference(Border.BackgroundProperty, "EventBgBrush");
+            statusBanner.SetResourceReference(Border.BorderBrushProperty, "EventBorderBrush");
+            var statusDock = new DockPanel { LastChildFill = true };
+            statusIconHost = new ContentControl
+            {
+                Content = UiIcons.Icon("info", 13.5, "MutedBrush", 1.85),
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 1.5, 7, 0),
+                IsHitTestVisible = false
+            };
+            DockPanel.SetDock(statusIconHost, Dock.Left);
+            statusDock.Children.Add(statusIconHost);
             statusText = SurfaceMenus.Text("选好主机后可点“测试连接”，验证免密登录、自动探测远端目录与已安装的 Harness。", "MutedBrush", 11.5);
             statusText.TextWrapping = TextWrapping.Wrap;
-            statusText.Margin = new Thickness(0, 10, 0, 0);
-            fields.Children.Add(statusText);
+            statusDock.Children.Add(statusText);
+            statusBanner.Child = statusDock;
+            fields.Children.Add(statusBanner);
 
             content.Children.Add(fields);
             frame.Child = content;
@@ -394,6 +429,11 @@ namespace CollaborationChatPreview
         {
             statusText.Text = text;
             statusText.SetResourceReference(TextBlock.ForegroundProperty, brush);
+            string iconName = brush == "CompleteBrush" ? "check"
+                : brush == "AttentionBrush" || brush == "ErrorBrush" ? "alert"
+                : "info";
+            if (statusIconHost != null)
+                statusIconHost.Content = UiIcons.Icon(iconName, 13.5, brush, 1.85);
         }
 
         private void RunTest()

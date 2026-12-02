@@ -36,15 +36,10 @@ namespace CollaborationChatPreview
             window.Closed += (sender, args) => closed = true;
             Border frame = SurfaceDialog.Frame();
             var content = new DockPanel { LastChildFill = true };
-            var title = SurfaceMenus.Text("Agent 启动路径", "TextBrush", 18, true);
-            title.Margin = new Thickness(0, 0, 0, 6);
-            DockPanel.SetDock(title, Dock.Top);
-            content.Children.Add(title);
-            var hint = SurfaceMenus.Text("这些路径用于打开本机窗口。聊天仍通过各 Agent 的官方接口连接。", "MutedBrush", 12);
-            hint.TextWrapping = TextWrapping.Wrap;
-            hint.Margin = new Thickness(0, 0, 0, 8);
-            DockPanel.SetDock(hint, Dock.Top);
-            content.Children.Add(hint);
+            FrameworkElement header = SurfaceDialog.Header(window, "Agent 启动路径",
+                "这些路径用于“一键打开”本机官方客户端窗口。协作聊天仍通过各 Agent 的官方本地协议连接。");
+            DockPanel.SetDock(header, Dock.Top);
+            content.Children.Add(header);
 
             var buttons = new DockPanel { LastChildFill = false, Margin = new Thickness(0, 12, 0, 0) };
             defaultButton = Button("恢复默认");
@@ -71,14 +66,18 @@ namespace CollaborationChatPreview
             var agentList = new UniformGrid { Columns = 2, Margin = new Thickness(0, 0, 0, 8) };
             foreach (AgentKind agent in agents)
             {
-                var item = Button(null);
-                item.Content = SurfaceMenus.AgentRow(agent);
-                item.HorizontalContentAlignment = HorizontalAlignment.Stretch;
-                item.Padding = new Thickness(6, 4, 6, 4);
-                item.Margin = new Thickness(2, 2, 2, 2);
-                AutomationProperties.SetName(item, PaneView.AgentName(agent));
-                item.Click += (sender, args) => Select(agent);
-                selectors.Add(agent, item);
+                AgentKind captured = agent;
+                var item = new Button
+                {
+                    Content = SurfaceMenus.AgentRow(captured),
+                    Style = (Style)window.FindResource("ToggleChipButton"),
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                    Padding = new Thickness(8, 6, 8, 6),
+                    Margin = new Thickness(3)
+                };
+                AutomationProperties.SetName(item, PaneView.AgentName(captured));
+                item.Click += (sender, args) => Select(captured);
+                selectors.Add(captured, item);
                 agentList.Children.Add(item);
             }
             fields.Children.Add(agentList);
@@ -133,7 +132,7 @@ namespace CollaborationChatPreview
             AgentLaunchSettings draft;
             if (!drafts.TryGetValue(agent, out draft)) draft = load(agent);
             SetFields(draft);
-            foreach (var item in selectors) item.Value.SetResourceReference(Control.BackgroundProperty, item.Key == agent ? "MenuHoverBrush" : "MenuBrush");
+            foreach (var item in selectors) item.Value.Tag = item.Key == agent ? "active" : null;
         }
 
         private void ResetDraft()

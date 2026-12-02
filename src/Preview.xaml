@@ -4,8 +4,8 @@
       UseLayoutRounding="True" SnapsToDevicePixels="True">
     <Grid.Resources>
         <Style TargetType="ScrollBar">
-            <Setter Property="Width" Value="7" />
-            <Setter Property="MinWidth" Value="7" />
+            <Setter Property="Width" Value="12" />
+            <Setter Property="MinWidth" Value="12" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ScrollBar">
@@ -17,15 +17,21 @@
                                     <RepeatButton Command="{x:Static ScrollBar.PageUpCommand}" Opacity="0" Focusable="False" />
                                 </Track.DecreaseRepeatButton>
                                 <Track.Thumb>
-                                    <Thumb Focusable="False">
+                                    <Thumb Focusable="False" Cursor="Hand">
                                         <Thumb.Template>
                                             <ControlTemplate TargetType="Thumb">
-                                                <Border x:Name="ThumbBar" Background="{DynamicResource ScrollThumbBrush}" Margin="1.5,3" CornerRadius="3" Opacity="0.72" />
+                                                <Border Background="Transparent">
+                                                    <Border x:Name="ThumbBar" Background="{DynamicResource ScrollThumbBrush}" Margin="3.5,3" CornerRadius="3" Opacity="0.62" />
+                                                </Border>
                                                 <ControlTemplate.Triggers>
                                                     <Trigger Property="IsMouseOver" Value="True">
-                                                        <Setter TargetName="ThumbBar" Property="Opacity" Value="1.0" />
+                                                        <Setter TargetName="ThumbBar" Property="Margin" Value="2,3" />
+                                                        <Setter TargetName="ThumbBar" Property="CornerRadius" Value="4" />
+                                                        <Setter TargetName="ThumbBar" Property="Opacity" Value="0.96" />
                                                     </Trigger>
                                                     <Trigger Property="IsDragging" Value="True">
+                                                        <Setter TargetName="ThumbBar" Property="Margin" Value="2,3" />
+                                                        <Setter TargetName="ThumbBar" Property="CornerRadius" Value="4" />
                                                         <Setter TargetName="ThumbBar" Property="Opacity" Value="1.0" />
                                                     </Trigger>
                                                 </ControlTemplate.Triggers>
@@ -45,8 +51,8 @@
                 <Trigger Property="Orientation" Value="Horizontal">
                     <Setter Property="Width" Value="Auto" />
                     <Setter Property="MinWidth" Value="0" />
-                    <Setter Property="Height" Value="7" />
-                    <Setter Property="MinHeight" Value="7" />
+                    <Setter Property="Height" Value="12" />
+                    <Setter Property="MinHeight" Value="12" />
                     <Setter Property="Template">
                         <Setter.Value>
                             <ControlTemplate TargetType="ScrollBar">
@@ -58,15 +64,21 @@
                                             <RepeatButton Command="{x:Static ScrollBar.PageLeftCommand}" Opacity="0" Focusable="False" />
                                         </Track.DecreaseRepeatButton>
                                         <Track.Thumb>
-                                            <Thumb Focusable="False">
+                                            <Thumb Focusable="False" Cursor="Hand">
                                                 <Thumb.Template>
                                                     <ControlTemplate TargetType="Thumb">
-                                                        <Border x:Name="ThumbBar" Background="{DynamicResource ScrollThumbBrush}" Margin="3,1.5" CornerRadius="3" Opacity="0.72" />
+                                                        <Border Background="Transparent">
+                                                            <Border x:Name="ThumbBar" Background="{DynamicResource ScrollThumbBrush}" Margin="3,3.5" CornerRadius="3" Opacity="0.62" />
+                                                        </Border>
                                                         <ControlTemplate.Triggers>
                                                             <Trigger Property="IsMouseOver" Value="True">
-                                                                <Setter TargetName="ThumbBar" Property="Opacity" Value="1.0" />
+                                                                <Setter TargetName="ThumbBar" Property="Margin" Value="3,2" />
+                                                                <Setter TargetName="ThumbBar" Property="CornerRadius" Value="4" />
+                                                                <Setter TargetName="ThumbBar" Property="Opacity" Value="0.96" />
                                                             </Trigger>
                                                             <Trigger Property="IsDragging" Value="True">
+                                                                <Setter TargetName="ThumbBar" Property="Margin" Value="3,2" />
+                                                                <Setter TargetName="ThumbBar" Property="CornerRadius" Value="4" />
                                                                 <Setter TargetName="ThumbBar" Property="Opacity" Value="1.0" />
                                                             </Trigger>
                                                         </ControlTemplate.Triggers>

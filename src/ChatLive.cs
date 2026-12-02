@@ -722,7 +722,7 @@ namespace CollaborationChatPreview
         private void ConfirmClose(object sender, CancelEventArgs args)
         {
             if ((liveTurns.Count != 0 || pendingFollowups.Count != 0) && !SurfaceDialog.Confirm(this, "退出协作聊天？", "退出会停止正在运行的请求。", null,
-                "停止并退出", "继续使用")) args.Cancel = true;
+                "停止并退出", "继续使用", true)) args.Cancel = true;
         }
 
         private void SetStatus(string text)
@@ -1274,7 +1274,7 @@ namespace CollaborationChatPreview
                     || WorktreeBusy(pane.PaneId)) return;
                 if (!canRestart)
                 {
-                    MessageBox.Show(this, reason, pane.Name + " · 无法恢复泊车会话", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    SurfaceDialog.Alert(this, pane.Name + " · 无法恢复泊车会话", reason);
                     return;
                 }
                 bool approved = SurfaceDialog.Confirm(this, pane.Name + " · 无法恢复原会话",

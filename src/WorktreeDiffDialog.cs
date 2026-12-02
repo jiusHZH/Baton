@@ -1,17 +1,30 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
+using System.Windows.Input;
 using System.Windows.Media;
 
 namespace CollaborationChatPreview
 {
     internal sealed class WorktreeDiffDialog
     {
+        private sealed class DiffSection
+        {
+            public string Path;
+            public List<string> Lines = new List<string>();
+            public int Added;
+            public int Removed;
+        }
+
         private readonly Window window;
         private readonly TextBlock summaryText;
+        private readonly Border statsBadge;
+        private readonly TextBlock addedStatText;
+        private readonly TextBlock removedStatText;
         private readonly StackPanel fileList;
         private readonly RichTextBox diffViewer;
         private readonly Button refreshButton;
@@ -20,6 +33,10 @@ namespace CollaborationChatPreview
         private readonly Button removeButton;
         private readonly Action<string, Action<bool, IDictionary<string, object>>> onCommand;
         private readonly Action onCleaned;
+        private readonly List<Button> fileButtons = new List<Button>();
+        private readonly List<DiffSection> parsedSections = new List<DiffSection>();
+        private string rawDiffText = "";
+        private string selectedFileFilter;
         private bool busy;
         private bool mutating;
         private bool mergedOnce;
@@ -29,24 +46,55 @@ namespace CollaborationChatPreview
         {
             this.onCommand = onCommand;
             this.onCleaned = onCleaned;
-            window = SurfaceDialog.NewWindow(owner, paneName + " · Git Worktree 审阅", 780);
-            window.MaxHeight = Math.Min(680, SystemParameters.WorkArea.Height - 36);
-            window.Height = Math.Min(600, SystemParameters.WorkArea.Height - 48);
+            double desiredW = Math.Min(980, SystemParameters.WorkArea.Width - 64);
+            double desiredH = Math.Min(680, SystemParameters.WorkArea.Height - 56);
+            window = SurfaceDialog.NewWindow(owner, paneName + " · Git Worktree 审阅", desiredW, desiredH);
+            window.Height = Math.Max(460, desiredH);
             window.SizeToContent = SizeToContent.Manual;
 
             Border frame = SurfaceDialog.Frame();
             var root = new DockPanel { LastChildFill = true };
 
             var header = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
-            var branchBadge = new Border { CornerRadius = new CornerRadius(6), Padding = new Thickness(8, 3, 8, 3), VerticalAlignment = VerticalAlignment.Center };
-            branchBadge.SetResourceReference(Border.BackgroundProperty, "InputBrush");
-            branchBadge.Child = SurfaceMenus.Text("分支: " + branch, "TransferBrush", 11.5, true);
+            var branchBadge = new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(8, 3, 8, 3),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            branchBadge.SetResourceReference(Border.BackgroundProperty, "ActivePillBgBrush");
+            branchBadge.SetResourceReference(Border.BorderBrushProperty, "ActivePillBorderBrush");
+            branchBadge.Child = UiIcons.Label("branch", branch, 11.5, "TransferBrush");
             header.Children.Add(SurfaceDialog.Header(window, paneName + " · Worktree 变更审阅",
-                "隔离目录: " + worktreePath + "\n主仓库: " + baseDir, branchBadge));
+                "隔离目录: " + worktreePath + "  ·  主仓库: " + baseDir, branchBadge));
+
+            var summaryRow = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 2, 0, 0) };
+            statsBadge = new Border
+            {
+                Visibility = Visibility.Collapsed,
+                CornerRadius = new CornerRadius(6),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(7, 2, 7, 2),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            statsBadge.SetResourceReference(Border.BackgroundProperty, "InputBrush");
+            statsBadge.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
+            var statsStack = new StackPanel { Orientation = Orientation.Horizontal };
+            addedStatText = new TextBlock { FontFamily = new FontFamily("Cascadia Code, Consolas"), FontSize = 11.2, FontWeight = FontWeights.SemiBold };
+            addedStatText.SetResourceReference(TextBlock.ForegroundProperty, "DiffAddTextBrush");
+            removedStatText = new TextBlock { FontFamily = new FontFamily("Cascadia Code, Consolas"), FontSize = 11.2, FontWeight = FontWeights.SemiBold, Margin = new Thickness(7, 0, 0, 0) };
+            removedStatText.SetResourceReference(TextBlock.ForegroundProperty, "DiffDelTextBrush");
+            statsStack.Children.Add(addedStatText);
+            statsStack.Children.Add(removedStatText);
+            statsBadge.Child = statsStack;
+            DockPanel.SetDock(statsBadge, Dock.Right);
+            summaryRow.Children.Add(statsBadge);
 
             summaryText = SurfaceMenus.Text("正在读取 Git Diff…", "TransferBrush", 12, true);
-            summaryText.Margin = new Thickness(0, 2, 0, 0);
-            header.Children.Add(summaryText);
+            summaryText.VerticalAlignment = VerticalAlignment.Center;
+            summaryRow.Children.Add(summaryText);
+            header.Children.Add(summaryRow);
             DockPanel.SetDock(header, Dock.Top);
             root.Children.Add(header);
 
@@ -82,35 +130,63 @@ namespace CollaborationChatPreview
             DockPanel.SetDock(footer, Dock.Bottom);
             root.Children.Add(footer);
 
+            // Master-detail split: clickable file navigator on left, line-numbered diff viewer on right
             var bodyGrid = new Grid();
-            bodyGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            bodyGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(240), MinWidth = 180 });
+            bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            fileList = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
+            var filePanel = new Border
+            {
+                CornerRadius = new CornerRadius(9),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(6)
+            };
+            filePanel.SetResourceReference(Border.BackgroundProperty, "SubHeaderBrush");
+            filePanel.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
+
+            var fileDock = new DockPanel { LastChildFill = true };
+            var fileHeading = SurfaceMenus.Text("变更文件列表", "MutedBrush", 11, true);
+            fileHeading.Margin = new Thickness(6, 3, 6, 6);
+            DockPanel.SetDock(fileHeading, Dock.Top);
+            fileDock.Children.Add(fileHeading);
+
+            fileList = new StackPanel();
             var fileScroll = new ScrollViewer
             {
                 Content = fileList,
-                MaxHeight = 110,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
             };
-            bodyGrid.Children.Add(fileScroll);
+            fileDock.Children.Add(fileScroll);
+            filePanel.Child = fileDock;
+            Grid.SetColumn(filePanel, 0);
+            bodyGrid.Children.Add(filePanel);
+
+            var diffFrame = new Border
+            {
+                CornerRadius = new CornerRadius(9),
+                BorderThickness = new Thickness(1),
+                ClipToBounds = true
+            };
+            diffFrame.SetResourceReference(Border.BackgroundProperty, "MarkdownCodeBrush");
+            diffFrame.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
 
             diffViewer = new RichTextBox
             {
                 IsReadOnly = true,
                 FontFamily = new FontFamily("Cascadia Code, Consolas, Microsoft YaHei UI"),
-                FontSize = 12,
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(8),
+                FontSize = 11.8,
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(10, 8, 10, 8),
+                Background = Brushes.Transparent,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Auto
             };
-            diffViewer.SetResourceReference(Control.BackgroundProperty, "MarkdownCodeBrush");
             diffViewer.SetResourceReference(Control.ForegroundProperty, "TextBrush");
-            diffViewer.SetResourceReference(Control.BorderBrushProperty, "MenuLineBrush");
-            Grid.SetRow(diffViewer, 1);
-            bodyGrid.Children.Add(diffViewer);
+            diffFrame.Child = diffViewer;
+            Grid.SetColumn(diffFrame, 2);
+            bodyGrid.Children.Add(diffFrame);
 
             root.Children.Add(bodyGrid);
             frame.Child = root;
@@ -158,10 +234,14 @@ namespace CollaborationChatPreview
                     string err = payload != null && payload.ContainsKey("text") ? payload["text"] as string : "读取失败";
                     summaryText.Text = err;
                     summaryText.SetResourceReference(TextBlock.ForegroundProperty, "AttentionBrush");
-                    RenderDiff(err);
+                    statsBadge.Visibility = Visibility.Collapsed;
+                    RenderPlainMessage(err);
                     return;
                 }
                 fileList.Children.Clear();
+                fileButtons.Clear();
+                selectedFileFilter = null;
+
                 var files = new List<string>();
                 object rawFiles;
                 if (payload != null && payload.TryGetValue("files", out rawFiles) && rawFiles is System.Collections.IEnumerable)
@@ -169,6 +249,22 @@ namespace CollaborationChatPreview
                     foreach (object f in (System.Collections.IEnumerable)rawFiles)
                         if (f is string && !string.IsNullOrWhiteSpace((string)f)) files.Add((string)f);
                 }
+                rawDiffText = payload != null && payload.ContainsKey("diff") ? (payload["diff"] as string ?? "") : "";
+                ParseDiffSections(rawDiffText);
+
+                int totalAdd = parsedSections.Sum(s => s.Added);
+                int totalDel = parsedSections.Sum(s => s.Removed);
+                if (totalAdd > 0 || totalDel > 0)
+                {
+                    addedStatText.Text = "+" + totalAdd;
+                    removedStatText.Text = "-" + totalDel;
+                    statsBadge.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    statsBadge.Visibility = Visibility.Collapsed;
+                }
+
                 object truncated;
                 bool isTruncated = payload != null && payload.TryGetValue("truncated", out truncated) && Equals(truncated, true);
                 summaryText.Text = (files.Count == 0
@@ -176,54 +272,278 @@ namespace CollaborationChatPreview
                     : string.Format("共检测到 {0} 个变更文件（含已提交差异）", files.Count))
                     + (isTruncated ? " · Diff 已截断" : "");
                 summaryText.SetResourceReference(TextBlock.ForegroundProperty, files.Count == 0 ? "MutedBrush" : "CompleteBrush");
-                foreach (string line in files)
+
+                if (files.Count > 0)
                 {
-                    var chip = new TextBlock
+                    AddFileNavButton(null, "ALL", "全部变更文件 (" + files.Count + ")", null);
+                    foreach (string line in files)
                     {
-                        Text = line,
-                        FontFamily = new FontFamily("Cascadia Code, Consolas, Microsoft YaHei UI"),
-                        FontSize = 11.5,
-                        Margin = new Thickness(2, 1, 2, 1)
-                    };
-                    string brush = line.StartsWith("??") || line.StartsWith("A") ? "CompleteBrush"
-                        : line.StartsWith("D") ? "AttentionBrush" : "TextBrush";
-                    chip.SetResourceReference(TextBlock.ForegroundProperty, brush);
-                    fileList.Children.Add(chip);
+                        string statusCode;
+                        string path = ParseFileEntry(line, out statusCode);
+                        string fileName = Path.GetFileName(path);
+                        string dirName = Path.GetDirectoryName(path);
+                        if (!string.IsNullOrEmpty(dirName)) dirName = dirName.Replace('\\', '/');
+                        AddFileNavButton(path, statusCode, string.IsNullOrEmpty(fileName) ? path : fileName, dirName);
+                    }
+                    HighlightSelectedFileButton();
                 }
-                string diff = payload != null && payload.ContainsKey("diff") ? payload["diff"] as string : "";
-                RenderDiff(diff);
+                else
+                {
+                    var empty = SurfaceMenus.Text("当前无文件变更", "MutedBrush", 11.5);
+                    empty.Margin = new Thickness(6, 8, 6, 0);
+                    fileList.Children.Add(empty);
+                }
+
+                RenderFilteredDiff();
             });
         }
 
-        private void RenderDiff(string diff)
+        private static string ParseFileEntry(string raw, out string code)
+        {
+            string trimmed = (raw ?? "").Trim();
+            int space = trimmed.IndexOf(' ');
+            if (space > 0 && space <= 3)
+            {
+                code = trimmed.Substring(0, space).Trim();
+                return trimmed.Substring(space + 1).Trim();
+            }
+            code = "M";
+            return trimmed;
+        }
+
+        private void AddFileNavButton(string filePath, string statusCode, string primaryLabel, string subPath)
+        {
+            var dock = new DockPanel { LastChildFill = true };
+            string codeBrush = statusCode == "A" || statusCode == "??" ? "CompleteBrush"
+                : statusCode == "D" ? "ErrorBrush"
+                : statusCode == "ALL" ? "TransferBrush"
+                : "AttentionBrush";
+
+            var codeBadge = new Border
+            {
+                CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(4.5, 1, 4.5, 1),
+                Margin = new Thickness(0, 0, 7, 0),
+                MinWidth = 24,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            codeBadge.SetResourceReference(Border.BackgroundProperty, "InputBrush");
+            var codeText = SurfaceMenus.Text(statusCode == "ALL" ? "全部" : statusCode, codeBrush, 10, true);
+            codeText.HorizontalAlignment = HorizontalAlignment.Center;
+            codeBadge.Child = codeText;
+            DockPanel.SetDock(codeBadge, Dock.Left);
+            dock.Children.Add(codeBadge);
+
+            var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            var nameText = SurfaceMenus.Text(primaryLabel, "TextBrush", 11.8, filePath == null);
+            nameText.TextTrimming = TextTrimming.CharacterEllipsis;
+            textStack.Children.Add(nameText);
+            if (!string.IsNullOrWhiteSpace(subPath))
+            {
+                var dirText = SurfaceMenus.Text(subPath, "MutedBrush", 10.2);
+                dirText.TextTrimming = TextTrimming.CharacterEllipsis;
+                textStack.Children.Add(dirText);
+            }
+            dock.Children.Add(textStack);
+
+            var btn = new Button
+            {
+                Content = dock,
+                Style = (Style)window.FindResource("ToggleChipButton"),
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Padding = new Thickness(6, 5, 6, 5),
+                Margin = new Thickness(0, 0, 0, 3),
+                ToolTip = filePath ?? "显示全部文件的完整 Diff",
+                DataContext = filePath
+            };
+            btn.Click += (s, e) =>
+            {
+                selectedFileFilter = filePath;
+                HighlightSelectedFileButton();
+                RenderFilteredDiff();
+            };
+            fileButtons.Add(btn);
+            fileList.Children.Add(btn);
+        }
+
+        private void HighlightSelectedFileButton()
+        {
+            foreach (Button btn in fileButtons)
+            {
+                string path = btn.DataContext as string;
+                bool match = selectedFileFilter == null ? path == null : string.Equals(path, selectedFileFilter, StringComparison.OrdinalIgnoreCase);
+                btn.Tag = match ? "active" : null;
+            }
+        }
+
+        private void ParseDiffSections(string diff)
+        {
+            parsedSections.Clear();
+            string normalized = (diff ?? "").Replace("\r\n", "\n");
+            if (string.IsNullOrWhiteSpace(normalized)) return;
+            string[] lines = normalized.Split('\n');
+            DiffSection current = null;
+            foreach (string line in lines)
+            {
+                if (line.StartsWith("diff --git ", StringComparison.Ordinal))
+                {
+                    string path = ExtractPathFromDiffHeader(line);
+                    current = new DiffSection { Path = path };
+                    parsedSections.Add(current);
+                }
+                else if (current == null)
+                {
+                    current = new DiffSection { Path = "" };
+                    parsedSections.Add(current);
+                }
+                current.Lines.Add(line);
+                if (line.StartsWith("+") && !line.StartsWith("+++")) current.Added++;
+                else if (line.StartsWith("-") && !line.StartsWith("---")) current.Removed++;
+            }
+        }
+
+        private static string ExtractPathFromDiffHeader(string header)
+        {
+            int bIdx = header.LastIndexOf(" b/", StringComparison.Ordinal);
+            if (bIdx >= 0 && bIdx + 3 < header.Length)
+                return header.Substring(bIdx + 3).Trim().Trim('"');
+            return header;
+        }
+
+        private void RenderPlainMessage(string text)
         {
             var doc = new FlowDocument { PagePadding = new Thickness(0), ColumnWidth = double.PositiveInfinity };
-            var para = new Paragraph { Margin = new Thickness(0), LineHeight = 18 };
-            string[] lines = (diff ?? "").Replace("\r\n", "\n").Split('\n');
-            for (int i = 0; i < lines.Length; i++)
-            {
-                if (i > 0) para.Inlines.Add(new LineBreak());
-                string line = lines[i];
-                var run = new Run(line);
-                if (line.StartsWith("+") && !line.StartsWith("+++"))
-                {
-                    run.SetResourceReference(TextElement.ForegroundProperty, "DiffAddTextBrush");
-                    run.SetResourceReference(TextElement.BackgroundProperty, "DiffAddBgBrush");
-                }
-                else if (line.StartsWith("-") && !line.StartsWith("---"))
-                {
-                    run.SetResourceReference(TextElement.ForegroundProperty, "DiffDelTextBrush");
-                    run.SetResourceReference(TextElement.BackgroundProperty, "DiffDelBgBrush");
-                }
-                else if (line.StartsWith("@@") || line.StartsWith("diff --git"))
-                {
-                    run.SetResourceReference(TextElement.ForegroundProperty, "DiffHunkBrush");
-                    run.FontWeight = FontWeights.SemiBold;
-                }
-                para.Inlines.Add(run);
-            }
+            var para = new Paragraph(new Run(text ?? "")) { Margin = new Thickness(0), LineHeight = 18 };
             doc.Blocks.Add(para);
             diffViewer.Document = doc;
+        }
+
+        private void RenderFilteredDiff()
+        {
+            if (parsedSections.Count == 0)
+            {
+                RenderPlainMessage(string.IsNullOrWhiteSpace(rawDiffText) ? "暂无文本 Diff 内容。" : rawDiffText);
+                return;
+            }
+
+            List<DiffSection> targets;
+            if (string.IsNullOrEmpty(selectedFileFilter))
+            {
+                targets = parsedSections;
+            }
+            else
+            {
+                string norm = selectedFileFilter.Replace('\\', '/');
+                targets = parsedSections.Where(sec =>
+                    !string.IsNullOrEmpty(sec.Path) &&
+                    (string.Equals(sec.Path.Replace('\\', '/'), norm, StringComparison.OrdinalIgnoreCase)
+                     || sec.Path.Replace('\\', '/').EndsWith("/" + norm, StringComparison.OrdinalIgnoreCase)
+                     || norm.EndsWith("/" + sec.Path.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase))).ToList();
+                if (targets.Count == 0)
+                {
+                    RenderPlainMessage("未在文本 Diff 中找到「" + selectedFileFilter + "」（可能是未追踪新文件或二进制变更）。");
+                    return;
+                }
+            }
+
+            var doc = new FlowDocument { PagePadding = new Thickness(0), ColumnWidth = double.PositiveInfinity };
+            foreach (DiffSection sec in targets)
+            {
+                if (!string.IsNullOrEmpty(sec.Path))
+                {
+                    var headCard = new Border
+                    {
+                        CornerRadius = new CornerRadius(6),
+                        BorderThickness = new Thickness(1),
+                        Padding = new Thickness(9, 5, 9, 5),
+                        Margin = new Thickness(0, 2, 0, 4)
+                    };
+                    headCard.SetResourceReference(Border.BackgroundProperty, "CodeHeaderBrush");
+                    headCard.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
+
+                    var hDock = new DockPanel { LastChildFill = true };
+                    var stat = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                    if (sec.Added > 0)
+                    {
+                        var a = SurfaceMenus.Text("+" + sec.Added, "DiffAddTextBrush", 11, true);
+                        stat.Children.Add(a);
+                    }
+                    if (sec.Removed > 0)
+                    {
+                        var r = SurfaceMenus.Text("-" + sec.Removed, "DiffDelTextBrush", 11, true);
+                        r.Margin = new Thickness(6, 0, 0, 0);
+                        stat.Children.Add(r);
+                    }
+                    DockPanel.SetDock(stat, Dock.Right);
+                    hDock.Children.Add(stat);
+
+                    var fileTitle = UiIcons.Label("file", sec.Path, 12, "TransferBrush");
+                    hDock.Children.Add(fileTitle);
+                    headCard.Child = hDock;
+                    doc.Blocks.Add(new BlockUIContainer(headCard) { Margin = new Thickness(0, 4, 0, 4) });
+                }
+
+                var para = new Paragraph { Margin = new Thickness(0, 0, 0, 10), LineHeight = 18.5 };
+                int lineNo = 0;
+                for (int i = 0; i < sec.Lines.Count; i++)
+                {
+                    string line = sec.Lines[i];
+                    if (line.StartsWith("diff --git ", StringComparison.Ordinal) && !string.IsNullOrEmpty(sec.Path)) continue;
+                    if (para.Inlines.Count > 0) para.Inlines.Add(new LineBreak());
+
+                    bool isAdd = line.StartsWith("+") && !line.StartsWith("+++");
+                    bool isDel = line.StartsWith("-") && !line.StartsWith("---");
+                    bool isHunk = line.StartsWith("@@");
+
+                    if (isHunk)
+                    {
+                        lineNo = ParseHunkStartLine(line);
+                    }
+                    else if (!line.StartsWith("+++") && !line.StartsWith("---") && !line.StartsWith("index ") && !isDel)
+                    {
+                        lineNo++;
+                    }
+
+                    string gutter = isHunk || line.StartsWith("+++") || line.StartsWith("---") || line.StartsWith("index ")
+                        ? "     "
+                        : isDel ? "  -  " : string.Format("{0,4} ", lineNo);
+
+                    var gutterRun = new Run(gutter);
+                    gutterRun.SetResourceReference(TextElement.ForegroundProperty, "MutedBrush");
+                    para.Inlines.Add(gutterRun);
+
+                    var run = new Run(line);
+                    if (isAdd)
+                    {
+                        run.SetResourceReference(TextElement.ForegroundProperty, "DiffAddTextBrush");
+                        run.SetResourceReference(TextElement.BackgroundProperty, "DiffAddBgBrush");
+                    }
+                    else if (isDel)
+                    {
+                        run.SetResourceReference(TextElement.ForegroundProperty, "DiffDelTextBrush");
+                        run.SetResourceReference(TextElement.BackgroundProperty, "DiffDelBgBrush");
+                    }
+                    else if (isHunk)
+                    {
+                        run.SetResourceReference(TextElement.ForegroundProperty, "DiffHunkBrush");
+                        run.FontWeight = FontWeights.SemiBold;
+                    }
+                    para.Inlines.Add(run);
+                }
+                doc.Blocks.Add(para);
+            }
+            diffViewer.Document = doc;
+            diffViewer.ScrollToHome();
+        }
+
+        private static int ParseHunkStartLine(string hunkHeader)
+        {
+            int plusIdx = hunkHeader.IndexOf('+');
+            if (plusIdx < 0) return 0;
+            int end = plusIdx + 1;
+            while (end < hunkHeader.Length && char.IsDigit(hunkHeader[end])) end++;
+            int val;
+            return int.TryParse(hunkHeader.Substring(plusIdx + 1, end - plusIdx - 1), out val) ? Math.Max(0, val - 1) : 0;
         }
 
         private void ConfirmMerge(bool cleanAfter)
@@ -274,7 +594,7 @@ namespace CollaborationChatPreview
             string body = mergedOnce
                 ? "变更已合并至主工作区，现在将移除临时 Worktree 目录与分支并切回主工作区。"
                 : "这会删除隔离的 Worktree 目录和临时分支，未合并的修改将丢失。主工作区不受影响。";
-            if (!SurfaceDialog.Confirm(window, title, body, null, "确认清理", "取消")) return;
+            if (!SurfaceDialog.Confirm(window, title, body, null, "确认清理", "取消", !mergedOnce)) return;
             mutating = true;
             SetBusy(true, "正在清理 Worktree…");
             onCommand(mergedOnce ? "cleanupMerged" : "remove", (ok, payload) =>

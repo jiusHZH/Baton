@@ -728,17 +728,17 @@ namespace CollaborationChatPreview
             var frame = new Grid();
             frame.Children.Add(shadowHost);
 
-            // 4 edges (inset so they never steal hits from the 4 corner handles)
-            var leftResize = MakeResizeThumb(Cursors.SizeWE, HorizontalAlignment.Left, VerticalAlignment.Stretch, 8, double.NaN, new Thickness(0, 14, 0, 14));
-            var rightResize = MakeResizeThumb(Cursors.SizeWE, HorizontalAlignment.Right, VerticalAlignment.Stretch, 8, double.NaN, new Thickness(0, 14, 0, 14));
-            var topResize = MakeResizeThumb(Cursors.SizeNS, HorizontalAlignment.Stretch, VerticalAlignment.Top, double.NaN, 6, new Thickness(14, 0, 14, 0));
-            var bottomResize = MakeResizeThumb(Cursors.SizeNS, HorizontalAlignment.Stretch, VerticalAlignment.Bottom, double.NaN, 8, new Thickness(14, 0, 14, 0));
+            // 4 edges outset outside card boundary so right-edge resize never overlaps the inner scrollbar
+            var leftResize = MakeResizeThumb(Cursors.SizeWE, HorizontalAlignment.Left, VerticalAlignment.Stretch, 8, double.NaN, new Thickness(-6, 14, 0, 14));
+            var rightResize = MakeResizeThumb(Cursors.SizeWE, HorizontalAlignment.Right, VerticalAlignment.Stretch, 8, double.NaN, new Thickness(0, 14, -6, 14));
+            var topResize = MakeResizeThumb(Cursors.SizeNS, HorizontalAlignment.Stretch, VerticalAlignment.Top, double.NaN, 8, new Thickness(14, -6, 14, 0));
+            var bottomResize = MakeResizeThumb(Cursors.SizeNS, HorizontalAlignment.Stretch, VerticalAlignment.Bottom, double.NaN, 8, new Thickness(14, 0, 14, -6));
 
-            // All 4 corner handles
-            var topLeftResize = MakeResizeThumb(Cursors.SizeNWSE, HorizontalAlignment.Left, VerticalAlignment.Top, 14, 14, new Thickness(0));
-            var topRightResize = MakeResizeThumb(Cursors.SizeNESW, HorizontalAlignment.Right, VerticalAlignment.Top, 11, 11, new Thickness(0));
-            var bottomLeftResize = MakeResizeThumb(Cursors.SizeNESW, HorizontalAlignment.Left, VerticalAlignment.Bottom, 14, 14, new Thickness(0));
-            var bottomRightResize = MakeResizeThumb(Cursors.SizeNWSE, HorizontalAlignment.Right, VerticalAlignment.Bottom, 16, 16, new Thickness(0));
+            // All 4 corner handles (outset to match edge resize handles and keep header/scrollbar corners clear)
+            var topLeftResize = MakeResizeThumb(Cursors.SizeNWSE, HorizontalAlignment.Left, VerticalAlignment.Top, 14, 14, new Thickness(-5, -5, 0, 0));
+            var topRightResize = MakeResizeThumb(Cursors.SizeNESW, HorizontalAlignment.Right, VerticalAlignment.Top, 14, 14, new Thickness(0, -5, -5, 0));
+            var bottomLeftResize = MakeResizeThumb(Cursors.SizeNESW, HorizontalAlignment.Left, VerticalAlignment.Bottom, 14, 14, new Thickness(-5, 0, 0, -5));
+            var bottomRightResize = MakeResizeThumb(Cursors.SizeNWSE, HorizontalAlignment.Right, VerticalAlignment.Bottom, 16, 16, new Thickness(0, 0, -5, -5));
 
             var brGrip = MakeCornerGrip("M 11,4 L 4,11 M 11,8 L 8,11", HorizontalAlignment.Right, VerticalAlignment.Bottom, new Thickness(0, 0, 3, 3), 0.45);
             var blGrip = MakeCornerGrip("M 3,4 L 10,11 M 3,8 L 6,11", HorizontalAlignment.Left, VerticalAlignment.Bottom, new Thickness(3, 0, 0, 3), 0.18);

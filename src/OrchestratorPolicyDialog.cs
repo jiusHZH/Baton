@@ -18,24 +18,31 @@ namespace CollaborationChatPreview
         private readonly CheckBox autoWorktreeCheck;
         private readonly ThemedSelect<int> maxPeersSelect;
         private readonly TextBox globalGuidanceBox;
-        private readonly StackPanel rolesHost;
-        private readonly List<RoleEditor> editors = new List<RoleEditor>();
+        private readonly StackPanel roleNavHost;
+        private readonly Border roleDetailHost;
+        private readonly List<RoleDraft> drafts = new List<RoleDraft>();
+        private readonly Dictionary<AgentKind, Button> navButtons = new Dictionary<AgentKind, Button>();
+        private readonly Dictionary<AgentKind, TextBlock> navPriorityLabels = new Dictionary<AgentKind, TextBlock>();
+        private readonly Dictionary<AgentKind, Ellipse> navGateDots = new Dictionary<AgentKind, Ellipse>();
+        private readonly Dictionary<AgentKind, TextBlock> navModelLabels = new Dictionary<AgentKind, TextBlock>();
         private readonly Action<OrchestratorPolicy> onSave;
+        private AgentKind selectedAgent = AgentKind.None;
 
-        private sealed class RoleEditor
+        private sealed class RoleDraft
         {
             public AgentKind Agent;
-            public ThemedSelect<int> PrioritySelect;
-            public CheckBox AllowAutoCheck;
-            public TextBox ModelBox;
-            public ThemedSelect<string> EffortSelect;
-            public ThemedSelect<string> ApprovalSelect;
-            public TextBox DescriptionBox;
+            public bool AllowAutoSpawn;
+            public int Priority;
+            public string DefaultModel;
+            public string DefaultEffort;
+            public string DefaultApproval;
+            public string Description;
         }
 
         private sealed class ThemedSelect<T>
         {
             public readonly Button Button;
+            public Action<T> OnChanged;
             private readonly TextBlock labelText;
             private readonly List<Tuple<T, string>> options;
             public T Value { get; private set; }
@@ -77,10 +84,10 @@ namespace CollaborationChatPreview
                 AutomationProperties.SetName(Button, accessibleName);
                 Button.Click += (sender, args) => OpenMenu();
 
-                if (options.Count > 0) Select(options[0].Item1);
+                if (options.Count > 0) Select(options[0].Item1, false);
             }
 
-            public void Select(T target)
+            public void Select(T target, bool notify = false)
             {
                 Tuple<T, string> match = options.FirstOrDefault(item => EqualityComparer<T>.Default.Equals(item.Item1, target))
                     ?? options.FirstOrDefault();
@@ -88,6 +95,7 @@ namespace CollaborationChatPreview
                 Value = match.Item1;
                 labelText.Text = match.Item2;
                 Button.ToolTip = match.Item2;
+                if (notify && OnChanged != null) OnChanged(Value);
             }
 
             private void OpenMenu()
@@ -112,7 +120,7 @@ namespace CollaborationChatPreview
                         IsChecked = selected
                     };
                     item.SetResourceReference(Control.ForegroundProperty, "TextBrush");
-                    item.Click += (sender, args) => Select(captured.Item1);
+                    item.Click += (sender, args) => Select(captured.Item1, true);
                     menu.Items.Add(item);
                 }
                 Button.ContextMenu = menu;
@@ -156,20 +164,14 @@ namespace CollaborationChatPreview
         {
             this.onSave = onSave;
             OrchestratorPolicy initial = current == null ? OrchestratorPolicy.CreateDefault() : current.Clone();
-            window = SurfaceDialog.NewWindow(owner, "主控编排与兵种偏好策略", 730, 680);
+            window = SurfaceDialog.NewWindow(owner, "主控编排与兵种偏好策略", 790, 680);
             Border frame = SurfaceDialog.Frame();
             var content = new DockPanel { LastChildFill = true };
 
-            var title = SurfaceMenus.Text("主控编排与兵种偏好策略", "TextBrush", 18, true);
-            title.Margin = new Thickness(0, 0, 0, 4);
-            DockPanel.SetDock(title, Dock.Top);
-            content.Children.Add(title);
-
-            var hint = SurfaceMenus.Text("主 Agent 会直接读取你在下方编写的兵种说明、优先级与默认模型偏好，按需自主拉起副 Agent（spawn_agent）并合理分工，不会盲目给空闲窗格派活。", "MutedBrush", 11.5);
-            hint.TextWrapping = TextWrapping.Wrap;
-            hint.Margin = new Thickness(0, 0, 0, 10);
-            DockPanel.SetDock(hint, Dock.Top);
-            content.Children.Add(hint);
+            FrameworkElement header = SurfaceDialog.Header(window, "主控编排与兵种偏好策略",
+                "主 Agent 会直接读取下方编写的兵种定位、优先级与默认模型偏好，按需自主拉起副 Agent（spawn_agent）并合理分工。");
+            DockPanel.SetDock(header, Dock.Top);
+            content.Children.Add(header);
 
             var buttons = new DockPanel { LastChildFill = false, Margin = new Thickness(0, 12, 0, 0) };
             var resetBtn = DialogButton("恢复默认策略");
@@ -191,13 +193,12 @@ namespace CollaborationChatPreview
             DockPanel.SetDock(buttons, Dock.Bottom);
             content.Children.Add(buttons);
 
-            var body = new StackPanel();
+            var mainLayout = new DockPanel { LastChildFill = true };
 
+            // Compact top global policy card
             var globalCard = Card();
+            globalCard.Margin = new Thickness(0, 0, 0, 10);
             var globalStack = new StackPanel();
-            var globalHeader = SurfaceMenus.Text("全局调度边界（防偷跑额度与文件冲突）", "TextBrush", 13, true);
-            globalHeader.Margin = new Thickness(0, 0, 0, 9);
-            globalStack.Children.Add(globalHeader);
 
             var switchGrid = new Grid();
             switchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -213,45 +214,58 @@ namespace CollaborationChatPreview
             Grid.SetRow(confirmSpawnCheck, 0); Grid.SetColumn(confirmSpawnCheck, 1);
             switchGrid.Children.Add(confirmSpawnCheck);
 
-            autoWorktreeCheck = StyledCheckBox("代码任务自动为副 Agent 建 Git Worktree");
-            autoWorktreeCheck.Margin = new Thickness(0, 8, 8, 0);
+            autoWorktreeCheck = StyledCheckBox("代码任务自动建 Git Worktree 隔离");
+            autoWorktreeCheck.Margin = new Thickness(0, 7, 8, 0);
             Grid.SetRow(autoWorktreeCheck, 1); Grid.SetColumn(autoWorktreeCheck, 0);
             switchGrid.Children.Add(autoWorktreeCheck);
 
-            var maxPeersRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 8, 0, 0) };
+            var maxPeersRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 7, 0, 0) };
             var maxLabel = SurfaceMenus.Text("最大自动副窗格数：", "MutedBrush", 12);
             maxLabel.VerticalAlignment = VerticalAlignment.Center;
-            maxPeersSelect = new ThemedSelect<int>(window, "最大自动副窗格数", MaxPeerChoices, 84);
+            maxPeersSelect = new ThemedSelect<int>(window, "最大自动副窗格数", MaxPeerChoices, 80);
             maxPeersRow.Children.Add(maxLabel);
             maxPeersRow.Children.Add(maxPeersSelect.Button);
             Grid.SetRow(maxPeersRow, 1); Grid.SetColumn(maxPeersRow, 1);
             switchGrid.Children.Add(maxPeersRow);
             globalStack.Children.Add(switchGrid);
 
-            var guideLabel = SurfaceMenus.Text("全局调度原则（主 Agent 每次都会遵循）", "MutedBrush", 11.5);
-            guideLabel.Margin = new Thickness(0, 10, 0, 4);
+            var guideLabel = SmallCaption("全局调度原则（主 Agent 每次都会遵循）");
+            guideLabel.Margin = new Thickness(0, 9, 0, 4);
             globalStack.Children.Add(guideLabel);
-            globalGuidanceBox = MultilineBox("全局调度原则", 58);
+            globalGuidanceBox = MultilineBox("全局调度原则", 50, 72);
             globalStack.Children.Add(globalGuidanceBox);
 
             globalCard.Child = globalStack;
-            body.Children.Add(globalCard);
+            DockPanel.SetDock(globalCard, Dock.Top);
+            mainLayout.Children.Add(globalCard);
 
-            var rolesTitle = SurfaceMenus.Text("各兵种个性化说明与默认参数（主 Agent 选型依据）", "TextBrush", 13, true);
-            rolesTitle.Margin = new Thickness(2, 12, 0, 6);
-            body.Children.Add(rolesTitle);
+            // Master-Detail split for 4 agent roles
+            var rolesGrid = new Grid();
+            rolesGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(216) });
+            rolesGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            rolesGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            rolesHost = new StackPanel();
-            body.Children.Add(rolesHost);
+            var navCard = Card();
+            navCard.Padding = new Thickness(7, 8, 7, 8);
+            var navDock = new DockPanel { LastChildFill = true };
+            var navTitle = SurfaceMenus.Text("选择兵种进行配置", "MutedBrush", 11, true);
+            navTitle.Margin = new Thickness(6, 0, 6, 7);
+            DockPanel.SetDock(navTitle, Dock.Top);
+            navDock.Children.Add(navTitle);
 
-            var scroller = new ScrollViewer
-            {
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                Content = body,
-                Padding = new Thickness(0, 0, 4, 0)
-            };
-            content.Children.Add(scroller);
+            roleNavHost = new StackPanel();
+            navDock.Children.Add(roleNavHost);
+            navCard.Child = navDock;
+            Grid.SetColumn(navCard, 0);
+            rolesGrid.Children.Add(navCard);
+
+            roleDetailHost = Card();
+            roleDetailHost.Padding = new Thickness(14, 12, 14, 12);
+            Grid.SetColumn(roleDetailHost, 2);
+            rolesGrid.Children.Add(roleDetailHost);
+
+            mainLayout.Children.Add(rolesGrid);
+            content.Children.Add(mainLayout);
 
             frame.Child = content;
             window.Content = frame;
@@ -269,96 +283,190 @@ namespace CollaborationChatPreview
             maxPeersSelect.Select(policy.MaxAutoPeers);
             globalGuidanceBox.Text = policy.GlobalGuidance ?? "";
 
-            rolesHost.Children.Clear();
-            editors.Clear();
+            drafts.Clear();
+            navButtons.Clear();
+            navPriorityLabels.Clear();
+            navGateDots.Clear();
+            navModelLabels.Clear();
+            roleNavHost.Children.Clear();
+
             foreach (AgentRolePreference role in policy.Roles)
             {
-                rolesHost.Children.Add(BuildRoleCard(role));
+                var draft = new RoleDraft
+                {
+                    Agent = role.Agent,
+                    AllowAutoSpawn = role.AllowAutoSpawn,
+                    Priority = role.Priority,
+                    DefaultModel = role.DefaultModel ?? "",
+                    DefaultEffort = role.DefaultEffort ?? "",
+                    DefaultApproval = PaneView.NormalizeApprovalMode(role.DefaultApproval),
+                    Description = role.Description ?? ""
+                };
+                drafts.Add(draft);
+                roleNavHost.Children.Add(BuildNavItem(draft));
             }
+
+            if (drafts.Count > 0)
+                SelectRole(drafts[0].Agent);
         }
 
-        private Border BuildRoleCard(AgentRolePreference role)
+        private Button BuildNavItem(RoleDraft draft)
         {
-            var card = Card();
-            card.Margin = new Thickness(0, 0, 0, 9);
-            var stack = new StackPanel();
+            var dock = new DockPanel { LastChildFill = true };
 
-            var header = new DockPanel { LastChildFill = false, Margin = new Thickness(0, 0, 0, 9) };
-            FrameworkElement icon = SurfaceMenus.AgentIcon(role.Agent, 26);
+            var rightStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 0, 0) };
+            var prioLabel = SurfaceMenus.Text("P" + draft.Priority, "MutedBrush", 10.5, true);
+            prioLabel.VerticalAlignment = VerticalAlignment.Center;
+            rightStack.Children.Add(prioLabel);
+
+            var gateDot = new Ellipse
+            {
+                Width = 6.5,
+                Height = 6.5,
+                Margin = new Thickness(6, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = draft.AllowAutoSpawn ? "允许主 Agent 主动拉起" : "仅用户点名时拉起"
+            };
+            gateDot.SetResourceReference(Shape.FillProperty, draft.AllowAutoSpawn ? "CompleteBrush" : "AttentionBrush");
+            rightStack.Children.Add(gateDot);
+            DockPanel.SetDock(rightStack, Dock.Right);
+            dock.Children.Add(rightStack);
+
+            FrameworkElement icon = SurfaceMenus.AgentIcon(draft.Agent, 24);
             icon.Margin = new Thickness(0, 0, 8, 0);
+            DockPanel.SetDock(icon, Dock.Left);
+            dock.Children.Add(icon);
+
+            var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            var nameText = SurfaceMenus.Text(PaneView.AgentName(draft.Agent), "TextBrush", 12.5, true);
+            nameText.TextTrimming = TextTrimming.CharacterEllipsis;
+            textStack.Children.Add(nameText);
+
+            var modelText = SurfaceMenus.Text(string.IsNullOrWhiteSpace(draft.DefaultModel) ? "默认模型" : draft.DefaultModel, "MutedBrush", 10.4);
+            modelText.TextTrimming = TextTrimming.CharacterEllipsis;
+            textStack.Children.Add(modelText);
+            dock.Children.Add(textStack);
+
+            AgentKind target = draft.Agent;
+            var btn = new Button
+            {
+                Content = dock,
+                Style = (Style)window.FindResource("ToggleChipButton"),
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Padding = new Thickness(7, 6, 7, 6),
+                Margin = new Thickness(0, 0, 0, 4)
+            };
+            btn.Click += (s, e) => SelectRole(target);
+
+            navButtons[draft.Agent] = btn;
+            navPriorityLabels[draft.Agent] = prioLabel;
+            navGateDots[draft.Agent] = gateDot;
+            navModelLabels[draft.Agent] = modelText;
+            return btn;
+        }
+
+        private void SyncNavSummary(RoleDraft draft)
+        {
+            TextBlock prio;
+            if (navPriorityLabels.TryGetValue(draft.Agent, out prio))
+                prio.Text = "P" + draft.Priority;
+            Ellipse dot;
+            if (navGateDots.TryGetValue(draft.Agent, out dot))
+            {
+                dot.SetResourceReference(Shape.FillProperty, draft.AllowAutoSpawn ? "CompleteBrush" : "AttentionBrush");
+                dot.ToolTip = draft.AllowAutoSpawn ? "允许主 Agent 主动拉起" : "仅用户点名时拉起";
+            }
+            TextBlock model;
+            if (navModelLabels.TryGetValue(draft.Agent, out model))
+                model.Text = string.IsNullOrWhiteSpace(draft.DefaultModel) ? "默认模型" : draft.DefaultModel;
+        }
+
+        private void SelectRole(AgentKind agent)
+        {
+            selectedAgent = agent;
+            foreach (var pair in navButtons)
+                pair.Value.Tag = pair.Key == agent ? "active" : null;
+
+            RoleDraft draft = drafts.FirstOrDefault(d => d.Agent == agent);
+            if (draft == null) return;
+
+            var stack = new StackPanel();
+            var header = new DockPanel { LastChildFill = false, Margin = new Thickness(0, 0, 0, 12) };
+            FrameworkElement icon = SurfaceMenus.AgentIcon(draft.Agent, 28);
+            icon.Margin = new Thickness(0, 0, 9, 0);
             DockPanel.SetDock(icon, Dock.Left);
             header.Children.Add(icon);
 
-            var nameText = SurfaceMenus.Text(PaneView.AgentName(role.Agent), "TextBrush", 13.5, true);
-            nameText.VerticalAlignment = VerticalAlignment.Center;
-            DockPanel.SetDock(nameText, Dock.Left);
-            header.Children.Add(nameText);
+            var titleStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            titleStack.Children.Add(SurfaceMenus.Text(PaneView.AgentName(draft.Agent), "TextBrush", 14.5, true));
+            titleStack.Children.Add(SurfaceMenus.Text(AgentCatalog.Get(draft.Agent).FullName, "MutedBrush", 11));
+            DockPanel.SetDock(titleStack, Dock.Left);
+            header.Children.Add(titleStack);
 
             var allowCheck = StyledCheckBox("允许主动拉起");
-            allowCheck.IsChecked = role.AllowAutoSpawn;
+            allowCheck.IsChecked = draft.AllowAutoSpawn;
             allowCheck.VerticalAlignment = VerticalAlignment.Center;
             allowCheck.ToolTip = "取消勾选后，主 Agent 禁止主动拉起此兵种，除非你在对话中明确点名要求它";
+            allowCheck.Checked += (s, e) => { draft.AllowAutoSpawn = true; SyncNavSummary(draft); };
+            allowCheck.Unchecked += (s, e) => { draft.AllowAutoSpawn = false; SyncNavSummary(draft); };
             DockPanel.SetDock(allowCheck, Dock.Right);
             header.Children.Add(allowCheck);
-
-            var prioritySelect = new ThemedSelect<int>(window, PaneView.AgentName(role.Agent) + " 优先级", PriorityChoices, 128);
-            prioritySelect.Select(role.Priority);
-            prioritySelect.Button.Margin = new Thickness(0, 0, 12, 0);
-            DockPanel.SetDock(prioritySelect.Button, Dock.Right);
-            header.Children.Add(prioritySelect.Button);
-
             stack.Children.Add(header);
 
-            var paramsGrid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
-            paramsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.2, GridUnitType.Star) });
-            paramsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
-            paramsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.95, GridUnitType.Star) });
-            paramsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
-            paramsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star) });
+            var row1 = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+            row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.2, GridUnitType.Star) });
+
+            var prioWrap = new StackPanel();
+            prioWrap.Children.Add(SmallCaption("调度优先级"));
+            var prioritySelect = new ThemedSelect<int>(window, PaneView.AgentName(draft.Agent) + " 优先级", PriorityChoices);
+            prioritySelect.Select(draft.Priority);
+            prioritySelect.OnChanged = val => { draft.Priority = val; SyncNavSummary(draft); };
+            prioWrap.Children.Add(prioritySelect.Button);
+            Grid.SetColumn(prioWrap, 0);
+            row1.Children.Add(prioWrap);
 
             var modelWrap = new StackPanel();
             modelWrap.Children.Add(SmallCaption("默认推荐模型（支持模糊匹配）"));
-            var modelBox = SingleLineBox(PaneView.AgentName(role.Agent) + " 默认模型", role.DefaultModel);
+            var modelBox = SingleLineBox(PaneView.AgentName(draft.Agent) + " 默认模型", draft.DefaultModel);
+            modelBox.TextChanged += (s, e) => { draft.DefaultModel = (modelBox.Text ?? "").Trim(); SyncNavSummary(draft); };
             modelWrap.Children.Add(modelBox);
-            Grid.SetColumn(modelWrap, 0);
-            paramsGrid.Children.Add(modelWrap);
+            Grid.SetColumn(modelWrap, 2);
+            row1.Children.Add(modelWrap);
+            stack.Children.Add(row1);
+
+            var row2 = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.2, GridUnitType.Star) });
 
             var effortWrap = new StackPanel();
             effortWrap.Children.Add(SmallCaption("默认推理/思考强度"));
-            var effortSelect = new ThemedSelect<string>(window, PaneView.AgentName(role.Agent) + " 推理强度", EffortChoices);
-            effortSelect.Select(role.DefaultEffort ?? "");
+            var effortSelect = new ThemedSelect<string>(window, PaneView.AgentName(draft.Agent) + " 推理强度", EffortChoices);
+            effortSelect.Select(draft.DefaultEffort ?? "");
+            effortSelect.OnChanged = val => { draft.DefaultEffort = val ?? ""; };
             effortWrap.Children.Add(effortSelect.Button);
-            Grid.SetColumn(effortWrap, 2);
-            paramsGrid.Children.Add(effortWrap);
+            Grid.SetColumn(effortWrap, 0);
+            row2.Children.Add(effortWrap);
 
             var approvalWrap = new StackPanel();
             approvalWrap.Children.Add(SmallCaption("被拉起后的默认审批"));
-            var approvalSelect = new ThemedSelect<string>(window, PaneView.AgentName(role.Agent) + " 默认审批", ApprovalChoices);
-            approvalSelect.Select(PaneView.NormalizeApprovalMode(role.DefaultApproval));
+            var approvalSelect = new ThemedSelect<string>(window, PaneView.AgentName(draft.Agent) + " 默认审批", ApprovalChoices);
+            approvalSelect.Select(PaneView.NormalizeApprovalMode(draft.DefaultApproval));
+            approvalSelect.OnChanged = val => { draft.DefaultApproval = val ?? "manual"; };
             approvalWrap.Children.Add(approvalSelect.Button);
-            Grid.SetColumn(approvalWrap, 4);
-            paramsGrid.Children.Add(approvalWrap);
-
-            stack.Children.Add(paramsGrid);
+            Grid.SetColumn(approvalWrap, 2);
+            row2.Children.Add(approvalWrap);
+            stack.Children.Add(row2);
 
             stack.Children.Add(SmallCaption("兵种定位说明（主 Agent 将据此判断是否选用）"));
-            var descBox = MultilineBox(PaneView.AgentName(role.Agent) + " 说明", 52);
-            descBox.Text = role.Description ?? "";
+            var descBox = MultilineBox(PaneView.AgentName(draft.Agent) + " 说明", 86, 132);
+            descBox.Text = draft.Description ?? "";
+            descBox.TextChanged += (s, e) => { draft.Description = descBox.Text ?? ""; };
             stack.Children.Add(descBox);
 
-            editors.Add(new RoleEditor
-            {
-                Agent = role.Agent,
-                PrioritySelect = prioritySelect,
-                AllowAutoCheck = allowCheck,
-                ModelBox = modelBox,
-                EffortSelect = effortSelect,
-                ApprovalSelect = approvalSelect,
-                DescriptionBox = descBox
-            });
-
-            card.Child = stack;
-            return card;
+            roleDetailHost.Child = stack;
         }
 
         private void Commit()
@@ -370,15 +478,15 @@ namespace CollaborationChatPreview
                 AutoWorktreeForPeers = autoWorktreeCheck.IsChecked == true,
                 MaxAutoPeers = maxPeersSelect.Value,
                 GlobalGuidance = (globalGuidanceBox.Text ?? "").Trim(),
-                Roles = editors.Select(ed => new AgentRolePreference
+                Roles = drafts.Select(ed => new AgentRolePreference
                 {
                     Agent = ed.Agent,
-                    AllowAutoSpawn = ed.AllowAutoCheck.IsChecked == true,
-                    Priority = ed.PrioritySelect.Value,
-                    DefaultModel = (ed.ModelBox.Text ?? "").Trim(),
-                    DefaultEffort = ed.EffortSelect.Value ?? "",
-                    DefaultApproval = ed.ApprovalSelect.Value ?? "manual",
-                    Description = (ed.DescriptionBox.Text ?? "").Trim()
+                    AllowAutoSpawn = ed.AllowAutoSpawn,
+                    Priority = ed.Priority,
+                    DefaultModel = (ed.DefaultModel ?? "").Trim(),
+                    DefaultEffort = ed.DefaultEffort ?? "",
+                    DefaultApproval = ed.DefaultApproval ?? "manual",
+                    Description = (ed.Description ?? "").Trim()
                 }).ToList()
             };
             policy.EnsureNormalized();
@@ -427,7 +535,7 @@ namespace CollaborationChatPreview
             return box;
         }
 
-        private static TextBox MultilineBox(string name, double minHeight)
+        private static TextBox MultilineBox(string name, double minHeight, double maxHeight)
         {
             var box = new TextBox
             {
@@ -435,7 +543,7 @@ namespace CollaborationChatPreview
                 Padding = new Thickness(8, 6, 8, 6),
                 BorderThickness = new Thickness(1),
                 MinHeight = minHeight,
-                MaxHeight = 110,
+                MaxHeight = maxHeight,
                 AcceptsReturn = true,
                 TextWrapping = TextWrapping.Wrap,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto

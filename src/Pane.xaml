@@ -103,8 +103,8 @@
         </Border>
 
         <Grid Grid.Row="2">
-            <ScrollViewer x:Name="MessageScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
-                <StackPanel x:Name="Messages" Margin="16,12,16,8" />
+            <ScrollViewer x:Name="MessageScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False" Margin="0,0,2,0">
+                <StackPanel x:Name="Messages" Margin="16,12,12,8" />
             </ScrollViewer>
             <Button x:Name="ScrollToBottomButton" Visibility="Collapsed" HorizontalAlignment="Right" VerticalAlignment="Bottom"
                     Margin="0,0,14,10" Width="32" Height="32" Cursor="Hand" Focusable="False" ToolTip="滚动到最新消息">

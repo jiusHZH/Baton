@@ -1119,7 +1119,7 @@ namespace CollaborationChatPreview
                 return;
             }
             if (SurfaceDialog.Confirm(this, "删除这条记录？", "只删除协作聊天中的历史记录。各 Agent 自己的原生会话会保留。", item.Title,
-                "删除记录", "取消")) DeleteHistory(item);
+                "删除记录", "取消", true)) DeleteHistory(item);
         }
 
         private void DeleteHistory(Conversation item)
