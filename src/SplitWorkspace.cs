@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
 
 namespace CollaborationChatPreview
 {
@@ -58,12 +59,32 @@ namespace CollaborationChatPreview
                 var col2 = BuildVerticalStack(peers.Skip(firstColCount).Select(p => (UIElement)p.Container).ToList(), splitterStyle, 110);
                 var twoColGrid = new Grid();
                 AddHorizontalSplit(twoColGrid, col1, col2, 1.0, 1.0, splitterStyle);
-                rightRegion = twoColGrid;
+                rightRegion = ScrollablePeers(twoColGrid, 440 + SplitterSize,
+                    firstColCount * 110 + (firstColCount - 1) * SplitterSize);
                 AddHorizontalSplit(host, leftMain.Container, rightRegion, 0.95, 1.35, splitterStyle);
                 return;
             }
-            rightRegion = BuildVerticalStack(peers.Select(p => (UIElement)p.Container).ToList(), splitterStyle, 160);
+            var stack = BuildVerticalStack(peers.Select(p => (UIElement)p.Container).ToList(), splitterStyle, 160);
+            rightRegion = peers.Count >= 3
+                ? ScrollablePeers(stack, 220, peers.Count * 160 + (peers.Count - 1) * SplitterSize)
+                : (UIElement)stack;
             AddHorizontalSplit(host, leftMain.Container, rightRegion, 1.15, 1.0, splitterStyle);
+        }
+
+        private static ScrollViewer ScrollablePeers(Grid peers, double minWidth, double minHeight)
+        {
+            var scroll = new ScrollViewer
+            {
+                Content = peers,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+            };
+            peers.MinWidth = minWidth;
+            peers.MinHeight = minHeight;
+            // Give star rows and columns a finite viewport while retaining scrollable minima.
+            peers.SetBinding(FrameworkElement.WidthProperty, new Binding("ViewportWidth") { Source = scroll });
+            peers.SetBinding(FrameworkElement.HeightProperty, new Binding("ViewportHeight") { Source = scroll });
+            return scroll;
         }
 
         internal static void ResetPaneLayoutProperties(PaneView pane)

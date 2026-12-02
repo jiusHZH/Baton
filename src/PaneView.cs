@@ -73,6 +73,9 @@ namespace CollaborationChatPreview
         private AgentKind shownIcon;
         private ChatMessage streaming;
         private MessageBubble streamingBubble;
+        private readonly ReplyStream previewReply = new ReplyStream();
+        private readonly ReplyStream progressReply = new ReplyStream();
+        private readonly ReplyStream finalReply = new ReplyStream();
         private readonly DispatcherTimer streamRefresh;
         private readonly DispatcherTimer runClock;
         private readonly DispatcherTimer resizeDebounce;
@@ -499,7 +502,7 @@ namespace CollaborationChatPreview
             SettingsButton.IsEnabled = !busy;
             ApprovalButton.IsEnabled = !busy;
             RuntimeButton.IsEnabled = !busy;
-            WorktreeButton.IsEnabled = !busy || Data.HasWorktree;
+            WorktreeButton.IsEnabled = !busy;
             RefreshSettingsCaption();
         }
 
@@ -648,25 +651,54 @@ namespace CollaborationChatPreview
             activityBadge.ToolTip = detail;
         }
 
-        public void SetStream(string text)
+        private sealed class ReplyStream
         {
-            if (string.IsNullOrEmpty(text)) return;
+            public readonly System.Text.StringBuilder Text = new System.Text.StringBuilder();
+            public int NextSequence;
+
+            public void Clear()
+            {
+                Text.Clear();
+                NextSequence = 0;
+            }
+        }
+
+        public void BeginReplyStream()
+        {
+            if (streamingBubble != null) FinishStream(false);
+            else ClearReplyStreams();
+        }
+
+        public bool AppendReplyDelta(string channel, int sequence, string delta)
+        {
+            ReplyStream target;
+            switch (channel)
+            {
+                case "preview": target = previewReply; break;
+                case "progress": target = progressReply; break;
+                case "final": target = finalReply; break;
+                default: return false;
+            }
+            if (delta == null || sequence < 0 || sequence > target.NextSequence) return false;
+            if (sequence < target.NextSequence) return true;
+            target.Text.Append(delta);
+            target.NextSequence++;
+            if (target != previewReply || delta.Length == 0) return true;
             if (streaming == null)
             {
                 bool follow = AtEnd();
-                streaming = new ChatMessage { Speaker = Name + " · 进展", Text = text, CreatedAt = DateTime.UtcNow };
+                streaming = new ChatMessage { Speaker = Name + " · 进展", Text = delta, CreatedAt = DateTime.UtcNow };
                 streamingBubble = new MessageBubble(streaming, Data.IsMain, onRead);
                 messages.Children.Add(streamingBubble);
                 Refresh();
                 ResizeMessages();
                 if (follow) ScrollToEnd();
             }
-            streaming.Text = text;
             if (!streamRefresh.IsEnabled) streamRefresh.Start();
-            if (isCollapsed) UpdateCollapsedSummary();
+            return true;
         }
 
-        public void FinishStream(string text, bool success, string progress = null)
+        public void FinishStream(bool success)
         {
             DateTime started = streaming == null ? DateTime.UtcNow : streaming.CreatedAt;
             if (streamingBubble != null)
@@ -681,17 +713,35 @@ namespace CollaborationChatPreview
                 streaming = null;
                 streamingBubble = null;
             }
-            if (!success) return;
-            if (!string.IsNullOrWhiteSpace(progress))
-                AddMessage(new ChatMessage { Speaker = Name + " · 进展", Text = progress, CreatedAt = started });
-            if (!string.IsNullOrEmpty(text))
-                AddMessage(new ChatMessage { Speaker = Name, Text = text, CreatedAt = DateTime.UtcNow, IsFinalReply = Data.IsMain });
+            else if (!success && (progressReply.Text.Length != 0 || finalReply.Text.Length != 0))
+            {
+                string partial = progressReply.Text.Length != 0 ? progressReply.Text.ToString() : finalReply.Text.ToString();
+                AddMessage(new ChatMessage { Speaker = Name + " · 进展", Text = partial, CreatedAt = started });
+            }
+            if (success)
+            {
+                string progress = progressReply.Text.ToString();
+                if (!string.IsNullOrWhiteSpace(progress))
+                    AddMessage(new ChatMessage { Speaker = Name + " · 进展", Text = progress, CreatedAt = started });
+                if (finalReply.Text.Length != 0)
+                    AddMessage(new ChatMessage { Speaker = Name, Text = finalReply.Text.ToString(), CreatedAt = DateTime.UtcNow, IsFinalReply = Data.IsMain });
+            }
+            ClearReplyStreams();
+        }
+
+        private void ClearReplyStreams()
+        {
+            previewReply.Clear();
+            progressReply.Clear();
+            finalReply.Clear();
         }
 
         private void RefreshStream()
         {
             bool follow = AtEnd();
+            streaming.Text = previewReply.Text.ToString();
             streamingBubble.Render();
+            if (isCollapsed) UpdateCollapsedSummary();
             if (follow) ScrollToEnd();
         }
 

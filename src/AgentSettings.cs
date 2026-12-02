@@ -17,6 +17,7 @@ namespace CollaborationChatPreview
         private void ShowAgentSettings(PaneView pane)
         {
             if (pane.Data.Agent == AgentKind.None) return;
+            if (pane.Data.WorktreeParked) { SetStatus("发送消息恢复泊车会话后可读取原生设置。"); return; }
             if (pendingAgentSettings.ContainsKey(pane.PaneId)) return;
             var menu = CreateMenu(pane.SettingsButton);
             menu.Width = 296;

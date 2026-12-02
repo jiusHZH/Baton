@@ -20,6 +20,8 @@ namespace CollaborationChatPreview
         private readonly Dictionary<string, IDictionary<string, object>> asyncJobByPane = new Dictionary<string, IDictionary<string, object>>(StringComparer.Ordinal);
         private readonly Dictionary<string, Action<bool, string, string>> sshTestCallbacks = new Dictionary<string, Action<bool, string, string>>(StringComparer.Ordinal);
         private readonly Dictionary<string, Action<bool, IDictionary<string, object>>> worktreeCallbacks = new Dictionary<string, Action<bool, IDictionary<string, object>>>(StringComparer.Ordinal);
+        private readonly HashSet<string> worktreeMutations = new HashSet<string>(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> recoveryInputs = new Dictionary<string, string>(StringComparer.Ordinal);
         private LiveBridge bridge;
         private Button connectButton;
         private Button refreshQuotaButton;
@@ -284,14 +286,14 @@ namespace CollaborationChatPreview
 
         private void HandleWorktreeButton(PaneView pane)
         {
+            if (WorktreeBusy(pane.PaneId))
+            {
+                SetStatus("请在该窗格空闲时管理 Git Worktree。");
+                return;
+            }
             if (pane.Data.HasWorktree)
             {
                 OpenWorktreeDiff(pane);
-                return;
-            }
-            if (liveTurns.ContainsKey(pane.PaneId) || pendingAgentSettings.ContainsKey(pane.PaneId) || connectionRun != null)
-            {
-                SetStatus("请在该窗格空闲时创建 Git Worktree。");
                 return;
             }
             string baseDir = EffectiveDirectoryForPane(pane.Data);
@@ -332,6 +334,7 @@ namespace CollaborationChatPreview
                         pane.Data.WorktreePath,
                         pane.Data.WorktreeBranch);
                     pane.Data.SessionId = null;
+                    pane.Data.SessionBinding = null;
                     Append(pane, "已切入独立 Git Worktree 分支 " + pane.Data.WorktreeBranch + "（目录：" + pane.Data.WorktreePath + "）。下一次发送消息时将自动在新目录建立会话并附带近期对话上下文摘要。", "协作工具", false);
                 }
                 connectionResults.Remove(pane.PaneId);
@@ -346,6 +349,11 @@ namespace CollaborationChatPreview
 
         private void OpenWorktreeDiff(PaneView pane)
         {
+            if (WorktreeBusy(pane.PaneId))
+            {
+                SetStatus("请在该窗格空闲时管理 Git Worktree。");
+                return;
+            }
             var dialog = new WorktreeDiffDialog(
                 this,
                 pane.Name,
@@ -369,6 +377,7 @@ namespace CollaborationChatPreview
                             restoredDir,
                             null);
                         pane.Data.SessionId = null;
+                        pane.Data.SessionBinding = null;
                         Append(pane, "已清理 Worktree 分支 " + (removedBranch ?? "") + " 并切回主工作区，下一次对话将自动在新会话中延续近期上下文。", "协作工具", false);
                     }
                     connectionResults.Remove(pane.PaneId);
@@ -382,12 +391,29 @@ namespace CollaborationChatPreview
             dialog.Show();
         }
 
-        private void SendWorktreeRequest(PaneView pane, string action, string baseDir, string wtPath, string branch,
-            Action<bool, IDictionary<string, object>> callback)
+        private bool WorktreeBusy(string paneId)
         {
+            return liveTurns.ContainsKey(paneId) || pendingFollowups.Contains(paneId) || pendingConnections.Contains(paneId)
+                || pendingAgentSettings.ContainsKey(paneId) || worktreeMutations.Contains(paneId);
+        }
+
+        private void SendWorktreeRequest(PaneView pane, string action, string baseDir, string wtPath, string branch,
+            Action<bool, IDictionary<string, object>> callback, string spawnRequestId = null)
+        {
+            bool mutating = action != "status";
+            if (mutating && WorktreeBusy(pane.PaneId))
+            {
+                callback(false, new Dictionary<string, object> { { "text", "请在该窗格空闲时变更 Git Worktree。" } });
+                return;
+            }
+            if (mutating) worktreeMutations.Add(pane.PaneId);
+            Action<bool, IDictionary<string, object>> complete = (ok, payload) =>
+            {
+                if (mutating) worktreeMutations.Remove(pane.PaneId);
+                callback(ok, payload);
+            };
             string runId = Guid.NewGuid().ToString("N");
-            worktreeCallbacks[runId] = callback;
-            SshConfig ssh = EffectiveSsh();
+            worktreeCallbacks[runId] = complete;
             try
             {
                 bridge.Send(new
@@ -395,22 +421,20 @@ namespace CollaborationChatPreview
                     type = "worktree",
                     id = runId,
                     action,
+                    workspace = workspace.Id,
+                    settings = BridgeSettings(),
+                    spawnRequestId,
                     pane = pane.PaneId,
-                    agent = pane.Data.Agent.ToString(),
                     baseDir,
                     worktreePath = wtPath,
-                    branch,
-                    useSsh = pane.Data.UseSsh,
-                    ssh = pane.Data.UseSsh && ssh != null && ssh.IsConfigured
-                        ? new { host = ssh.Host, port = ssh.Port, directory = baseDir ?? ssh.Directory }
-                        : null
+                    branch
                 });
             }
             catch (Exception error)
             {
                 worktreeCallbacks.Remove(runId);
                 if (!IsBridgeError(error)) throw;
-                callback(false, new Dictionary<string, object> { { "text", error.Message } });
+                complete(false, new Dictionary<string, object> { { "text", error.Message } });
             }
         }
 
@@ -915,7 +939,7 @@ namespace CollaborationChatPreview
             if (MainPane.Agent == AgentKind.None) return;
             var filter = specificPaneIds == null ? null : new HashSet<string>(specificPaneIds, StringComparer.Ordinal);
             var targets = visiblePanes
-                .Where(p => p.Agent != AgentKind.None)
+                .Where(p => p.Agent != AgentKind.None && !p.WorktreeParked && !worktreeMutations.Contains(p.Id))
                 .Where(p => filter == null || filter.Contains(p.Id))
                 .Where(p => !liveTurns.ContainsKey(p.Id) && !pendingAgentSettings.ContainsKey(p.Id) && !pendingConnections.Contains(p.Id))
                 .ToList();
@@ -961,14 +985,19 @@ namespace CollaborationChatPreview
         private void RefreshTelemetry(string targetPaneId)
         {
             if (MainPane.Agent == AgentKind.None || connectionRun != null) return;
+            PaneView targetView = FindPaneById(targetPaneId);
+            if (targetView != null && targetView.Data.WorktreeParked)
+            {
+                SetStatus("发送消息恢复泊车会话后可刷新额度。");
+                return;
+            }
             foreach (ChatPane data in visiblePanes)
             {
-                if (data.Agent == AgentKind.None) continue;
+                if (data.Agent == AgentKind.None || data.WorktreeParked || worktreeMutations.Contains(data.Id)) continue;
                 if (!string.IsNullOrEmpty(targetPaneId) && !string.Equals(data.Id, targetPaneId, StringComparison.Ordinal)) continue;
                 PaneView pane = FindPaneById(data.Id);
                 if (pane != null) pane.SetQuota("刷新中…", "正在查询最新模型配置与余额/额度", "muted", false);
             }
-            PaneView targetView = FindPaneById(targetPaneId);
             SetStatus(targetView == null ? "正在刷新全部窗格的模型与额度…" : "正在刷新 " + targetView.Name + " 的模型与额度…");
             try
             {
@@ -1156,6 +1185,11 @@ namespace CollaborationChatPreview
 
         private void SendLive(PaneView pane, string original)
         {
+            SendLive(pane, original, false);
+        }
+
+        private void SendLive(PaneView pane, string original, bool restartParked)
+        {
             if (connectionRun != null) { SetStatus("连接检测正在进行，请稍等。"); return; }
             ChatPane targetPane = null;
             string text = original;
@@ -1175,6 +1209,7 @@ namespace CollaborationChatPreview
             string receiverId = targetPane == null ? pane.PaneId : targetPane.Id;
             PaneView receiverView = FindPaneById(receiverId);
             if (receiverView == null) { SetStatus("找不到目标窗格。"); return; }
+            if (worktreeMutations.Contains(receiverId)) { SetStatus("正在变更这个窗格的 Git Worktree，请稍等。"); return; }
             if (pendingAgentSettings.ContainsKey(receiverId)) { SetStatus("正在切换这个窗格的设置，请稍等。"); return; }
             bool followingUp = liveTurns.ContainsKey(receiverId) || pendingFollowups.Contains(receiverId);
             if (followingUp && targetPane != null) { SetStatus(receiverView.Name + " 正在回复。可在它的窗格里接着发。"); return; }
@@ -1191,6 +1226,10 @@ namespace CollaborationChatPreview
                 receiverView.SetActivity("连接中", "TransferBrush");
                 receiverView.StartRunStatus("连接中…");
             }
+            string previousHandoff = pane.Data.PendingContextHandoff;
+            if (restartParked)
+                pane.Data.PendingContextHandoff = BuildWorktreeContextHandoff(pane.Data,
+                    "原会话无法恢复。用户已确认在同一个 Git Worktree 新建会话。", pane.Data.WorktreePath, pane.Data.WorktreeBranch);
             try
             {
                 bridge.Send(new {
@@ -1198,13 +1237,15 @@ namespace CollaborationChatPreview
                     pane = pane.PaneId, agent = pane.PaneId,
                     targetPane = targetPane == null ? null : targetPane.Id,
                     target = targetPane == null ? null : targetPane.Id,
+                    restartParked,
                     text
                 });
-                pane.Composer.Clear();
+                if (!restartParked) pane.Composer.Clear();
                 SetStatus((followingUp ? "正在提交插话给 " : "正在连接 ") + receiverView.Name);
             }
             catch (Exception error)
             {
+                if (restartParked) pane.Data.PendingContextHandoff = previousHandoff;
                 if (!IsBridgeError(error)) throw;
                 if (!followingUp)
                 {
@@ -1218,11 +1259,33 @@ namespace CollaborationChatPreview
             }
         }
 
+        private void OfferParkedRecovery(PaneView pane, string input, string reason, bool canRestart)
+        {
+            string expectedWorkspace = workspace.Id;
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, (Action)(() =>
+            {
+                if (workspace.Id != expectedWorkspace || pane.Data.IsClosed || !pane.Data.WorktreeParked
+                    || WorktreeBusy(pane.PaneId)) return;
+                if (!canRestart)
+                {
+                    MessageBox.Show(this, reason, pane.Name + " · 无法恢复泊车会话", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+                bool approved = SurfaceDialog.Confirm(this, pane.Name + " · 无法恢复原会话",
+                    "可以在原 Git Worktree 中新建会话，附带近期对话摘要并重新发送这条消息。原聊天记录会保留。",
+                    reason, "新建会话并续聊", "取消并保留泊车");
+                if (approved && workspace.Id == expectedWorkspace && !pane.Data.IsClosed && pane.Data.WorktreeParked
+                    && !WorktreeBusy(pane.PaneId))
+                    SendLive(pane, input, true);
+            }));
+        }
+
         private object BridgeSettings()
         {
             SshConfig ssh = EffectiveSsh();
             var prefs = new Dictionary<string, Dictionary<string, string>>();
             var sessionIds = new Dictionary<string, string>();
+            var sessionBindings = new Dictionary<string, object>();
             var contextHandoffs = new Dictionary<string, string>();
             var missingBindings = new List<string>();
             var panesPayload = new List<object>();
@@ -1240,6 +1303,8 @@ namespace CollaborationChatPreview
                 else if (string.IsNullOrWhiteSpace(item.PendingContextHandoff) &&
                     item.Messages.Any(m => !m.FromUser && (m.Speaker == PaneView.PaneTitle(item) || m.Speaker == PaneView.PaneTitle(item) + " · 进展")))
                     missingBindings.Add(item.Id);
+                if (!string.IsNullOrEmpty(item.SessionId) && item.SessionBinding != null)
+                    sessionBindings[item.Id] = new { host = item.SessionBinding.Host, port = item.SessionBinding.Port, directory = item.SessionBinding.Directory };
 
                 panesPayload.Add(new
                 {
@@ -1295,7 +1360,8 @@ namespace CollaborationChatPreview
                 missingBindings = missingBindings.ToArray(),
                 contextHandoffs,
                 preferences = prefs,
-                sessionIds
+                sessionIds,
+                sessionBindings
             };
         }
 
@@ -1402,7 +1468,13 @@ namespace CollaborationChatPreview
         private void BridgeEvent(IDictionary<string, object> packet)
         {
             string type = Read(packet, "type");
-            if (type == "offline") { BridgeOffline(Read(packet, "detail")); return; }
+            if (type == "offline")
+            {
+                bridge.Dispose();
+                BridgeOffline(Read(packet, "detail"));
+                return;
+            }
+            if (type == "ipcFrameError" || type == "protocolError") { ReceiveProtocolError(packet); return; }
             if (type == "installationResult") { ReceiveInstallations(packet); return; }
             if (type == "sshTestResult")
             {
@@ -1435,6 +1507,13 @@ namespace CollaborationChatPreview
             string run = Read(packet, "run");
             string text = Read(packet, "text");
             string source = Read(packet, "source");
+            if (type == "wakeError")
+            {
+                Append(pane, text, "协作工具 · 自动唤醒", false);
+                SetStatus(text);
+                ShowToast(text, "error");
+                return;
+            }
             if (type == "telemetry") { ReceiveTelemetry(pane, packet); return; }
             if (type == "projectsDiscovered") { MergeDiscoveredProjects(Objects(packet, "projects")); return; }
             if (type == "approvalLog")
@@ -1529,11 +1608,16 @@ namespace CollaborationChatPreview
             }
             if (type == "start")
             {
+                pane.BeginReplyStream();
                 liveTurns[paneId] = run;
                 connectionResults.Remove(paneId);
                 UpdateConnectButton();
                 pane.SetBusy(true);
                 bool isSystemWake = ReadFlag(packet, "systemWake");
+                bool isReplacement = ReadFlag(packet, "restartParked");
+                if (ReadFlag(packet, "manual") && !isReplacement && pane.Data.WorktreeParked && !string.IsNullOrWhiteSpace(text))
+                    recoveryInputs[paneId] = text;
+                else recoveryInputs.Remove(paneId);
                 pane.SetActivity(isSystemWake ? "自动唤醒" : "连接中", "TransferBrush");
                 pane.StartRunStatus(isSystemWake
                     ? "后台副 Agent 已有进展，正在自动唤醒主控…"
@@ -1546,7 +1630,7 @@ namespace CollaborationChatPreview
                         Append(pane, wakeNotice, "协作工具 · 自动唤醒", false);
                         SetStatus(wakeNotice);
                     }
-                    else
+                    else if (!isReplacement)
                     {
                         PaneView mainView = FindPaneById(MainPane.Id);
                         string speaker = source == null ? null : (mainView == null ? "主控" : mainView.Name) + " → " + pane.Name;
@@ -1566,13 +1650,35 @@ namespace CollaborationChatPreview
             if (type == "session")
             {
                 string sessionId = Read(packet, "sessionId");
+                string replaced = Read(packet, "replacesSessionId");
                 bool ok = false;
-                if (!string.IsNullOrEmpty(sessionId) && (string.IsNullOrEmpty(pane.Data.SessionId) || pane.Data.SessionId == sessionId))
+                if (!string.IsNullOrEmpty(sessionId) && (string.IsNullOrEmpty(pane.Data.SessionId)
+                    || pane.Data.SessionId == sessionId || pane.Data.SessionId == replaced))
                 {
                     string previous = pane.Data.SessionId;
+                    SessionBinding previousBinding = pane.Data.SessionBinding;
                     pane.Data.SessionId = sessionId;
+                    object rawBinding;
+                    if (packet.TryGetValue("binding", out rawBinding))
+                    {
+                        var binding = rawBinding as IDictionary<string, object>;
+                        string host = Read(binding, "host");
+                        string directory = Read(binding, "directory");
+                        object port;
+                        pane.Data.SessionBinding = string.IsNullOrWhiteSpace(host) || string.IsNullOrWhiteSpace(directory)
+                            ? null : new SessionBinding
+                            {
+                                Host = host,
+                                Directory = directory,
+                                Port = binding.TryGetValue("port", out port) ? Convert.ToString(port, System.Globalization.CultureInfo.InvariantCulture) : null
+                            };
+                    }
                     ok = Persist();
-                    if (!ok) pane.Data.SessionId = previous;
+                    if (!ok)
+                    {
+                        pane.Data.SessionId = previous;
+                        pane.Data.SessionBinding = previousBinding;
+                    }
                 }
                 if (ReadFlag(packet, "confirm")) BridgeNotify(new { type = "sessionBound", workspace = workspace.Id,
                     pane = paneId, agent = paneId, run, sessionId, ok });
@@ -1596,17 +1702,27 @@ namespace CollaborationChatPreview
                 RefreshCanvasEdges();
                 return;
             }
-            if (type == "reply") pane.SetStream(text);
+            if (type == "reply")
+            {
+                object sequence;
+                if (!packet.TryGetValue("sequence", out sequence) || !(sequence is int)
+                    || !pane.AppendReplyDelta(Read(packet, "channel"), (int)sequence, Read(packet, "delta")))
+                    FailProtocolTurn(pane, run, "桥接流式消息缺少有效的增量或顺序编号。");
+                return;
+            }
             if (type == "finish" || type == "error")
             {
                 bool success = ReadFlag(packet, "ok");
                 bool cancelled = ReadFlag(packet, "cancelled");
+                string recoveryInput;
+                recoveryInputs.TryGetValue(paneId, out recoveryInput);
+                recoveryInputs.Remove(paneId);
                 if (success && ReadFlag(packet, "handoffConsumed"))
                     pane.Data.PendingContextHandoff = null;
                 paneLivePhases.Remove(paneId);
                 liveTurns.Remove(paneId);
                 UpdateConnectButton();
-                pane.FinishStream(text, success, Read(packet, "progress"));
+                pane.FinishStream(success);
                 pane.SetBusy(pendingFollowups.Contains(paneId));
                 pane.FinishRunStatus(success, cancelled, success ? null : text);
                 if (success)
@@ -1632,7 +1748,84 @@ namespace CollaborationChatPreview
                     : pendingFollowups.Count != 0 ? "追加消息等待续发" : success ? "回复已完成" : text);
                 Persist();
                 RefreshCanvasEdges();
+                if (!success && !cancelled && pane.Data.WorktreeParked)
+                {
+                    UpdateActivity(paneId);
+                    if (ReadFlag(packet, "recoveryRequired") && recoveryInput != null)
+                        OfferParkedRecovery(pane, recoveryInput, text, ReadFlag(packet, "canRestart"));
+                }
             }
+        }
+
+        private void ReceiveProtocolError(IDictionary<string, object> packet)
+        {
+            string roomId = Read(packet, "workspace");
+            if (!string.IsNullOrEmpty(roomId) && roomId != workspace.Id) return;
+            string text = Read(packet, "text") ?? "Baton 桥接协议错误。";
+            string run = Read(packet, "run");
+            string paneId = Read(packet, "pane") ?? Read(packet, "agent");
+            string requestType = Read(packet, "requestType");
+            switch (requestType)
+            {
+                case "worktree":
+                case "worktreeResult":
+                case "testSsh":
+                case "sshTestResult":
+                case "agentSettings":
+                    var failure = new Dictionary<string, object>(packet);
+                    failure["ok"] = false;
+                    failure["type"] = requestType == "worktree" ? "worktreeResult" :
+                        requestType == "testSsh" ? "sshTestResult" : requestType;
+                    BridgeEvent(failure);
+                    return;
+                case "connect":
+                case "connectionResult":
+                    if (!string.IsNullOrEmpty(run)) FailPendingConnectionChecks(text, run);
+                    return;
+            }
+            PaneView pane = FindPaneById(paneId);
+            string current;
+            if (pane != null && !string.IsNullOrEmpty(run) && liveTurns.TryGetValue(paneId, out current) && current == run)
+            {
+                FailProtocolTurn(pane, run, text);
+                return;
+            }
+            if (Read(packet, "type") == "ipcFrameError" && (pane == null || string.IsNullOrEmpty(run)))
+            {
+                bridge.Dispose();
+                BridgeOffline(text);
+            }
+            else if (pane != null)
+            {
+                Append(pane, text, "连接状态", false);
+                SetStatus(text);
+                ShowToast(text, "error");
+            }
+            else
+            {
+                SetStatus(text);
+                ShowToast(text, "error");
+            }
+        }
+
+        private void FailProtocolTurn(PaneView pane, string run, string reason)
+        {
+            string paneId = pane.PaneId;
+            liveTurns.Remove(paneId);
+            pendingFollowups.Remove(paneId);
+            recoveryInputs.Remove(paneId);
+            paneLivePhases.Remove(paneId);
+            pane.FinishStream(false);
+            pane.SetBusy(false);
+            pane.SetActivity("协议错误", "ErrorBrush");
+            pane.FinishRunStatus(false, false, reason);
+            CollaborationExchange item = LastExchange(paneId);
+            if (item != null && item.Id == run) item.Status = "failed";
+            UpdateConnectButton();
+            Append(pane, reason, "连接状态", false);
+            SetStatus(reason);
+            ShowToast(reason, "error");
+            BridgeNotify(new { type = "stop", workspace = workspace.Id, pane = paneId, run });
         }
 
         private void ReceiveLink(string targetPaneId, string id, string phase, string text)
@@ -1674,18 +1867,10 @@ namespace CollaborationChatPreview
                 });
             };
 
-            if (Read(packet, "workspace") != workspace.Id)
+            string rejection = SpawnRejection(packet);
+            if (rejection != null)
             {
-                reply(false, null, null, "工作区已切换，取消本次拉起。", null);
-                return;
-            }
-            if (MainPane.Agent == AgentKind.None || visiblePanes.Count >= PaneLimit)
-            {
-                int parkedCount = visiblePanes.Count(p => !p.IsMain && p.WorktreeParked);
-                string parkedNote = parkedCount > 0
-                    ? string.Format("（其中包含 {0} 个待合并 Git Worktree 泊车窗格，请先合并或清理以释放工作区窗格上限）", parkedCount)
-                    : "";
-                reply(false, null, null, string.Format("当前工作区已达最大窗格硬上限（{0}/{1}）{2}。", visiblePanes.Count, PaneLimit, parkedNote), null);
+                reply(false, null, null, rejection, null);
                 return;
             }
             AgentKind agent;
@@ -1747,6 +1932,13 @@ namespace CollaborationChatPreview
                     reply(false, null, null, "用户拒绝了本次拉起副 Agent 的申请。", null);
                     return;
                 }
+                rejection = SpawnRejection(packet);
+                if (rejection != null)
+                {
+                    reply(false, null, null, rejection, null);
+                    return;
+                }
+                displayName = string.IsNullOrWhiteSpace(roleTitle) ? NextDisplayName(agent) : UniquePaneName(roleTitle);
             }
 
             var prefs = new Dictionary<string, string> { { "approval", approval } };
@@ -1763,7 +1955,7 @@ namespace CollaborationChatPreview
             };
             workspace.Panes.Add(newPane);
             RememberWorkspace();
-            UpdatePanes();
+            UpdatePanes(false);
 
             PaneView createdView = FindPaneById(newPane.Id);
             string summaryLog = "主 Agent 按需拉起 " + newPane.DisplayName +
@@ -1807,11 +1999,31 @@ namespace CollaborationChatPreview
                         note = "已创建副窗格 " + newPane.DisplayName + "（未创建 Git Worktree：" + (Read(wtPayload, "text") ?? "非 Git 仓库") + "，沿用当前工作区）。";
                     }
                     reply(true, buildPanePayload(newPane), prefs, null, note);
-                });
+                    if (!wtOk) SyncVisibleAgents();
+                }, id);
                 return;
             }
 
             reply(true, buildPanePayload(newPane), prefs, null, "已创建副窗格 " + newPane.DisplayName + "。");
+            SyncVisibleAgents();
+        }
+
+        private string SpawnRejection(IDictionary<string, object> packet)
+        {
+            if (Read(packet, "workspace") != workspace.Id || MainPane.Agent == AgentKind.None)
+                return "工作区已切换，取消本次拉起。";
+            string expectedRun = Read(packet, "run");
+            string currentRun;
+            long deadline = ReadLong(packet, "expiresAt");
+            if ((deadline > 0 && deadline <= UnixNowMs()) || (!string.IsNullOrEmpty(expectedRun)
+                && (!liveTurns.TryGetValue(MainPane.Id, out currentRun) || currentRun != expectedRun)))
+                return "拉起请求已超时或主 Agent 回合已结束。";
+            if (visiblePanes.Count < PaneLimit) return null;
+            int parkedCount = visiblePanes.Count(p => !p.IsMain && p.WorktreeParked);
+            string parkedNote = parkedCount > 0
+                ? string.Format("（其中 {0} 个待合并泊车窗格。合并或清理 Worktree 后，仍需关闭一个窗格以腾出位置）", parkedCount)
+                : "，请先关闭一个窗格";
+            return string.Format("当前工作区已达最大窗格硬上限（{0}/{1}）{2}。", visiblePanes.Count, PaneLimit, parkedNote);
         }
 
         private string UniquePaneName(string desired)
@@ -1842,6 +2054,7 @@ namespace CollaborationChatPreview
             ChatPane target = workspace.Panes.FirstOrDefault(p => string.Equals(p.Id, paneId, StringComparison.Ordinal) && !p.IsClosed);
             if (target == null || target.IsMain) { reply(false, "找不到可关闭的辅助窗格。"); return; }
             if (target.HasWorktree) { reply(false, "该窗格存在尚未合并的 Git Worktree，已保留等待用户审阅。"); return; }
+            if (worktreeMutations.Contains(target.Id)) { reply(false, "目标窗格正在变更 Git Worktree。"); return; }
             if (liveTurns.ContainsKey(target.Id) || pendingFollowups.Contains(target.Id)) { reply(false, "目标窗格仍在运行中。"); return; }
             target.IsClosed = true;
             if (focusedPane == target) focusedPane = null;
@@ -1888,13 +2101,13 @@ namespace CollaborationChatPreview
             approvalRequests.Clear();
             if (connectionRun != null || pendingConnections.Count != 0) FailPendingConnectionChecks("本机连接进程已中断。可以重新检测。" + suffix);
             paneConnectionRuns.Clear();
-            if (liveTurns.Count == 0 && pendingFollowups.Count == 0) return;
+            recoveryInputs.Clear();
             foreach (string paneId in liveTurns.Keys.Concat(pendingFollowups).Distinct().ToArray())
             {
                 PaneView pane = FindPaneById(paneId);
                 if (pane != null)
                 {
-                    pane.FinishStream(null, false);
+                    pane.FinishStream(false);
                     pane.SetBusy(false);
                     pane.SetActivity("连接中断", "AttentionBrush");
                     pane.FinishRunStatus(false, false, "本机连接已中断" + suffix);

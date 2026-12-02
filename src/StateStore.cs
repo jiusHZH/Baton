@@ -37,6 +37,14 @@ namespace CollaborationChatPreview
     }
 
     [DataContract]
+    internal sealed class SessionBinding
+    {
+        [DataMember] public string Host;
+        [DataMember(EmitDefaultValue = false)] public string Port;
+        [DataMember] public string Directory;
+    }
+
+    [DataContract]
     internal sealed class KnownProject
     {
         [DataMember] public string Name;
@@ -170,6 +178,7 @@ namespace CollaborationChatPreview
             if (MaxAutoPeers > 8) MaxAutoPeers = 8;
             if (string.IsNullOrWhiteSpace(GlobalGuidance)) GlobalGuidance = defaults.GlobalGuidance;
             if (Roles == null) Roles = new List<AgentRolePreference>();
+            else Roles.RemoveAll(role => role == null);
             foreach (AgentRolePreference fallback in defaults.Roles)
             {
                 AgentRolePreference existing = Roles.FirstOrDefault(r => r.Agent == fallback.Agent);
@@ -269,6 +278,7 @@ namespace CollaborationChatPreview
         [DataMember(EmitDefaultValue = false)] public CanvasNodeState CanvasNode;
         [DataMember(EmitDefaultValue = false)] public string PendingContextHandoff;
         [DataMember(EmitDefaultValue = false)] public string SessionId;
+        [DataMember(EmitDefaultValue = false)] public SessionBinding SessionBinding;
         [DataMember(EmitDefaultValue = false)] public Dictionary<string, string> Preferences;
         [DataMember(EmitDefaultValue = false)] public string SettingsCaption;
         [DataMember(EmitDefaultValue = false)] public string LastQuotaSummary;
@@ -315,20 +325,34 @@ namespace CollaborationChatPreview
 
         public ChatState Load()
         {
-            ChatState current = Read(statePath) ?? Read(statePath + ".bak") ?? new ChatState();
-            foreach (Conversation conversation in current.Conversations) NormalizePanes(conversation);
-            if (current.Orchestrator == null) current.Orchestrator = OrchestratorPolicy.CreateDefault();
-            else current.Orchestrator.EnsureNormalized();
-            return current;
+            return Read(statePath) ?? Read(statePath + ".bak") ?? new ChatState
+            {
+                Orchestrator = OrchestratorPolicy.CreateDefault()
+            };
         }
 
-        private static void NormalizePanes(Conversation conversation)
+        private static bool NormalizePanes(Conversation conversation)
         {
-            if (conversation.Panes == null) return;
-            var usedIds = new HashSet<string>(StringComparer.Ordinal);
+            if (conversation.Messages != null) conversation.Messages.RemoveAll(message => message == null);
+            if (conversation.Exchanges != null)
+            {
+                conversation.Exchanges.RemoveAll(exchange => exchange == null);
+                foreach (CollaborationExchange ex in conversation.Exchanges)
+                    if (string.IsNullOrWhiteSpace(ex.TargetPaneId) && ex.Target != AgentKind.None)
+                        ex.TargetPaneId = ex.Target.ToString();
+            }
+            if (conversation.Panes == null || conversation.Panes.Count == 0) return true;
+            conversation.Panes.RemoveAll(pane => pane == null);
+            if (conversation.Panes.Count(pane => pane.IsMain) != 1 ||
+                conversation.Panes.Any(pane => pane.IsMain && pane.IsClosed)) return false;
+
+            var usedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (ChatPane pane in conversation.Panes)
+                if (!string.IsNullOrWhiteSpace(pane.Id) && !usedIds.Add(pane.Id)) return false;
             foreach (ChatPane pane in conversation.Panes)
             {
                 if (pane.Messages == null) pane.Messages = new List<ChatMessage>();
+                else pane.Messages.RemoveAll(message => message == null);
                 if (string.IsNullOrWhiteSpace(pane.Id))
                 {
                     string baseId = pane.Agent == AgentKind.None ? "main" : pane.Agent.ToString();
@@ -336,15 +360,10 @@ namespace CollaborationChatPreview
                     int suffix = 2;
                     while (usedIds.Contains(candidate)) { candidate = baseId + "-" + suffix; suffix++; }
                     pane.Id = candidate;
+                    usedIds.Add(candidate);
                 }
-                usedIds.Add(pane.Id);
             }
-            if (conversation.Exchanges != null)
-            {
-                foreach (CollaborationExchange ex in conversation.Exchanges)
-                    if (string.IsNullOrWhiteSpace(ex.TargetPaneId) && ex.Target != AgentKind.None)
-                        ex.TargetPaneId = ex.Target.ToString();
-            }
+            return true;
         }
 
         private static ChatState Read(string path)
@@ -355,12 +374,29 @@ namespace CollaborationChatPreview
                 using (FileStream stream = File.OpenRead(path))
                 {
                     var state = (ChatState)new DataContractJsonSerializer(typeof(ChatState)).ReadObject(stream);
-                    return state != null && state.Conversations != null ? state : null;
+                    if (state == null || state.Conversations == null) return null;
+                    bool hadConversations = state.Conversations.Count != 0;
+                    state.Conversations.RemoveAll(conversation => conversation == null);
+                    if (hadConversations && state.Conversations.Count == 0) return null;
+                    var conversationIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (Conversation conversation in state.Conversations)
+                    {
+                        Guid id;
+                        if (!Guid.TryParseExact(conversation.Id, "N", out id) || id.ToString("N") != conversation.Id
+                            || !conversationIds.Add(conversation.Id)
+                            || !NormalizePanes(conversation)) return null;
+                    }
+                    if (state.Launchers != null) state.Launchers.RemoveAll(launcher => launcher == null);
+                    if (state.DiscoveredProjects != null) state.DiscoveredProjects.RemoveAll(project => project == null);
+                    if (state.Orchestrator == null) state.Orchestrator = OrchestratorPolicy.CreateDefault();
+                    else state.Orchestrator.EnsureNormalized();
+                    return state;
                 }
             }
             catch (IOException) { return null; }
             catch (UnauthorizedAccessException) { return null; }
             catch (SerializationException) { return null; }
+            catch (System.Xml.XmlException) { return null; }
         }
 
         public void Save(ChatState state)

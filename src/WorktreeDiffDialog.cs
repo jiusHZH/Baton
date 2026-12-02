@@ -21,6 +21,7 @@ namespace CollaborationChatPreview
         private readonly Action<string, Action<bool, IDictionary<string, object>>> onCommand;
         private readonly Action onCleaned;
         private bool busy;
+        private bool mutating;
         private bool mergedOnce;
 
         public WorktreeDiffDialog(Window owner, string paneName, string branch, string worktreePath, string baseDir,
@@ -115,6 +116,7 @@ namespace CollaborationChatPreview
             frame.Child = root;
             window.Content = frame;
             window.Loaded += (s, e) => LoadDiff();
+            window.Closing += (s, e) => { if (mutating) e.Cancel = true; };
         }
 
         public void Show() { window.ShowDialog(); }
@@ -167,9 +169,12 @@ namespace CollaborationChatPreview
                     foreach (object f in (System.Collections.IEnumerable)rawFiles)
                         if (f is string && !string.IsNullOrWhiteSpace((string)f)) files.Add((string)f);
                 }
-                summaryText.Text = files.Count == 0
-                    ? "工作区干净（当前没有未提交改动，若已有独立提交可直接合并）"
-                    : string.Format("共检测到 {0} 个变更文件", files.Count);
+                object truncated;
+                bool isTruncated = payload != null && payload.TryGetValue("truncated", out truncated) && Equals(truncated, true);
+                summaryText.Text = (files.Count == 0
+                    ? "相对合并基点及当前工作区未检测到变更"
+                    : string.Format("共检测到 {0} 个变更文件（含已提交差异）", files.Count))
+                    + (isTruncated ? " · Diff 已截断" : "");
                 summaryText.SetResourceReference(TextBlock.ForegroundProperty, files.Count == 0 ? "MutedBrush" : "CompleteBrush");
                 foreach (string line in files)
                 {
@@ -230,42 +235,32 @@ namespace CollaborationChatPreview
                     ? "如果 Worktree 中有未提交修改，会先在临时分支自动 commit，再执行 git merge --no-ff 合并到主工作区；合并成功后自动清理临时 Worktree 目录与分支（如遇冲突自动中止保护主工作区）。"
                     : "如果 Worktree 中有未提交修改，会先在临时分支上自动 commit，然后执行 git merge --no-ff 合并到主工作区（如遇冲突将自动中止保护主工作区）。",
                 null, cleanAfter ? "合并并清理" : "开始合并", "取消")) return;
-            SetBusy(true, "正在合并到主工作区…");
-            onCommand("merge", (ok, payload) =>
+            mutating = true;
+            SetBusy(true, cleanAfter ? "正在合并并清理 Worktree…" : "正在合并到主工作区…");
+            onCommand(cleanAfter ? "mergeClean" : "merge", (ok, payload) =>
             {
+                mutating = false;
+                if (ok && cleanAfter)
+                {
+                    onCleaned();
+                    if (window.IsLoaded) window.DialogResult = true;
+                    return;
+                }
                 if (!window.IsLoaded) return;
+                SetBusy(false);
+                object merged;
+                if (ok || (payload != null && payload.TryGetValue("merged", out merged) && Equals(merged, true)))
+                {
+                    mergedOnce = true;
+                    removeButton.Content = "清理已合并 Worktree";
+                }
                 if (!ok)
                 {
-                    SetBusy(false);
                     string err = payload != null && payload.ContainsKey("text") ? payload["text"] as string : "合并失败。";
                     summaryText.Text = err;
                     summaryText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorBrush");
                     return;
                 }
-                mergedOnce = true;
-                removeButton.Content = "清理已合并 Worktree";
-                if (cleanAfter)
-                {
-                    SetBusy(true, "合并成功，正在清理临时 Worktree…");
-                    onCommand("remove", (rmOk, rmPayload) =>
-                    {
-                        if (!window.IsLoaded) return;
-                        SetBusy(false);
-                        if (rmOk)
-                        {
-                            onCleaned();
-                            window.DialogResult = true;
-                        }
-                        else
-                        {
-                            string rmErr = rmPayload != null && rmPayload.ContainsKey("text") ? rmPayload["text"] as string : "合并成功但清理失败。";
-                            summaryText.Text = rmErr;
-                            summaryText.SetResourceReference(TextBlock.ForegroundProperty, "AttentionBrush");
-                        }
-                    });
-                    return;
-                }
-                SetBusy(false);
                 string msg = payload != null && payload.ContainsKey("text") ? payload["text"] as string : "合并成功。";
                 summaryText.Text = msg + "（可点击左下角「清理已合并 Worktree」移除临时分支）";
                 summaryText.SetResourceReference(TextBlock.ForegroundProperty, "CompleteBrush");
@@ -280,14 +275,16 @@ namespace CollaborationChatPreview
                 ? "变更已合并至主工作区，现在将移除临时 Worktree 目录与分支并切回主工作区。"
                 : "这会删除隔离的 Worktree 目录和临时分支，未合并的修改将丢失。主工作区不受影响。";
             if (!SurfaceDialog.Confirm(window, title, body, null, "确认清理", "取消")) return;
+            mutating = true;
             SetBusy(true, "正在清理 Worktree…");
-            onCommand("remove", (ok, payload) =>
+            onCommand(mergedOnce ? "cleanupMerged" : "remove", (ok, payload) =>
             {
+                mutating = false;
+                if (ok) onCleaned();
                 if (!window.IsLoaded) return;
                 SetBusy(false);
                 if (ok)
                 {
-                    onCleaned();
                     window.DialogResult = true;
                 }
                 else

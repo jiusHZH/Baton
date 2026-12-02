@@ -201,10 +201,12 @@ namespace CollaborationChatPreview
         private void OpenWorkspace(Conversation saved)
         {
             if (liveTurns.Count != 0 || pendingFollowups.Count != 0) { SetStatus("请求正在进行，可先在聊天框里停止。"); return; }
+            if (worktreeMutations.Count != 0) { SetStatus("请等待 Git Worktree 操作结束。"); return; }
             if (connectionRun != null) { SetStatus("连接检测正在进行，请稍等。"); return; }
             if (pendingAgentSettings.Count != 0) { SetStatus("正在读取或更改 Agent 设置，请稍等。"); return; }
             if (workspace != null && bridge.IsRunning) BridgeNotify(new { type = "closeWorkspace", workspace = workspace.Id });
             focusedPane = null;
+            recoveryInputs.Clear();
             stageHost.Children.Clear();
             views.Clear();
             workspace = saved ?? new Conversation
@@ -250,7 +252,7 @@ namespace CollaborationChatPreview
             if (MainPane.Agent != AgentKind.None) ScheduleAutoConnect();
         }
 
-        private void UpdatePanes()
+        private void UpdatePanes(bool syncAgents = true)
         {
             visiblePanes = workspace.Panes.Where(pane => !pane.IsClosed).ToList();
             if (focusedPane != null && !visiblePanes.Contains(focusedPane)) focusedPane = null;
@@ -269,7 +271,7 @@ namespace CollaborationChatPreview
             addButton.Visibility = mainSelected ? Visibility.Visible : Visibility.Collapsed;
             addButton.IsEnabled = mainSelected && visiblePanes.Count < PaneLimit && connectionRun == null;
             addButton.ToolTip = visiblePanes.Count >= PaneLimit
-                ? string.Format("当前工作区最多打开 {0} 个并发窗格", PaneLimit)
+                ? string.Format("当前工作区最多打开 {0} 个窗格。合并或清理 Worktree 后，仍需关闭一个窗格以腾出位置。", PaneLimit)
                 : "添加新的辅助窗格（支持同种 Harness 并发多开）";
             layoutModeButton.Visibility = mainSelected ? Visibility.Visible : Visibility.Collapsed;
             UpdateLayoutModeButton();
@@ -279,7 +281,7 @@ namespace CollaborationChatPreview
                 if (pane.Agent != AgentKind.None) UpdateActivity(pane.Id);
             RefreshAllRuntimeCaptions();
             RenderLayout();
-            SyncVisibleAgents();
+            if (syncAgents) SyncVisibleAgents();
             UpdateConnectButton();
             UpdateSshButton();
             UpdateProjectButton();
@@ -492,6 +494,7 @@ namespace CollaborationChatPreview
         private void ClosePane(ChatPane pane)
         {
             if (pane.IsMain) return;
+            if (worktreeMutations.Contains(pane.Id)) { SetStatus("请等待此窗格的 Git Worktree 操作结束。"); return; }
             if (connectionRun != null) { SetStatus("连接检测正在进行，请稍等。"); return; }
             if (pendingAgentSettings.ContainsKey(pane.Id)) { SetStatus("正在更改这个窗格的设置，请稍等。"); return; }
             if (pane.HasWorktree && !SurfaceDialog.Confirm(this, "关闭带 Worktree 的窗格？",
@@ -499,6 +502,7 @@ namespace CollaborationChatPreview
                 pane.WorktreePath, "仍要关闭", "取消")) return;
             if (liveTurns.ContainsKey(pane.Id) || pendingFollowups.Contains(pane.Id)) StopLive(FindPaneById(pane.Id));
             pane.IsClosed = true;
+            recoveryInputs.Remove(pane.Id);
             if (focusedPane == pane) focusedPane = null;
             RecordRosterChange(pane, false);
             UpdatePanes();

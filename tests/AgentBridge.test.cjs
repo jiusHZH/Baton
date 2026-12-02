@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -28,7 +28,7 @@ const {
     discoverSshConfigHosts,
     parseReviewDecision,
     normalizeApprovalMode,
-    cleanupExpiredOutputs,
+    spillAsyncJobOutput,
     TOOL_LIST,
     TURN_IDLE_TIMEOUT,
     TURN_MAX_TIMEOUT,
@@ -103,6 +103,19 @@ function wire(protocol, agent, main) {
             const input = msg.params.input.at(-1).text;
             respond({ turn: { id: 'turn' } });
             if (input === 'cancel') return;
+            if (input === 'malformed') {
+                output({ method: 'item/started', params: { threadId: 'thread', turnId: 'turn', item: { type: 'fileChange', changes: [null] } } });
+                return;
+            }
+            if (input === 'large') {
+                const full = '甲😀'.repeat(34000);
+                for (let i = 0; i < full.length; i += 3000) {
+                    output({ method: 'item/agentMessage/delta', params: { threadId: 'thread', turnId: 'turn', itemId: 'large', delta: full.slice(i, i + 3000) } });
+                }
+                output({ method: 'item/completed', params: { threadId: 'thread', turnId: 'turn', item: { type: 'agentMessage', id: 'large', phase: 'final_answer', text: full } } });
+                output({ method: 'turn/completed', params: { threadId: 'thread', turn: { id: 'turn', status: 'completed' } } });
+                return;
+            }
             output({ method: 'item/reasoning/textDelta', params: { threadId: 'thread', delta: 'PRIVATE' } });
             output({ method: 'item/started', params: { threadId: 'thread', turnId: 'turn', item: { type: 'commandExecution', command: 'git status' } } });
             output({ method: 'thread/tokenUsage/updated', params: { threadId: 'thread', tokenUsage: { inputTokens: 4200, cachedInputTokens: 1200, outputTokens: 800, reasoningOutputTokens: 300 } } });
@@ -789,7 +802,7 @@ if (process.argv[2] === 'wire') {
         coordinator.close();
     });
 
-    test('async wake 100k/50k/8k budget spills overflow to disk with intact full text and 7-day cleanup', async () => {
+    test('async wake reserves room for metadata and keeps full UTF-8 output on disk', async () => {
         assert.equal(WAKE_TOTAL_CHAR_BUDGET, 100000);
         assert.equal(WAKE_SINGLE_CHAR_LIMIT, 50000);
         assert.equal(WAKE_MIN_CHAR_LIMIT, 8000);
@@ -798,20 +811,9 @@ if (process.argv[2] === 'wire') {
         const prevDir = process.env.BATON_OUTPUTS_DIR;
         process.env.BATON_OUTPUTS_DIR = outDir;
         try {
-            // Prepare 8-day-old and 1-day-old files to verify 7-day retention cleanup
-            const staleFile = path.join(outDir, 'job-old.md');
-            const freshFile = path.join(outDir, 'job-fresh.md');
-            fs.writeFileSync(staleFile, 'old', 'utf8');
-            fs.writeFileSync(freshFile, 'fresh', 'utf8');
-            const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
-            fs.utimesSync(staleFile, eightDaysAgo, eightDaysAgo);
-            assert.equal(cleanupExpiredOutputs(outDir), 1);
-            assert.equal(fs.existsSync(staleFile), false);
-            assert.equal(fs.existsSync(freshFile), true);
-
             const mainPrompts = [];
             let resolvePeer;
-            const hugeBody = 'START_MARKER\n' + 'A'.repeat(61970) + '\nEND_MARKER_TAIL';
+            const hugeBody = 'START_MARKER\n' + '🙂'.repeat(31000) + '\nEND_MARKER_TAIL';
             const ws = {
                 id: '78000000000000000000000000000000',
                 main: 'antigravity',
@@ -832,7 +834,7 @@ if (process.argv[2] === 'wire') {
                         if (mainPrompts.length === 1) {
                             await coordinator.tool(ws.id, 'antigravity', 'dispatch_agent', {
                                 agent: 'Codex',
-                                message: '输出超大报告'
+                                message: 'A'.repeat(218) + '🙂后续任务摘要'
                             });
                             return '已派发';
                         }
@@ -850,6 +852,8 @@ if (process.argv[2] === 'wire') {
 
             assert.equal(mainPrompts.length, 2);
             const wakeText = mainPrompts[1];
+            assert.doesNotMatch(wakeText, /[\uD800-\uDFFF]/u);
+            assert.ok(wakeText.match(/### [\s\S]+/)[0].length < 50100, 'metadata counts towards the individual wake budget');
             const m = wakeText.match(/\[输出超长已截断：完整原文共 (\d+) 字符，已自动保存至 ([^，\]]+)，按需读取\]/);
             assert.ok(m, 'wake prompt must include spill pointer');
             assert.equal(Number(m[1]), hugeBody.length);
@@ -865,6 +869,271 @@ if (process.argv[2] === 'wire') {
             if (prevDir === undefined) delete process.env.BATON_OUTPUTS_DIR; else process.env.BATON_OUTPUTS_DIR = prevDir;
             fs.rmSync(outDir, { recursive: true, force: true });
         }
+    });
+
+    function wakeFixture(t, options = {}) {
+        const workspace = {
+            id: '79000000000000000000000000000000',
+            directory: os.tmpdir(),
+            main: 'main',
+            ssh: options.ssh,
+            panes: [
+                { id: 'main', agent: 'Antigravity', useSsh: Boolean(options.ssh) },
+                ...['a', 'b', 'c', 'd', 'e'].map(id => ({ id, agent: 'Codex', name: id }))
+            ]
+        };
+        if (options.git) {
+            workspace.panes[1].worktreePath = os.tmpdir();
+            workspace.panes[1].worktreeBranch = 'fixture';
+        }
+        const events = [];
+        const prompts = [];
+        const peers = new Map();
+        const batches = new Map();
+        const main = {};
+        const coordinator = new Coordinator(event => events.push(event), 'fixture', pane => ({
+            async connect() {
+                if (pane.id === 'main') await main.connect?.();
+                this.sessionId = 'ses-' + pane.id;
+            },
+            async checkConnection() { await main.probe?.(); return 'connected'; },
+            async applySettings() { await main.settings?.(); return []; },
+            async prompt(text, origin) {
+                if (pane.id === 'main') {
+                    prompts.push({ text, wake: origin?.systemWake });
+                    for (const [id, wakeOn] of batches.get(text) || []) {
+                        await coordinator.tool(workspace.id, 'main', 'dispatch_agent', {
+                            agent: id, message: 'review ' + id, wake_on: wakeOn
+                        });
+                    }
+                    await main.prompt?.(text);
+                    return 'received';
+                }
+                return new Promise((resolve, reject) => peers.set(pane.id, { resolve, reject }));
+            },
+            stop() { peers.get(pane.id)?.reject(new Error('已停止。')); },
+            close() {}
+        }), options);
+        t.after(() => coordinator.close());
+
+        return {
+            workspace, coordinator, events, main, peers,
+            send(text, jobs) {
+                if (jobs) batches.set(text, jobs);
+                return coordinator.fromUser({ workspace, id: text, pane: 'main', text });
+            },
+            wakes: () => prompts.filter(prompt => prompt.wake).map(prompt => prompt.text),
+            stop: pane => coordinator.stop({ workspace: workspace.id, pane })
+        };
+    }
+
+    async function waitForWake(predicate) {
+        for (let attempt = 0; attempt < 180 && !predicate(); attempt++) {
+            await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.ok(predicate(), 'expected wake condition did not arrive');
+    }
+
+    for (const pausedOperation of ['git', 'spill']) {
+        test(`async wake retains pending results when a user turn preempts ${pausedOperation}`, async t => {
+            let releasePreparation;
+            const barrier = new Promise(resolve => { releasePreparation = resolve; });
+            let preparing = false;
+            const pause = async () => { preparing = true; await barrier; };
+            const fixture = wakeFixture(t, {
+                git: pausedOperation === 'git',
+                worktreeStatus: async () => { await pause(); return { fileCount: 1 }; },
+                spillOutput: async () => {
+                    await pause();
+                    return { kind: 'readable', path: path.join(os.tmpdir(), 'fixture.md') };
+                }
+            });
+            await fixture.send('dispatch', [['a', 'all']]);
+            await waitForWake(() => fixture.peers.has('a'));
+            fixture.peers.get('a').resolve(pausedOperation === 'spill' ? 'X'.repeat(61000) : 'review finished');
+            await waitForWake(() => preparing);
+            let releaseMain;
+            fixture.main.prompt = text => text === 'user first' && new Promise(resolve => { releaseMain = resolve; });
+            const userTurn = fixture.send('user first');
+            await waitForWake(() => releaseMain);
+            releasePreparation();
+            await new Promise(resolve => setTimeout(resolve, 60));
+            assert.deepEqual(fixture.wakes(), []);
+            assert.equal(fixture.coordinator.listAsyncJobs(fixture.coordinator.rooms.get(fixture.workspace.id))[0]?.status, 'completed');
+            releaseMain();
+            await userTurn;
+            await waitForWake(() => fixture.wakes().length === 1);
+            await new Promise(resolve => setTimeout(resolve, 60));
+            assert.equal(fixture.wakes().length, 1);
+            assert.match(fixture.wakes()[0], pausedOperation === 'spill' ? /fixture\.md/ : /review finished/);
+        });
+    }
+
+    test('async wake reports unavailable Worktree metadata and still delivers the completed result', async t => {
+        const fixture = wakeFixture(t, {
+            git: true,
+            worktreeStatus: async () => { throw new Error('Worktree was removed after completion'); }
+        });
+        await fixture.send('dispatch', [['a', 'all']]);
+        await waitForWake(() => fixture.peers.has('a'));
+        fixture.peers.get('a').resolve('completed report');
+        await waitForWake(() => fixture.wakes().length === 1);
+        assert.match(fixture.wakes()[0], /completed report/);
+        assert.match(fixture.wakes()[0], /Worktree 状态未能读取/);
+        assert.ok(fixture.events.some(event => event.type === 'wakeError' && /Worktree was removed/.test(event.text)));
+    });
+
+    test('async wake keeps unfinished all batches separate from any and failure wakes', async t => {
+        const fixture = wakeFixture(t);
+        await fixture.send('batch A', [['a', 'all'], ['b', 'all']]);
+        await fixture.send('batch B', [['c', 'any']]);
+        await waitForWake(() => fixture.peers.size === 3);
+        fixture.peers.get('a').resolve('RESULT_A');
+        fixture.peers.get('c').resolve('RESULT_C');
+        await waitForWake(() => fixture.wakes().length === 1);
+        assert.match(fixture.wakes()[0], /RESULT_C/);
+        assert.doesNotMatch(fixture.wakes()[0], /RESULT_A/);
+
+        await fixture.send('batch D', [['d', 'all'], ['e', 'all']]);
+        await waitForWake(() => fixture.peers.size === 5);
+        fixture.peers.get('d').reject(new Error('FAILURE_D'));
+        await waitForWake(() => fixture.wakes().length === 2);
+        assert.match(fixture.wakes()[1], /FAILURE_D/);
+        assert.doesNotMatch(fixture.wakes()[1], /RESULT_A/);
+
+        fixture.peers.get('b').resolve('RESULT_B');
+        await waitForWake(() => fixture.wakes().length === 3);
+        assert.match(fixture.wakes()[2], /RESULT_A/);
+        assert.match(fixture.wakes()[2], /RESULT_B/);
+        assert.doesNotMatch(fixture.wakes()[2], /RESULT_C|FAILURE_D/);
+        fixture.peers.get('e').resolve('RESULT_E');
+        await waitForWake(() => fixture.wakes().length === 4);
+    });
+
+    test('async wake reports single cancellation and a completely cancelled batch', async t => {
+        const fixture = wakeFixture(t);
+        await fixture.send('cancel one', [['a', 'any']]);
+        await waitForWake(() => fixture.peers.has('a'));
+        fixture.stop('a');
+        await waitForWake(() => fixture.wakes().length === 1);
+        assert.match(fixture.wakes()[0], /### a \(.*\) · 已取消/);
+
+        await fixture.send('cancel both', [['b', 'all'], ['c', 'all']]);
+        await waitForWake(() => fixture.peers.size === 3);
+        fixture.stop('b');
+        const workspace = fixture.coordinator.rooms.get(fixture.workspace.id);
+        await waitForWake(() => [...workspace.asyncJobs.values()].some(job => job.targetPaneId === 'b' && job.status === 'cancelled'));
+        assert.deepEqual(fixture.coordinator.readyWakeJobs(workspace), []);
+        fixture.stop('c');
+        await waitForWake(() => fixture.wakes().length === 2);
+        assert.match(fixture.wakes()[1], /### b \(.*\) · 已取消/);
+        assert.match(fixture.wakes()[1], /### c \(.*\) · 已取消/);
+    });
+
+    for (const operation of ['probe', 'settings']) {
+        test(`async wake resumes after main ${operation} finishes`, async t => {
+            const fixture = wakeFixture(t);
+            await fixture.send('dispatch', [['a', 'all']]);
+            await waitForWake(() => fixture.peers.has('a'));
+            let release;
+            fixture.main[operation] = () => new Promise(resolve => { release = resolve; });
+            const probePacket = { workspace: fixture.workspace, id: operation, pane: 'main', panes: ['main'] };
+            const busy = operation === 'probe' ? fixture.coordinator.probe(probePacket) : fixture.coordinator.agentSettings(probePacket);
+            await waitForWake(() => release);
+            fixture.peers.get('a').resolve('wake after ' + operation);
+            await new Promise(resolve => setTimeout(resolve, 70));
+            assert.deepEqual(fixture.wakes(), []);
+            release();
+            await busy;
+            await waitForWake(() => fixture.wakes().length === 1);
+            assert.match(fixture.wakes()[0], /wake after/);
+        });
+    }
+
+    test('async wake reports connection errors and delivers retained results after reconnect', async t => {
+        const fixture = wakeFixture(t);
+        await fixture.send('dispatch', [['a', 'all']]);
+        await waitForWake(() => fixture.peers.has('a'));
+        fixture.main.connect = () => { throw new Error('wake connection failed'); };
+        fixture.peers.get('a').resolve('retained result');
+        await waitForWake(() => fixture.events.some(event => event.type === 'wakeError' && /wake connection failed/.test(event.text)));
+        await new Promise(resolve => setTimeout(resolve, 80));
+        assert.equal(fixture.events.filter(event => event.type === 'wakeError').length, 1);
+        assert.equal(fixture.coordinator.listAsyncJobs(fixture.coordinator.rooms.get(fixture.workspace.id))[0]?.status, 'completed');
+        fixture.main.connect = undefined;
+        await fixture.coordinator.probe({ workspace: fixture.workspace, id: 'retry', panes: ['main'] });
+        await waitForWake(() => fixture.wakes().length === 1);
+        assert.match(fixture.wakes()[0], /retained result/);
+    });
+
+    test('atomic local output reports replacement failure and leaves no temporary file', async t => {
+        const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-atomic-failure-'));
+        t.after(() => fs.rmSync(outputDir, { recursive: true, force: true }));
+        const target = path.join(outputDir, 'job-md.md');
+        fs.mkdirSync(target);
+        const result = await spillAsyncJobOutput({ id: 'job-md', resultText: 'text' }, {}, null, { BATON_OUTPUTS_DIR: outputDir });
+        assert.equal(result.kind, 'failed');
+        assert.equal(result.path, undefined);
+        assert.ok(fs.statSync(target).isDirectory());
+        assert.deepEqual(fs.readdirSync(outputDir), ['job-md.md']);
+    });
+
+    test('failed remote spill reports a host-only backup to the SSH main agent', async t => {
+        const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-host-backup-'));
+        t.after(() => fs.rmSync(outputDir, { recursive: true, force: true }));
+        const fixture = wakeFixture(t, {
+            ssh: { host: 'fixture', directory: '/tmp' },
+            spillOutput: (job, pane, ssh, env, config) => spillAsyncJobOutput(job, pane, ssh, {
+                ...env, BATON_OUTPUTS_DIR: outputDir, COLLAB_SSH: process.execPath
+            }, {
+                ...config, runCommand: async () => ({ code: 1, stdout: '', stderr: 'disk full' })
+            })
+        });
+        const raw = 'A'.repeat(60000) + 'REMOTE_BACKUP_COMPLETE';
+        await fixture.send('dispatch', [['a', 'all']]);
+        await waitForWake(() => fixture.peers.has('a'));
+        fixture.peers.get('a').resolve(raw);
+        await waitForWake(() => fixture.wakes().length === 1);
+        assert.match(fixture.wakes()[0], /仅宿主机本地可读备份路径/);
+        assert.match(fixture.wakes()[0], /SSH\/WSL 主控无法直接读取/);
+        assert.doesNotMatch(fixture.wakes()[0], /按需读取|REMOTE_BACKUP_COMPLETE/);
+        const [file] = fs.readdirSync(outputDir);
+        assert.ok(fs.readFileSync(path.join(outputDir, file), 'utf8').endsWith(raw));
+    });
+
+    test('remote overflow spills obey three concurrent SSH writes and one aggregate deadline', async t => {
+        const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-batch-deadline-'));
+        t.after(() => fs.rmSync(outputDir, { recursive: true, force: true }));
+        let active = 0;
+        let maxActive = 0;
+        let aborted = 0;
+        let attempts = 0;
+        const fixture = wakeFixture(t, {
+            ssh: { host: 'fixture', directory: '/tmp' },
+            wakeSpillTimeoutMs: 100,
+            spillOutput: (job, pane, ssh, env, config) => spillAsyncJobOutput(job, pane, ssh, {
+                ...env, BATON_OUTPUTS_DIR: outputDir, COLLAB_SSH: process.execPath
+            }, {
+                ...config,
+                runCommand: (_command, _args, { signal }) => new Promise((resolve, reject) => {
+                    attempts++;
+                    maxActive = Math.max(maxActive, ++active);
+                    signal?.addEventListener('abort', () => { active--; aborted++; reject(signal.reason); }, { once: true });
+                })
+            })
+        });
+        await fixture.send('dispatch', ['a', 'b', 'c', 'd', 'e'].map(id => [id, 'all']));
+        await waitForWake(() => fixture.peers.size === 5);
+        const start = Date.now();
+        for (const [id, peer] of fixture.peers) peer.resolve(id.repeat(60000));
+        await waitForWake(() => fixture.wakes().length === 1);
+        assert.ok(Date.now() - start < 550, 'waiting for SSH spills used more than one total deadline');
+        assert.equal(maxActive, 3);
+        assert.equal(attempts, 3);
+        assert.equal(aborted, 3);
+        assert.equal(fs.readdirSync(outputDir).length, 5);
+        assert.equal(fixture.wakes()[0].match(/仅宿主机本地可读备份路径/g)?.length, 5);
+        assert.ok(fixture.wakes()[0].length <= 100000);
     });
 
     test('peer limits (default 5 / max 8 / hard 9), Worktree parking frees slots, seamless resume, and hard-limit notice', async () => {
@@ -985,6 +1254,238 @@ if (process.argv[2] === 'wire') {
         }
     });
 
+    test('parked state survives stale sync and a failed resume keeps the free slot', async () => {
+        const events = [];
+        const attempts = [];
+        const ws = {
+            id: '8d000000000000000000000000000000', main: 'main', directory: os.tmpdir(),
+            orchestrator: { maxAutoPeers: 1 },
+            panes: [
+                { id: 'main', agent: 'Antigravity', isMain: true },
+                { id: 'peer', agent: 'Codex', name: 'Peer', worktreePath: os.tmpdir(), worktreeBranch: 'baton/test' }
+            ],
+            sessionIds: { peer: 'old-session' }
+        };
+        const coordinator = new Coordinator(event => events.push(event), 'fixture', pane => ({
+            async connect(oldId) {
+                attempts.push(oldId);
+                if (pane.id === 'peer' && oldId) throw new Error('Original session expired');
+                this.sessionId = 'new-session';
+            },
+            async prompt() { return 'ok'; },
+            async checkConnection() { return 'ok'; },
+            close() {}
+        }));
+        try {
+            const room = coordinator.room(ws);
+            room.turns.set('main', { id: 'park-it' });
+            await coordinator.tool(ws.id, 'main', 'close_agent', { agent: 'Peer' });
+            coordinator.sync(ws);
+            assert.equal(coordinator.pane(room, 'peer').worktreeParked, true);
+            await coordinator.probe({ workspace: ws, panes: ['peer'] });
+            await coordinator.refreshTelemetry({ workspace: ws, pane: 'peer' });
+            await coordinator.agentSettings({ workspace: ws, pane: 'peer' });
+            assert.deepEqual(attempts, []);
+            await assert.rejects(coordinator.tool(ws.id, 'main', 'ask_agent', { agent: 'Peer', message: 'resume' }), /expired/);
+            const failure = events.find(e => e.type === 'finish' && e.pane === 'peer');
+            assert.equal(failure.recoveryRequired, true);
+            assert.equal(failure.canRestart, true);
+            assert.equal(room.sessionIds.peer, 'old-session');
+            assert.equal(coordinator.slotStats(room, room.orchestrator).remainingAutoSpawnSlots, 1);
+            assert.deepEqual(attempts, ['old-session']);
+            assert.equal(events.some(e => e.type === 'paneParkState' && !e.parked), false);
+        } finally {
+            coordinator.close();
+        }
+    });
+
+    test('user-confirmed parked replacement persists the new session before releasing the slot', async () => {
+        const workspace = {
+            ...room, confirmBinding: true,
+            panes: [...room.panes, { id: 'parked', agent: 'Codex', worktreePath: os.tmpdir(),
+                worktreeBranch: 'baton/parked', worktreeParked: true }],
+            sessionIds: { parked: 'old' }
+        };
+        const events = [];
+        const opened = [];
+        const prompts = [];
+        let coordinator;
+        coordinator = new Coordinator(packet => {
+            events.push(packet);
+            if (packet.type === 'session' && packet.pane === 'parked') {
+                const state = coordinator.rooms.get(workspace.id);
+                assert.equal(state.sessionIds.parked, 'old');
+                assert.equal(coordinator.pane(state, 'parked').worktreeParked, true);
+                assert.equal(packet.replacesSessionId, 'old');
+                coordinator.bindingAck({ ...packet, ok: true });
+            }
+        }, null, (pane, state) => ({
+            async connect(old) {
+                opened.push({ old, directory: resolvePaneDirectory(pane, state) });
+                if (old) throw new Error('Original session unavailable');
+                this.sessionId = 'new';
+            },
+            async prompt(text) { prompts.push(text); return 'answer'; },
+            close() {}
+        }));
+        try {
+            await coordinator.fromUser({ workspace, pane: 'parked', id: 'old-attempt', text: 'request' });
+            assert.ok(events.some(event => event.run === 'old-attempt' && event.recoveryRequired && event.canRestart));
+            await coordinator.fromUser({
+                workspace: { ...workspace, contextHandoffs: { parked: 'previous context' } },
+                pane: 'parked', id: 'confirmed-replacement', text: 'request', restartParked: true
+            });
+            assert.deepEqual(opened, [{ old: 'old', directory: os.tmpdir() }, { old: undefined, directory: os.tmpdir() }]);
+            assert.deepEqual(prompts, ['previous context\n\n[用户最新指令]\nrequest']);
+            assert.ok(events.some(event => event.type === 'paneParkState' && event.parked === false));
+            assert.equal(coordinator.rooms.get(workspace.id).sessionIds.parked, 'new');
+        } finally { coordinator.close(); }
+    });
+
+    test('parked SSH binding mismatch prevents both resume and direct restart', async () => {
+        const events = [];
+        const ws = {
+            id: '8e000000000000000000000000000000', main: 'main', directory: os.tmpdir(),
+            ssh: { host: 'different-host', port: 22, directory: '/project' },
+            panes: [
+                { id: 'main', agent: 'Antigravity', isMain: true },
+                { id: 'peer', agent: 'Codex', useSsh: true, worktreePath: '/old-worktree', worktreeParked: true }
+            ],
+            sessionIds: { peer: 'original' },
+            sessionBindings: { peer: { host: 'original-host', port: 22, directory: '/old-worktree' } }
+        };
+        let connections = 0;
+        const coordinator = new Coordinator(event => events.push(event), 'fixture', () => {
+            connections++;
+            return { async connect() { this.sessionId = 'original'; }, async prompt() { return 'unexpected'; }, close() {} };
+        });
+        try {
+            await coordinator.fromUser({ workspace: ws, id: 'resume-original', pane: 'peer', text: 'resume' });
+            await coordinator.fromUser({ workspace: ws, id: 'restart-original', pane: 'peer', text: 'resume', restartParked: true });
+            const failures = events.filter(e => e.type === 'finish' && e.pane === 'peer');
+            assert.equal(failures.length, 2);
+            for (const failure of failures) {
+                assert.equal(failure.recoveryRequired, true);
+                assert.equal(failure.canRestart, false);
+                assert.match(failure.text, /SSH/);
+            }
+            assert.equal(connections, 0);
+        } finally {
+            coordinator.close();
+        }
+    });
+
+    test('parallel spawn calls reserve the last active slot before emitting the request', async () => {
+        const events = [];
+        const ws = {
+            id: '8f000000000000000000000000000000', main: 'main', directory: os.tmpdir(),
+            orchestrator: { maxAutoPeers: 1 },
+            panes: [{ id: 'main', agent: 'Antigravity', isMain: true }]
+        };
+        const coordinator = new Coordinator(event => events.push(event), 'fixture');
+        try {
+            const room = coordinator.room(ws);
+            room.turns.set('main', { id: 'spawn-two' });
+            const first = coordinator.tool(ws.id, 'main', 'spawn_agent', { agent: 'Codex' });
+            const second = coordinator.tool(ws.id, 'main', 'spawn_agent', { agent: 'Codex' });
+            const requests = events.filter(e => e.type === 'spawnRequest');
+            for (const request of requests)
+                coordinator.spawnResult({ id: request.id, ok: true, pane: { id: request.id, agent: 'Codex' } });
+            const results = await Promise.allSettled([first, second]);
+            assert.equal(requests.length, 1);
+            assert.equal(results[0].status, 'fulfilled');
+            assert.match(results[1].reason?.message || '', /活跃辅助窗格数量已达上限/);
+        } finally {
+            coordinator.close();
+        }
+    });
+
+    test('Worktree merge and cleanup exclude runs and preserve metadata after Git failure', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-wt-lock-'));
+        const repo = path.join(dir, 'repo');
+        const git = (...args) => execFileSync('git', ['-C', repo, ...args], { stdio: 'pipe' });
+        fs.mkdirSync(repo);
+        let release;
+        const blocked = new Promise(resolve => { release = resolve; });
+        const events = [];
+        const coordinator = new Coordinator(event => events.push(event), 'fixture', () => ({
+            async connect() { this.sessionId = 'bound'; },
+            async prompt() { return blocked; },
+            close() {}
+        }));
+        try {
+            git('init');
+            git('config', 'user.email', 'test@example.test');
+            git('config', 'user.name', 'Baton Tests');
+            git('commit', '--allow-empty', '-m', 'initial');
+            const worktree = await worktreeCreate(repo, 'peer', 'Codex');
+            const ws = {
+                id: '9a000000000000000000000000000000', main: 'main', directory: repo,
+                panes: [
+                    { id: 'main', agent: 'Antigravity', isMain: true },
+                    { id: 'peer', agent: 'Codex', worktreePath: worktree.worktreePath,
+                        worktreeBranch: worktree.branch, worktreeBaseDir: repo }
+                ],
+                sessionIds: { peer: 'bound' }
+            };
+            const packet = { workspace: ws.id, pane: 'peer', action: 'mergeClean', baseDir: repo,
+                worktreePath: worktree.worktreePath, branch: worktree.branch };
+            const active = coordinator.fromUser({ workspace: ws, id: 'first', pane: 'peer', text: 'hold' });
+            await coordinator.worktree({ ...packet, id: 'busy' });
+            assert.equal(events.find(e => e.run === 'busy').ok, false);
+            release('done');
+            await active;
+            const lockPath = path.join(repo, '.git', 'refs', 'heads', worktree.branch + '.lock');
+            fs.writeFileSync(lockPath, '');
+            const room = coordinator.rooms.get(ws.id);
+            room.turns.set('main', { id: 'delegating', replies: 0 });
+            const cleanup = coordinator.worktree({ ...packet, id: 'git-fail' });
+            try {
+                for (const tool of ['ask_agent', 'dispatch_agent']) {
+                    await assert.rejects(coordinator.tool(ws.id, 'main', tool, { agent: 'peer', message: 'blocked' }), /正在处理 Git Worktree/);
+                }
+                assert.equal(room.asyncJobs.size, 0);
+                assert.equal(room.turns.get('main').replies, 0);
+            } finally { room.turns.delete('main'); }
+            await coordinator.fromUser({ workspace: ws, id: 'during-merge', pane: 'peer', text: 'blocked' });
+            assert.equal(events.some(e => e.run === 'during-merge' && e.type === 'start'), false);
+            await cleanup;
+            assert.equal(events.find(e => e.run === 'git-fail').ok, false);
+            assert.equal(room.sessionIds.peer, 'bound');
+            assert.equal(coordinator.pane(room, 'peer').worktreePath, worktree.worktreePath);
+        } finally {
+            release('done');
+            coordinator.close();
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    test('Worktree review includes committed changes and refuses cleanup after new writes', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-wt-diff-'));
+        const repo = path.join(dir, 'repo');
+        const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { stdio: 'pipe' });
+        fs.mkdirSync(repo);
+        try {
+            git(repo, 'init');
+            git(repo, 'config', 'user.email', 'test@example.test');
+            git(repo, 'config', 'user.name', 'Baton Tests');
+            git(repo, 'commit', '--allow-empty', '-m', 'initial');
+            const worktree = await worktreeCreate(repo, 'peer', 'Codex');
+            fs.writeFileSync(path.join(worktree.worktreePath, 'committed.txt'), 'committed change\n');
+            git(worktree.worktreePath, 'add', 'committed.txt');
+            git(worktree.worktreePath, 'commit', '-m', 'peer commit');
+            let status = await worktreeStatus(worktree.worktreePath);
+            assert.equal(status.fileCount, 1);
+            assert.match(status.diff, /\+committed change/);
+            const merged = await worktreeMerge(repo, worktree.worktreePath, worktree.branch);
+            fs.writeFileSync(path.join(worktree.worktreePath, 'later.txt'), 'new work');
+            await assert.rejects(worktreeRemove(repo, worktree.worktreePath, worktree.branch, null, process.env, merged.snapshot), /改动/);
+            assert.equal(fs.readFileSync(path.join(worktree.worktreePath, 'later.txt'), 'utf8'), 'new work');
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
     test('turn timeout renews on text, tool calls, command output deltas, and pauses safely during approval waits', async () => {
         assert.equal(TURN_IDLE_TIMEOUT, 30 * 60 * 1000);
         assert.equal(TURN_MAX_TIMEOUT, 0);
@@ -1020,7 +1521,7 @@ if (process.argv[2] === 'wire') {
             ['item/reasoning/textDelta', { threadId: 'thread-1', turnId: 'turn-1', delta: 'thinking...' }],
             ['item/started', { threadId: 'thread-1', turnId: 'turn-1', item: { type: 'commandExecution', command: 'npm test' } }],
             ['item/commandExecution/outputDelta', { thread_id: 'thread-1', delta: 'running 1/50...\n' }],
-            ['item/mcpToolCall/progress', { progress: 50 }],
+            ['item/mcpToolCall/progress', { threadId: 'thread-1', turnId: 'turn-1', progress: 50 }],
             ['item/completed', { threadId: 'thread-1', turnId: 'turn-1', item: { type: 'commandExecution', command: 'npm test' } }]
         ];
         for (const [m, p] of codexHeartbeats) {
@@ -1077,7 +1578,8 @@ if (process.argv[2] === 'wire') {
         for (let i = 0; i < 4; i++) {
             await new Promise(r => setTimeout(r, 40));
             if (i % 2 === 0) {
-                acpSession.event('session/update', { sessionId: 'acp-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc1', kind: 'execute', title: 'pytest', status: 'in_progress' } });
+                acpSession.event('session/update', { sessionId: 'acp-1', update: { sessionUpdate: i === 0 ? 'tool_call' : 'tool_call_update',
+                    toolCallId: 'tc1', kind: 'execute', title: 'pytest', status: 'in_progress' } });
             } else {
                 acpSession.event('terminal/output', { sessionId: 'acp-1', chunk: 'passed 10/20\n' });
             }
@@ -1089,5 +1591,166 @@ if (process.argv[2] === 'wire') {
         // 5. Complete silence still triggers idle timeout cleanly
         const idleSession = makeMockCodex(70);
         await assert.rejects(() => idleSession.prompt('silent task', null, null, {}), /连续 .* 无输出或活动/);
+    });
+
+    test('review decisions accept a single complete object or fence and reject surrounding text and non-booleans', () => {
+        assert.deepEqual(parseReviewDecision('  ```json\n{"allow":false,"reason":"ok"}\n```  '), { allow: false, reason: 'ok' });
+        assert.deepEqual(parseReviewDecision('```\n{"allow":true}\n```'), { allow: true, reason: '' });
+        for (const reply of ['说明：{"allow":true}', '{"allow":true} 后记', '{"allow":true}\n{"allow":false}',
+            '[{"allow":true}]', '{"allow":"true"}', '{"allow":1}', '```json\n{"allow":true}\n```\n```\n{"allow":false}\n```']) {
+            assert.equal(parseReviewDecision(reply), null, reply);
+        }
+    });
+
+    test('only work output attributed to the active turn renews the idle timer', async () => {
+        for (const protocol of ['codex', 'acp']) {
+            const session = new AgentSession(room.panes[0], room, () => true, null,
+                () => ({ protocol, command: 'mock', args: [], cwd: os.tmpdir() }));
+            session.sessionId = 'active';
+            let ticks = 0;
+            session.turn = { id: 'current', options: {}, tools: new Map(), items: new Map(), messages: [], text: '', timeline: [],
+                toolCount: 0, toolEpoch: 0, touch: () => { ticks++; } };
+            if (protocol === 'codex') {
+                session.event('thread/tokenUsage/updated', { threadId: 'active', tokenUsage: {} });
+                session.event('item/reasoning/textDelta', { threadId: 'other', turnId: 'current', delta: 'unrelated' });
+                session.event('item/reasoning/textDelta', { delta: 'no thread ID' });
+                session.event('item/reasoning/textDelta', { threadId: 'active', turnId: 'previous', delta: 'late' });
+                session.event('item/commandExecution/outputDelta', { threadId: 'active', itemId: 'unknown', delta: 'late tool output' });
+                session.event('item/reasoning/textDelta', { threadId: 'active', turnId: 'current', delta: '' });
+                await assert.rejects(session.serverRequest('other/request', { threadId: 'other' }), /不支持/);
+                assert.equal(ticks, 0);
+                session.event('item/reasoning/textDelta', { threadId: 'active', turnId: 'current', delta: 'thinking' });
+                session.event('item/started', { threadId: 'active', turnId: 'current', item: { id: 'command', type: 'commandExecution' } });
+                session.event('item/commandExecution/outputDelta', { threadId: 'active', itemId: 'command', delta: 'still running' });
+                assert.equal(ticks, 3);
+            } else {
+                session.event('session/update', { sessionId: 'active', update: { sessionUpdate: 'usage_update', used: 2 } });
+                session.event('session/update', { sessionId: 'other', update: { sessionUpdate: 'tool_call', toolCallId: 'work' } });
+                session.event('terminal/output', { chunk: 'no session ID' });
+                session.event('terminal/output', { sessionId: 'active', turnId: 'previous', chunk: 'late' });
+                assert.equal(ticks, 0);
+                session.event('session/update', { sessionId: 'active', update: { sessionUpdate: 'tool_call', toolCallId: 'work' } });
+                session.event('session/update', { sessionId: 'active', update: { sessionUpdate: 'tool_call_update', toolCallId: 'work', status: 'completed' } });
+                session.event('terminal/output', { sessionId: 'active', chunk: 'command output' });
+                assert.equal(ticks, 3);
+            }
+        }
+    });
+
+    test('malformed CLI notification fails only the originating connection', async () => {
+        const makeSession = () => new AgentSession(room.panes[0], room, () => true, null,
+            () => ({ protocol: 'codex', command: process.execPath, args: [__filename, 'wire', 'codex'], cwd: os.tmpdir() }));
+        const bad = makeSession();
+        const healthy = makeSession();
+        try {
+            await Promise.all([bad.connect(), healthy.connect()]);
+            await Promise.all([
+                assert.rejects(bad.prompt('malformed', null, null, {}), /协议错误/),
+                healthy.prompt('normal', null, null, {}).then(answer => assert.equal(answer, 'OK'))
+            ]);
+            assert.match(await healthy.checkConnection(), /已连接/);
+        } finally { bad.close(); healthy.close(); }
+    });
+
+    test('host validates malformed incoming packets, continues serving, and acknowledges shutdown', async () => {
+        const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-host-'));
+        const child = spawn(process.execPath, [path.join(__dirname, '../src/AgentBridge.cjs'), path.join(folder, 'endpoint.json')], { stdio: ['pipe', 'pipe', 'pipe'] });
+        const seen = [];
+        const lines = readline.createInterface({ input: child.stdout });
+        const exited = new Promise(resolve => child.once('close', resolve));
+        const timeout = setTimeout(() => child.kill(), 5000);
+        lines.on('line', line => {
+            const packet = JSON.parse(line);
+            seen.push(packet);
+            if (packet.type === 'ready') {
+                for (const data of ['null', '[]', '{"type":"connect","id":"bad","panes":[null],"workspace":[]}', '{"type":"listSshHosts","id":"good"}']) child.stdin.write(data + '\n');
+            }
+            if (packet.run === 'good') child.stdin.end('{"type":"shutdown"}\n');
+        });
+        try {
+            assert.equal(await exited, 0);
+            assert.equal(seen.filter(packet => packet.type === 'protocolError').length, 3);
+            assert.ok(seen.some(packet => packet.type === 'sshHostsResult' && packet.run === 'good'));
+            assert.ok(seen.some(packet => packet.type === 'shutdownComplete'));
+        } finally { clearTimeout(timeout); fs.rmSync(folder, { recursive: true, force: true }); }
+    });
+
+    test('host streams bounded ordered deltas without repeating completed text in finish', async () => {
+        const events = [];
+        const host = new Coordinator(packet => events.push(packet), null,
+            (pane, ws, handler) => new AgentSession(pane, ws, handler, null,
+                () => ({ protocol: 'codex', command: process.execPath, args: [__filename, 'wire', 'codex'], cwd: os.tmpdir() })));
+        try {
+            await host.fromUser({ workspace: room, pane: 'codex', id: 'long-stream', text: 'large' });
+            const stream = events.filter(packet => packet.type === 'reply' && packet.run === 'long-stream');
+            for (const channel of ['preview', 'final']) {
+                const packets = stream.filter(packet => packet.channel === channel);
+                assert.ok(packets.length > 1);
+                assert.deepEqual(packets.map(packet => packet.sequence), [...packets.keys()]);
+                assert.equal(packets.map(packet => packet.delta).join(''), '甲😀'.repeat(34000));
+                assert.ok(packets.every(packet => Buffer.byteLength(JSON.stringify(packet)) <= 100000));
+            }
+            const finish = events.find(packet => packet.type === 'finish' && packet.run === 'long-stream');
+            assert.equal(finish.ok, true);
+            assert.ok(Buffer.byteLength(JSON.stringify(finish)) < 1024);
+            assert.equal(finish.text, undefined);
+        } finally { host.close(); }
+    });
+
+    test('a pending room closes after its in-flight native probe settles', async () => {
+        let releaseProbe;
+        let closed = 0;
+        const coordinator = new Coordinator(() => {}, null, () => ({
+            async connect() { this.sessionId = 'session'; },
+            checkConnection() { return new Promise(resolve => { releaseProbe = resolve; }); },
+            close() { closed++; }
+        }));
+        const probing = coordinator.probe({ workspace: room, id: 'probe', panes: [room.main] });
+        try {
+            await waitForWake(() => releaseProbe);
+            coordinator.closeRoom(room.id);
+            assert.equal(coordinator.rooms.get(room.id).pendingClose, true);
+            assert.equal(closed, 0);
+            releaseProbe('connected');
+            await probing;
+            assert.equal(closed, 1);
+            assert.equal(coordinator.rooms.has(room.id), false);
+        } finally { coordinator.close(); }
+    });
+
+    test('a room closed while a peer is running retains the result for its next activation', async t => {
+        const fixture = wakeFixture(t);
+        await fixture.send('dispatch', [['a', 'all']]);
+        await waitForWake(() => fixture.peers.has('a'));
+        fixture.coordinator.closeRoom(fixture.workspace.id);
+        fixture.peers.get('a').resolve('result kept for reopening');
+        await waitForWake(() => !fixture.coordinator.rooms.has(fixture.workspace.id));
+        assert.deepEqual(fixture.wakes(), []);
+        fixture.coordinator.sync(fixture.workspace);
+        await waitForWake(() => fixture.wakes().length === 1);
+        assert.match(fixture.wakes()[0], /result kept for reopening/);
+    });
+
+    test('Codex first turn after preconnection includes policy edits made after thread start', async () => {
+        const ws = { ...room, orchestrator: { maxAutoPeers: 2, autoSpawnEnabled: true } };
+        const session = new AgentSession(ws.panes[0], ws, () => true, null,
+            () => ({ protocol: 'codex', command: 'mock', args: [], cwd: os.tmpdir() }));
+        let input;
+        session.peer = {
+            notify() {},
+            async call(method, params) {
+                if (method === 'thread/start') return { thread: { id: 'thread' } };
+                if (method === 'turn/start') {
+                    input = params.input;
+                    setImmediate(() => session.event('turn/completed', { threadId: 'thread', turn: { id: 'turn', status: 'failed' } }));
+                    return { turn: { id: 'turn' } };
+                }
+                return {};
+            }
+        };
+        session.sessionId = await session.openCodex();
+        ws.orchestrator = { maxAutoPeers: 8, autoSpawnEnabled: true };
+        await assert.rejects(session.prompt('first', null, null, {}), /本轮未完成/);
+        assert.match(input[0].text, /Updated user orchestration policy:[\s\S]*\/8/);
     });
 }
