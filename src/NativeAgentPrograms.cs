@@ -94,6 +94,13 @@ namespace CollaborationChatPreview
                                     {
                                         bestDir = rootFolder;
                                         string family = pkg.GetValue("PackageFamilyName") as string;
+                                        if (string.IsNullOrWhiteSpace(family))
+                                        {
+                                            int firstSep = sub.IndexOf('_');
+                                            int lastSep = sub.LastIndexOf('_');
+                                            if (firstSep > 0 && lastSep > firstSep)
+                                                family = sub.Substring(0, firstSep) + sub.Substring(lastSep);
+                                        }
                                         string exe = ResolveCodexExeInPackage(bestDir);
                                         if (!string.IsNullOrEmpty(exe))
                                             return new CodexInstallation
@@ -128,28 +135,41 @@ namespace CollaborationChatPreview
         private static string ResolveCodexExeInPackage(string installDir)
         {
             if (string.IsNullOrWhiteSpace(installDir)) return null;
-            string[] candidates = {
-                Path.Combine(installDir, "app", "Codex.exe"),
-                Path.Combine(installDir, "Codex.exe")
-            };
-            foreach (string c in candidates)
-                if (File.Exists(c)) return c;
             try
             {
                 string manifest = Path.Combine(installDir, "AppxManifest.xml");
                 if (File.Exists(manifest))
                 {
                     string xml = File.ReadAllText(manifest, Encoding.UTF8);
-                    Match m = Regex.Match(xml, @"Executable\s*=\s*""([^""]+\.exe)""", RegexOptions.IgnoreCase);
-                    if (m.Success)
+                    // Prefer the primary <Application Id="App" Executable="..."> (e.g. app/ChatGPT.exe)
+                    // instead of helper stubs like app/Codex.exe which have no embedded app icon.
+                    Match appTag = Regex.Match(xml, @"<Application\b[^>]*\bId\s*=\s*""App""[^>]*>", RegexOptions.IgnoreCase);
+                    if (appTag.Success)
                     {
-                        string rel = m.Groups[1].Value.Replace('/', '\\');
-                        string full = Path.Combine(installDir, rel);
+                        Match exeMatch = Regex.Match(appTag.Value, @"\bExecutable\s*=\s*""([^""]+\.exe)""", RegexOptions.IgnoreCase);
+                        if (exeMatch.Success)
+                        {
+                            string full = Path.Combine(installDir, exeMatch.Groups[1].Value.Replace('/', '\\'));
+                            if (File.Exists(full)) return full;
+                        }
+                    }
+                    Match anyApp = Regex.Match(xml, @"<Application\b[^>]*\bExecutable\s*=\s*""([^""]+\.exe)""", RegexOptions.IgnoreCase);
+                    if (anyApp.Success)
+                    {
+                        string full = Path.Combine(installDir, anyApp.Groups[1].Value.Replace('/', '\\'));
                         if (File.Exists(full)) return full;
                     }
                 }
             }
             catch { }
+            string[] candidates = {
+                Path.Combine(installDir, "app", "ChatGPT.exe"),
+                Path.Combine(installDir, "ChatGPT.exe"),
+                Path.Combine(installDir, "app", "Codex.exe"),
+                Path.Combine(installDir, "Codex.exe")
+            };
+            foreach (string c in candidates)
+                if (File.Exists(c)) return c;
             return null;
         }
 
@@ -161,15 +181,23 @@ namespace CollaborationChatPreview
             if (string.IsNullOrWhiteSpace(root)) return null;
             try
             {
-                string assetsDir = Path.Combine(root, "Assets");
+                string[] icoCandidates = {
+                    Path.Combine(root, "app", "resources", "icon-chatgpt.ico"),
+                    Path.Combine(root, "app", "resources", "chatgpt-app-dark.ico"),
+                    Path.Combine(root, "resources", "icon-chatgpt.ico")
+                };
+                foreach (string ico in icoCandidates)
+                    if (File.Exists(ico)) return ico;
+
+                string assetsDir = Path.Combine(root, "assets");
                 if (!Directory.Exists(assetsDir))
                 {
                     string parent = Path.GetDirectoryName(root);
-                    if (!string.IsNullOrEmpty(parent)) assetsDir = Path.Combine(parent, "Assets");
+                    if (!string.IsNullOrEmpty(parent)) assetsDir = Path.Combine(parent, "assets");
                 }
                 if (Directory.Exists(assetsDir))
                 {
-                    string[] patterns = { "*Square44x44Logo*targetsize-48*.png", "*Square44x44Logo*scale-200*.png", "*Square44x44Logo*.png", "*StoreLogo*.png", "*Logo*.png" };
+                    string[] patterns = { "*Square44x44Logo*targetsize-64*unplated.png", "*Square44x44Logo*targetsize-48*unplated.png", "*Square44x44Logo*scale-200*.png", "*Square44x44Logo*.png", "*StoreLogo*.png", "icon.png" };
                     foreach (string pat in patterns)
                     {
                         string hit = Directory.EnumerateFiles(assetsDir, pat).FirstOrDefault();

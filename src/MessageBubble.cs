@@ -45,7 +45,7 @@ namespace CollaborationChatPreview
 
             if (kind == BubbleKind.DispatchCard)
             {
-                HorizontalAlignment = HorizontalAlignment.Right;
+                HorizontalAlignment = HorizontalAlignment.Left;
                 bubble = BuildDispatchCard(message, onDispatchClick);
                 Children.Add(bubble);
                 return;
@@ -234,7 +234,7 @@ namespace CollaborationChatPreview
         {
             if (msg == null) return BubbleKind.Standard;
             if (isMainPane && (!string.IsNullOrEmpty(msg.TargetPaneId) ||
-                (msg.FromUser && msg.Speaker != null && msg.Speaker.IndexOf(" → ", StringComparison.Ordinal) > 0)))
+                (msg.Speaker != null && msg.Speaker.IndexOf(" → ", StringComparison.Ordinal) > 0)))
                 return BubbleKind.DispatchCard;
             if (msg.FromUser) return BubbleKind.Standard;
             if (!string.IsNullOrEmpty(msg.Kind))

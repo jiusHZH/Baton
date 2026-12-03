@@ -2135,7 +2135,7 @@ namespace CollaborationChatPreview
             {
                 workspace.Exchanges.RemoveAll(old => string.Equals(old.TargetPaneId, targetPaneId, StringComparison.Ordinal));
                 workspace.Exchanges.Add(new CollaborationExchange { Id = id, TargetPaneId = targetPaneId, Target = target == null ? AgentKind.None : target.Data.Agent, Status = phase });
-                if (main != null) Append(main, text, main.Name + " → " + (target == null ? targetPaneId : target.Name), true, targetPaneId, id);
+                if (main != null) Append(main, text, main.Name + " → " + (target == null ? targetPaneId : target.Name), false, targetPaneId, id);
                 if (IsCanvasMode() && nodeCanvas != null) nodeCanvas.PlayEdgeFlight(targetPaneId, false);
             }
             else
