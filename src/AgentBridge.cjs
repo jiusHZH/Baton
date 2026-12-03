@@ -557,6 +557,44 @@ async function checkedGit(directory, args, sshConfig, env, label) {
     return result;
 }
 
+function parseNumstatZ(stdout) {
+    const map = new Map();
+    if (!stdout) return map;
+    const parts = stdout.split('\0');
+    for (let i = 0; i < parts.length; i++) {
+        const token = parts[i];
+        if (!token) continue;
+        const match = /^(\d+|-)\t(\d+|-)\t(.*)$/.exec(token);
+        if (!match) continue;
+        const binary = match[1] === '-' || match[2] === '-';
+        const added = binary ? 0 : parseInt(match[1], 10);
+        const removed = binary ? 0 : parseInt(match[2], 10);
+        let filePath = match[3];
+        if (!filePath && i + 2 < parts.length) {
+            i += 2;
+            filePath = parts[i];
+        }
+        if (!filePath) continue;
+        const prev = map.get(filePath) || { added: 0, removed: 0, binary: false };
+        prev.added += added;
+        prev.removed += removed;
+        prev.binary = prev.binary || binary;
+        map.set(filePath, prev);
+    }
+    return map;
+}
+
+function validateRelativeWorktreeFile(filePath) {
+    if (typeof filePath !== 'string' || !filePath.trim()) throw new Error('文件路径无效。');
+    const clean = filePath.replace(/\\/g, '/').trim();
+    if (clean.includes('\0') || clean.startsWith('/') || /^[a-zA-Z]:/.test(clean))
+        throw new Error('仅支持 Worktree 内的相对文件路径。');
+    const segs = clean.split('/');
+    if (segs.some(seg => seg === '..'))
+        throw new Error('文件路径不能包含上级目录跳转。');
+    return clean;
+}
+
 async function worktreeStatus(worktreePath, sshConfig = null, env = process.env, baseDir) {
     const git = (args, label) => checkedGit(worktreePath, args, sshConfig, env, label);
     if (!baseDir) {
@@ -568,9 +606,12 @@ async function worktreeStatus(worktreePath, sshConfig = null, env = process.env,
     const baseHead = await checkedGit(baseDir, ['rev-parse', '--verify', 'HEAD'], sshConfig, env, '读取主工作区提交');
     const common = await git(['merge-base', baseHead.stdout.trim(), 'HEAD'], '查找 Worktree 合并基点');
     const range = [common.stdout.trim(), 'HEAD', '--'];
-    const [status, committedFiles, committedDiff, cachedDiff, unstagedDiff, branch] = await Promise.all([
+    const [status, committedFiles, committedNumstat, cachedNumstat, unstagedNumstat, committedDiff, cachedDiff, unstagedDiff, branch] = await Promise.all([
         git(['status', '--porcelain', '-z', '--no-renames', '--untracked-files=all'], '读取 Worktree 状态'),
         git(['diff', '--no-renames', '--name-only', '-z', ...range], '读取已提交文件列表'),
+        git(['diff', '--no-renames', '--numstat', '-z', ...range], '读取已提交行数统计'),
+        git(['diff', '--no-renames', '--numstat', '-z', '--cached'], '读取已暂存行数统计'),
+        git(['diff', '--no-renames', '--numstat', '-z'], '读取未暂存行数统计'),
         git(['diff', '--no-ext-diff', ...range], '读取已提交 Diff'),
         git(['diff', '--no-ext-diff', '--cached'], '读取已暂存 Diff'),
         git(['diff', '--no-ext-diff'], '读取未暂存 Diff'),
@@ -588,6 +629,28 @@ async function worktreeStatus(worktreePath, sshConfig = null, env = process.env,
     for (const name of nulEntries(committedFiles)) {
         if (!known.has(name)) files.push(`C  ${name}`);
     }
+
+    const statTotals = new Map();
+    for (const part of [committedNumstat, cachedNumstat, unstagedNumstat]) {
+        for (const [filePath, stat] of parseNumstatZ(part.stdout)) {
+            const agg = statTotals.get(filePath) || { added: 0, removed: 0, binary: false };
+            agg.added += stat.added;
+            agg.removed += stat.removed;
+            agg.binary = agg.binary || stat.binary;
+            statTotals.set(filePath, agg);
+        }
+    }
+    let totalAdded = 0;
+    let totalRemoved = 0;
+    const fileStats = files.slice(0, 1500).map(raw => {
+        const statusCode = raw.slice(0, 2).trim() || 'M';
+        const filePath = raw.slice(3);
+        const st = statTotals.get(filePath) || { added: 0, removed: 0, binary: false };
+        totalAdded += st.added;
+        totalRemoved += st.removed;
+        return { path: filePath, status: statusCode, added: st.added, removed: st.removed, binary: st.binary };
+    });
+
     const untracked = entries.filter(line => line.startsWith('?? ')).map(line => `+++ 新增未跟踪文件: ${line.slice(3)}`);
     const sections = [
         committedDiff.stdout && `=== 相对合并基点的已提交差异 ===\n${committedDiff.stdout.trimEnd()}`,
@@ -601,10 +664,94 @@ async function worktreeStatus(worktreePath, sshConfig = null, env = process.env,
     return {
         branch: branch.stdout.trim(),
         files: files.slice(0, 1500),
+        fileStats,
+        totalAdded,
+        totalRemoved,
         fileCount: files.length,
-        diff: diffTruncated ? unicodePrefix(diff, 120000) + '\n\n…（Worktree Diff 或文件列表已截断）' : diff,
+        diff: diffTruncated ? unicodePrefix(diff, 120000) + '\n\n…（汇总 Diff 已截断；点击左侧单个文件可按需查看该文件完整 Diff）' : diff,
         truncated: diffTruncated
     };
+}
+
+async function worktreeFileDiff(worktreePath, filePath, sshConfig = null, env = process.env, baseDir) {
+    const relPath = validateRelativeWorktreeFile(filePath);
+    const git = (args, label) => checkedGit(worktreePath, args, sshConfig, env, label);
+    if (!baseDir) {
+        const list = await git(['worktree', 'list', '--porcelain', '-z'], '识别主工作区');
+        const first = list.stdout.split('\0', 1)[0];
+        if (!first.startsWith('worktree ')) throw new Error('无法识别主工作区。');
+        baseDir = first.slice('worktree '.length);
+    }
+    const baseHead = await checkedGit(baseDir, ['rev-parse', '--verify', 'HEAD'], sshConfig, env, '读取主工作区提交');
+    const common = await git(['merge-base', baseHead.stdout.trim(), 'HEAD'], '查找 Worktree 合并基点');
+    const [committedDiff, cachedDiff, unstagedDiff] = await Promise.all([
+        git(['diff', '--no-ext-diff', common.stdout.trim(), 'HEAD', '--', relPath], '读取单文件已提交 Diff'),
+        git(['diff', '--no-ext-diff', '--cached', '--', relPath], '读取单文件已暂存 Diff'),
+        git(['diff', '--no-ext-diff', '--', relPath], '读取单文件未暂存 Diff')
+    ]);
+    const sections = [
+        committedDiff.stdout && `=== 相对合并基点的已提交差异 ===\n${committedDiff.stdout.trimEnd()}`,
+        cachedDiff.stdout && `=== 已暂存差异 ===\n${cachedDiff.stdout.trimEnd()}`,
+        unstagedDiff.stdout && `=== 未暂存差异 ===\n${unstagedDiff.stdout.trimEnd()}`
+    ].filter(Boolean);
+    let diff = sections.join('\n\n');
+    let truncated = committedDiff.stdoutTruncated || cachedDiff.stdoutTruncated || unstagedDiff.stdoutTruncated;
+
+    // For untracked new files, safely render file contents as unified addition preview
+    if (!diff) {
+        let preview = null;
+        if (!sshConfig) {
+            const full = path.resolve(worktreePath, relPath);
+            const rootResolved = path.resolve(worktreePath);
+            if (isPathInsideRoot(full, rootResolved, process.platform === 'win32') && fs.existsSync(full) && fs.statSync(full).isFile()) {
+                const stat = fs.statSync(full);
+                const maxRead = 120000;
+                const fd = fs.openSync(full, 'r');
+                try {
+                    const buf = Buffer.alloc(Math.min(stat.size, maxRead));
+                    const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
+                    const slice = buf.subarray(0, bytes);
+                    if (slice.includes(0)) {
+                        diff = `diff --git a/${relPath} b/${relPath}\n（二进制新文件，大小 ${stat.size} 字节，无法文本预览）`;
+                    } else {
+                        preview = slice.toString('utf8');
+                        if (stat.size > maxRead) truncated = true;
+                    }
+                } finally {
+                    fs.closeSync(fd);
+                }
+            }
+        } else {
+            const remoteTarget = `${worktreePath.replace(/\/+$/, '')}/${relPath}`;
+            const res = await runRemoteCommand(sshConfig, `head -c 120000 -- ${posixQuote(remoteTarget)}`, env, 15000).catch(() => null);
+            if (res && res.code === 0 && res.stdout) {
+                if (res.stdout.includes('\0')) {
+                    diff = `diff --git a/${relPath} b/${relPath}\n（远端二进制新文件，无法文本预览）`;
+                } else {
+                    preview = res.stdout;
+                    if (res.stdoutTruncated || res.stdout.length >= 120000) truncated = true;
+                }
+            }
+        }
+        if (preview != null) {
+            const lines = preview.replace(/\r\n/g, '\n').split('\n');
+            diff = [
+                `diff --git a/${relPath} b/${relPath}`,
+                'new file',
+                '--- /dev/null',
+                `+++ b/${relPath}`,
+                `@@ -0,0 +1,${lines.length} @@`,
+                ...lines.map(l => '+' + l)
+            ].join('\n');
+        }
+    }
+
+    if (!diff) diff = `（文件 ${relPath} 当前无文本差异）`;
+    if (diff.length > 120000) {
+        truncated = true;
+        diff = unicodePrefix(diff, 120000) + '\n\n…（该单文件 Diff 超过 120,000 字符，已截断尾部）';
+    }
+    return { filePath: relPath, diff, truncated };
 }
 
 async function worktreeHead(worktreePath, branch, sshConfig, env) {
@@ -895,6 +1042,95 @@ function fetchDeepSeekBalance(env = process.env) {
         req.once('error', () => resolve({ ok: false, note: '无法连接 DeepSeek 余额接口（请检查网络/代理）。' }));
         req.end();
     });
+}
+
+function normalizeComparePath(rawPath, caseInsensitive) {
+    if (typeof rawPath !== 'string' || !rawPath.trim()) return '';
+    let p = rawPath.trim().replace(/\\/g, '/');
+    while (p.length > 1 && p.endsWith('/')) p = p.slice(0, -1);
+    return caseInsensitive ? p.toLowerCase() : p;
+}
+
+function isPathInsideRoot(candidatePath, rootDir, caseInsensitive = false) {
+    if (typeof candidatePath !== 'string' || typeof rootDir !== 'string') return false;
+    const raw = candidatePath.trim();
+    const rootRaw = rootDir.trim();
+    if (!raw || !rootRaw || raw.includes('\0')) return false;
+    const isPosixRoot = rootRaw.startsWith('/');
+    if (isPosixRoot) {
+        const resolvedRoot = path.posix.resolve(rootRaw);
+        const resolvedCand = raw.startsWith('/') ? path.posix.resolve(raw) : path.posix.resolve(resolvedRoot, raw);
+        const r = normalizeComparePath(resolvedRoot, false);
+        const c = normalizeComparePath(resolvedCand, false);
+        return c === r || c.startsWith(r === '/' ? '/' : `${r}/`);
+    }
+    const resolvedRoot = path.win32.resolve(rootRaw);
+    const resolvedCand = path.win32.isAbsolute(raw) ? path.win32.resolve(raw) : path.win32.resolve(resolvedRoot, raw);
+    const r = normalizeComparePath(resolvedRoot, true);
+    const c = normalizeComparePath(resolvedCand, true);
+    return c === r || c.startsWith(`${r}/`);
+}
+
+function isSafeReadOnlyCommand(commandText) {
+    if (typeof commandText !== 'string') return false;
+    const cmd = commandText.trim();
+    if (!cmd || cmd.length > 260) return false;
+    // Reject any shell chaining, piping, redirection, substitution, subshells, or newlines
+    if (/[\r\n;|&><`$()]/.test(cmd)) return false;
+    // Reject parent traversal or destructive flags outright
+    if (/(?:^|\s)\.\.(?:\/|\\|\s|$)/.test(cmd)) return false;
+    if (/\b(?:rm|del|rmdir|sudo|su|chmod|chown|mv|cp|dd|mkfs|curl|wget|powershell|cmd|bash|sh|zsh|git\s+(?:push|reset|clean|checkout|rebase|merge|commit|add|rm|am|apply))\b/i.test(cmd))
+        return false;
+
+    const safePatterns = [
+        /^git\s+(?:status|diff|log|show|branch|rev-parse|ls-files|remote\s+-v)(?:\s+.*)?$/i,
+        /^(?:pwd|ls|ll|dir|cat|head|tail|wc|rg|grep|findstr|which|where|tree|stat|file)(?:\s+.*)?$/i,
+        /^(?:node|npm|npx|python|python3|uv|dotnet|git|rustc|cargo|go)\s+(?:--version|-v|-V)$/i
+    ];
+    return safePatterns.some(rx => rx.test(cmd));
+}
+
+function extractCommandForFastPath(payload) {
+    if (!payload || typeof payload !== 'object') return '';
+    if (typeof payload.command === 'string' && payload.command.trim()) return payload.command.trim();
+    const text = typeof payload.text === 'string' ? payload.text.trim() : '';
+    return text.replace(/^\[[^\]]+\]\s*/, '').trim();
+}
+
+function evaluateSafeApprovalFastPath(pane, room, payload) {
+    if (!pane || !room || !payload || typeof payload !== 'object') return null;
+    const kind = String(payload.kind || '').toLowerCase();
+    const paths = Array.isArray(payload.paths) ? payload.paths.filter(p => typeof p === 'string' && p.trim()) : [];
+    const effectiveDir = resolvePaneDirectory(pane, room);
+    const caseInsensitive = !pane.useSsh && process.platform === 'win32';
+
+    // Rule 1: Read-only inspection commands with zero shell chaining/redirection
+    if (kind === 'execute') {
+        const cmd = extractCommandForFastPath(payload);
+        if (isSafeReadOnlyCommand(cmd)) {
+            return { allow: true, reason: '本地安全规则：只读探查命令' };
+        }
+        return null;
+    }
+
+    // Rule 2: Read-only tools (read / search) strictly within pane effective workspace
+    if (kind === 'read' || kind === 'search') {
+        if (paths.length === 0) return { allow: true, reason: '本地安全规则：只读工具访问' };
+        if (effectiveDir && paths.every(p => isPathInsideRoot(p, effectiveDir, caseInsensitive))) {
+            return { allow: true, reason: '本地安全规则：工作区内只读访问' };
+        }
+        return null;
+    }
+
+    // Rule 3: File edits strictly inside an isolated Git Worktree directory
+    if (kind === 'edit' && pane.worktreePath && paths.length > 0) {
+        if (paths.every(p => isPathInsideRoot(p, pane.worktreePath, caseInsensitive))) {
+            return { allow: true, reason: '本地安全规则：Worktree 隔离目录内编辑' };
+        }
+        return null;
+    }
+
+    return null;
 }
 
 function parseReviewDecision(reply) {
@@ -1534,6 +1770,8 @@ class AgentSession {
         this.tokenUsage = null;
         this.acpUsage = null;
         this.dshBalance = null;
+        this.acpContextInjected = false;
+        this.lastPolicyDigest = null;
     }
 
     effectiveDirectory() {
@@ -1680,10 +1918,14 @@ class AgentSession {
             if (!method) throw new Error('此版本无法恢复保存的 ACP 会话。');
             const resumed = await this.peer.call(method, { ...params, sessionId: oldSessionId });
             this.rememberAcpSettings(resumed);
+            this.acpContextInjected = true;
+            this.lastPolicyDigest = JSON.stringify(this.workspace.orchestrator || null);
             return resumed?.sessionId || oldSessionId;
         }
         const opened = await this.peer.call('session/new', params);
         this.rememberAcpSettings(opened);
+        this.acpContextInjected = false;
+        this.lastPolicyDigest = null;
         return opened?.sessionId;
     }
 
@@ -1711,7 +1953,7 @@ class AgentSession {
     approvalChoices(isMain) {
         const supportsNativeAuto = this.agent === 'Codex' || this.agent === 'Antigravity' || this.agent === 'WorkBuddy';
         return [
-            { value: 'manual', label: isMain ? '由我审批' : '由我审批（主 Agent 代审）' },
+            { value: 'manual', label: '由我审批（安全规则 + 人工确认）' },
             { value: 'auto', label: supportsNativeAuto ? '自动审批（原生）' : '自动审批（按工具默认）' },
             { value: 'bypass', label: '无需审批' }
         ];
@@ -1884,14 +2126,29 @@ class AgentSession {
             timeline: [], tools: new Map(), earlyNotifications: [], lastStatusKey: '' };
         const codex = this.definition.protocol === 'codex';
         const input = [];
-        if (!this.reviewerMode) {
-            const context = codex && !options.collaborationMode ? [] : [roleInstructions(this.pane, this.mainPane(), this.workspace)];
-            if (codex && this.pane.id === this.workspace.main) {
-                const digest = JSON.stringify(this.workspace.orchestrator || null);
-                if (this.lastPolicyDigest && this.lastPolicyDigest !== digest) {
-                    context.push('Updated user orchestration policy:\n' + formatOrchestratorGuide(this.workspace.orchestrator, this.workspace));
+        if (!this.reviewerMode && !options.skipRoleContext) {
+            const digest = JSON.stringify(this.workspace.orchestrator || null);
+            const context = [];
+            if (codex) {
+                if (options.collaborationMode) {
+                    context.push(roleInstructions(this.pane, this.mainPane(), this.workspace));
                 }
-                turn.policyDigest = digest;
+                if (this.pane.id === this.workspace.main) {
+                    if (this.lastPolicyDigest && this.lastPolicyDigest !== digest) {
+                        context.push('Updated user orchestration policy:\n' + formatOrchestratorGuide(this.workspace.orchestrator, this.workspace));
+                    }
+                    turn.policyDigest = digest;
+                }
+            } else {
+                // ACP: inject full roleInstructions only once on first turn, then incremental policy updates only
+                if (!this.acpContextInjected) {
+                    context.push(roleInstructions(this.pane, this.mainPane(), this.workspace));
+                    turn.markAcpContextInjected = true;
+                    turn.policyDigest = digest;
+                } else if (this.pane.id === this.workspace.main && this.lastPolicyDigest && this.lastPolicyDigest !== digest) {
+                    context.push('Updated user orchestration policy:\n' + formatOrchestratorGuide(this.workspace.orchestrator, this.workspace));
+                    turn.policyDigest = digest;
+                }
             }
             if (roster) context.push(roster);
             if (origin?.source) {
@@ -1924,6 +2181,8 @@ class AgentSession {
                 const response = await Promise.race([callPromise, guard.promise]);
                 this.acceptTurn(turn);
                 if (response?.stopReason !== 'end_turn') throw new Error(response?.stopReason === 'cancelled' ? '已停止。' : `Agent 本轮结束状态：${response?.stopReason || '未知'}`);
+                if (turn.markAcpContextInjected) this.acpContextInjected = true;
+                if (turn.policyDigest) this.lastPolicyDigest = turn.policyDigest;
             }
             if (turn.cancelled) throw new Error('已停止。');
             const messages = turn.messages.filter(message => message.text.trim() &&
@@ -2314,9 +2573,20 @@ class AgentSession {
                 const verb = TOOL_KIND_NAMES[tc.kind] || '工具调用';
                 const title = tc.title || tc.name || '请求执行工具操作';
                 const rawInput = tc.rawInput ? JSON.stringify(tc.rawInput, null, 2).slice(0, 1200) : '';
-                const locations = Array.isArray(tc.locations) ? tc.locations.map(l => l.path).filter(Boolean).join('\n') : '';
+                const pathList = Array.isArray(tc.locations) ? tc.locations.map(l => l.path).filter(Boolean) : [];
+                if (pathList.length === 0 && tc.rawInput && typeof tc.rawInput === 'object') {
+                    for (const k of ['path', 'filePath', 'file_path', 'targetPath', 'target_file']) {
+                        if (typeof tc.rawInput[k] === 'string' && tc.rawInput[k].trim()) pathList.push(tc.rawInput[k].trim());
+                    }
+                }
+                const cmdText = tc.rawInput && typeof tc.rawInput === 'object'
+                    ? (tc.rawInput.command || tc.rawInput.cmd || tc.title || '')
+                    : (tc.title || '');
+                const locations = pathList.join('\n');
                 allow = await askApprovalWithPause({
                     kind: tc.kind || 'tool',
+                    command: typeof cmdText === 'string' ? cmdText : '',
+                    paths: pathList,
                     text: safeError(`[${verb}] ${title}`),
                     detail: [locations, rawInput].filter(Boolean).join('\n')
                 });
@@ -2330,8 +2600,19 @@ class AgentSession {
         const asks = approvalMode !== 'bypass';
         if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
             const isCmd = method === 'item/commandExecution/requestApproval';
+            const codexPaths = [];
+            if (Array.isArray(params.paths)) {
+                for (const p of params.paths) if (typeof p === 'string' && p.trim()) codexPaths.push(p.trim());
+            }
+            if (Array.isArray(params.filePaths)) {
+                for (const p of params.filePaths) if (typeof p === 'string' && p.trim()) codexPaths.push(p.trim());
+            }
+            if (codexPaths.length === 0 && typeof params.grantRoot === 'string' && params.grantRoot.trim())
+                codexPaths.push(params.grantRoot.trim());
             const allow = !this.reviewerMode && codexActive && (!asks || await askApprovalWithPause({
                 kind: isCmd ? 'execute' : 'edit',
+                command: isCmd && typeof params.command === 'string' ? params.command : '',
+                paths: codexPaths,
                 text: safeError(params.command || params.reason || (isCmd ? 'Codex 请求执行命令' : 'Codex 请求修改文件')),
                 detail: [params.cwd, params.grantRoot, params.networkApprovalContext?.host].filter(Boolean).join('\n')
             }));
@@ -2467,17 +2748,21 @@ class Coordinator {
             const pane = room && this.pane(room, paneId);
             if (!pane) throw new Error('找不到对应的 Worktree 窗格。');
             if (reservation?.room === room) room.spawnReservations.set(packet.spawnRequestId, paneId);
-            if (!['status', 'create', 'merge', 'mergeClean', 'cleanupMerged', 'remove'].includes(action))
+            if (!['status', 'fileDiff', 'create', 'merge', 'mergeClean', 'cleanupMerged', 'remove'].includes(action))
                 throw new Error('未知 Worktree 操作。');
             if (this.worktreeBlocked(room, paneId)) throw new Error('窗格正在处理 Git Worktree 操作。');
             const ssh = pane.useSsh ? validateSshConfig(room.ssh, { allowEmptyDirectory: true }) : null;
             if (ssh && room.sessionIds[paneId]) this.checkSessionTarget(room, pane);
-            const { baseDir, worktreePath, branch } = packet;
+            const { baseDir, worktreePath, branch, filePath } = packet;
             if (action !== 'create' && (!pane.worktreePath || pane.worktreePath !== worktreePath
                 || pane.worktreeBranch !== branch || pane.worktreeBaseDir && pane.worktreeBaseDir !== baseDir))
                 throw new Error('Worktree 信息已变更，请重新打开审阅窗口。');
             if (action === 'status') {
                 reply({ ok: true, ...await worktreeStatus(worktreePath, ssh, process.env, baseDir) });
+                return;
+            }
+            if (action === 'fileDiff') {
+                reply({ ok: true, ...await worktreeFileDiff(worktreePath, filePath, ssh, process.env, baseDir) });
                 return;
             }
             if (room.turns.has(paneId) || room.connecting.has(paneId) || room.probing.has(paneId)
@@ -2899,88 +3184,91 @@ class Coordinator {
     }
 
     async handleApproval(room, paneId, turn, payload) {
-        if (paneId === room.main) return this.askApproval(room, paneId, turn, payload);
-        return this.askMainAgentApproval(room, paneId, turn, payload);
-    }
-
-    async askMainAgentApproval(room, peerPaneId, turn, payload) {
-        const mainPane = this.pane(room, room.main);
-        const peerPane = this.pane(room, peerPaneId);
-        const mainName = paneLabel(mainPane);
-        const peerName = paneLabel(peerPane);
+        const pane = this.pane(room, paneId);
+        const fast = evaluateSafeApprovalFastPath(pane, room, payload);
+        if (fast && fast.allow) {
+            const name = paneLabel(pane);
+            this.emit({
+                type: 'approvalLog',
+                workspace: room.id,
+                pane: paneId,
+                agent: paneId,
+                main: room.main,
+                allow: true,
+                fastPath: true,
+                text: `本地安全规则已放行 ${name}：「${clipText(payload.text, 56)}」（${fast.reason}）`
+            });
+            return true;
+        }
         this.emit({
             type: 'liveStatus',
             workspace: room.id,
-            pane: peerPaneId,
-            agent: peerPaneId,
+            pane: paneId,
+            agent: paneId,
             run: turn.id,
             phase: 'approval',
-            label: `等待主 Agent (${mainName}) 审批…`,
+            label: '等待你亲自审批…',
             toolCount: 0,
-            detail: `已将 ${peerName} 的操作请求转交主 Agent (${mainName}) 审阅：\n${payload.text}\n${payload.detail || ''}`
+            detail: `${paneLabel(pane)} 请求操作审批：\n${payload.text}${payload.detail ? '\n' + payload.detail : ''}`
         });
+        return this.askApproval(room, paneId, turn, payload);
+    }
 
-        let reviewer;
+    async generateHandoff(packet) {
+        const paneId = packet.pane || packet.agent;
+        const reply = extra => this.emit({
+            type: 'handoffResult',
+            run: packet.id,
+            workspace: packet.workspace?.id || '',
+            pane: paneId,
+            agent: paneId,
+            ...extra
+        });
+        let room;
         try {
-            reviewer = this.makeAgent(mainPane, room, () => {}, null, recipe, { reviewerMode: true });
-            await reviewer.connect();
-            const mainPrefs = { ...(room.preferences[mainPane.id] || {}), approval: 'bypass' };
-            if (mainPane.agent === 'Codex') mainPrefs.access = ':read-only';
-            const reviewOptions = reviewer.prepareSettings ? await reviewer.prepareSettings(mainPrefs).catch(() => ({})) : {};
-            const mainGoal = clipText(room.lastTaskText?.[mainPane.id] || '', 500);
-            const peerTask = clipText(room.lastTaskText?.[peerPaneId] || '', 500);
-            const promptText = [
-                `你是当前工作区的主 Agent（${mainName}），负责审批辅助 Agent（${peerName}）的敏感操作请求。`,
-                mainGoal ? `用户当前目标：${mainGoal}` : '',
-                peerTask ? `分派给 ${peerName} 的任务：${peerTask}` : '',
-                `待审批操作：${payload.text}`,
-                payload.detail ? `操作详情：\n${payload.detail}` : '',
-                '请判断该操作是否安全、不过度越权且符合当前任务目标。',
-                '请仅返回一段严格 JSON（不要附加其他文字）：{"allow": true 或 false, "reason": "简短中文理由"}'
-            ].filter(Boolean).join('\n\n');
+            room = this.room(packet.workspace);
+            const pane = this.pane(room, paneId);
+            if (!pane) throw new Error('找不到目标窗格。');
+            if (room.turns.has(paneId) || room.connecting.has(paneId) || room.probing.has(paneId)
+                || room.queued.has(paneId) || room.configuring.has(paneId) || this.worktreeBlocked(room, paneId))
+                throw new Error('窗格正忙，无法请求原会话生成交接单。');
+            if (!room.sessionIds[paneId] && !room.sessions.get(paneId))
+                throw new Error('当前窗格尚无已绑定的活跃会话。');
 
+            const session = await this.openSession(room, paneId);
+            const reason = typeof packet.reason === 'string' && packet.reason.trim() ? packet.reason.trim() : '即将切换工作目录并建立新会话';
+            const targetDir = typeof packet.targetDir === 'string' ? packet.targetDir.trim() : '';
+            const branch = typeof packet.branch === 'string' ? packet.branch.trim() : '';
+            const handoffPrompt = [
+                `[系统内部交接请求] ${reason}。`,
+                targetDir ? `新会话工作目录：${targetDir}` : '',
+                branch ? `新会话分支：${branch}` : '',
+                '请你基于当前会话完整记忆，用简洁清晰的中文写一份结构化《上下文交接单》，供新会话无缝接力：',
+                '1. 当前核心目标与用户要求',
+                '2. 已完成的工作、修改过的文件路径及关键结论',
+                '3. 重要技术约束、避坑点或用户偏好',
+                '4. 尚未完成的待办与下一步建议',
+                '要求：只输出交接单正文，严禁调用任何修改文件或执行命令的工具，控制在 600 字以内。'
+            ].filter(Boolean).join('\n');
+
+            const basePrefs = { ...(room.preferences[paneId] || {}), approval: 'bypass' };
+            if (pane.agent === 'Codex') basePrefs.access = ':read-only';
+            const opts = session.prepareSettings ? await session.prepareSettings(basePrefs).catch(() => ({})) : {};
             const timeoutControl = new AbortController();
-            let reply;
+            let summary;
             try {
-                reply = await Promise.race([
-                    reviewer.prompt(promptText, undefined, null, reviewOptions),
-                    delay(MAIN_REVIEW_TIMEOUT, null, { signal: timeoutControl.signal }).then(() => { throw new Error('主 Agent 审批超时'); })
+                summary = await Promise.race([
+                    session.prompt(handoffPrompt, undefined, null, { ...opts, skipRoleContext: true }),
+                    delay(45000, null, { signal: timeoutControl.signal }).then(() => { throw new Error('原会话生成交接单超时'); })
                 ]);
             } finally {
                 timeoutControl.abort();
             }
-            if (turn.cancelled) return false;
-            const decision = parseReviewDecision(reply);
-            if (!decision) throw new Error('主 Agent 返回的审批格式无法解析');
-            this.emit({
-                type: 'approvalLog',
-                workspace: room.id,
-                pane: peerPaneId,
-                agent: peerPaneId,
-                main: mainPane.id,
-                allow: decision.allow,
-                text: `${mainName} 审批 ${peerName}：${decision.allow ? '已允许' : '已拒绝'}「${clipText(payload.text, 50)}」${decision.reason ? `（${decision.reason}）` : ''}`
-            });
-            return decision.allow;
+            const clean = typeof summary === 'string' ? summary.trim() : '';
+            if (!clean) throw new Error('原会话未返回有效交接内容。');
+            reply({ ok: true, summary: unicodePrefix(clean, 4500), source: 'agent' });
         } catch (error) {
-            if (turn.cancelled) return false;
-            const fallbackNote = `主 Agent (${mainName}) 未能完成自动审阅（${safeError(error)}），已转由你亲自审批。`;
-            this.emit({
-                type: 'approvalLog',
-                workspace: room.id,
-                pane: peerPaneId,
-                agent: peerPaneId,
-                main: mainPane.id,
-                allow: false,
-                fallback: true,
-                text: fallbackNote
-            });
-            return this.askApproval(room, peerPaneId, turn, {
-                ...payload,
-                detail: [fallbackNote, payload.detail].filter(Boolean).join('\n\n')
-            });
-        } finally {
-            reviewer?.close?.();
+            reply({ ok: false, text: safeError(error) });
         }
     }
 
@@ -4147,6 +4435,7 @@ function runHost(endpoint) {
                         case 'connect': return host.probe(packet);
                         case 'refreshTelemetry': return host.refreshTelemetry(packet);
                         case 'worktree': return host.worktree(packet);
+                        case 'generateHandoff': return host.generateHandoff(packet);
                         case 'testSsh': {
                             const result = await testSshConnection(packet.ssh);
                             return emit({ type: 'sshTestResult', run: packet.id, ...result });
@@ -4170,11 +4459,11 @@ function runHost(endpoint) {
 }
 
 function validateHostPacket(packet) {
-    const types = ['send', 'connect', 'refreshTelemetry', 'worktree', 'testSsh', 'listSshHosts', 'detectAgents',
+    const types = ['send', 'connect', 'refreshTelemetry', 'worktree', 'generateHandoff', 'testSsh', 'listSshHosts', 'detectAgents',
         'agentSettings', 'approvalDecision', 'spawnResult', 'closePaneResult', 'sessionBound', 'sync', 'stop', 'closeWorkspace', 'shutdown'];
     if (!isRecord(packet) || !types.includes(packet.type)) throw new Error('消息必须包含有效的 type 字段。');
     const { type, workspace } = packet;
-    if (['send', 'connect', 'refreshTelemetry', 'agentSettings', 'sync'].includes(type)) {
+    if (['send', 'connect', 'refreshTelemetry', 'generateHandoff', 'agentSettings', 'sync'].includes(type)) {
         if (!isRecord(workspace) || !hasId(workspace.id) || !hasId(workspace.directory)) throw new Error('工作区参数无效。');
         if (workspace.panes != null) requireObjectEntries(workspace.panes, '窗格列表', pane => isRecord(pane) && hasId(pane.id) && AGENTS.includes(pane.agent));
         if (workspace.agents != null) requireObjectEntries(workspace.agents, 'Agent 列表', agent => AGENTS.includes(agent));
@@ -4186,10 +4475,10 @@ function validateHostPacket(packet) {
         }
     }
     if (['worktree', 'closeWorkspace', 'stop', 'sessionBound'].includes(type) && !hasId(workspace)) throw new Error('工作区编号无效。');
-    if (['send', 'connect', 'worktree', 'testSsh', 'listSshHosts', 'detectAgents', 'agentSettings', 'approvalDecision', 'spawnResult', 'closePaneResult'].includes(type) && !hasId(packet.id))
+    if (['send', 'connect', 'worktree', 'generateHandoff', 'testSsh', 'listSshHosts', 'detectAgents', 'agentSettings', 'approvalDecision', 'spawnResult', 'closePaneResult'].includes(type) && !hasId(packet.id))
         throw new Error('请求编号无效。');
     if (type === 'connect' && packet.panes != null) requireObjectEntries(packet.panes, '连接请求窗格列表', hasId);
-    if (['send', 'worktree', 'agentSettings', 'stop', 'sessionBound'].includes(type) && !hasId(packet.pane || packet.agent)) throw new Error('窗格编号无效。');
+    if (['send', 'worktree', 'generateHandoff', 'agentSettings', 'stop', 'sessionBound'].includes(type) && !hasId(packet.pane || packet.agent)) throw new Error('窗格编号无效。');
     if (type === 'send' && (typeof packet.text !== 'string' || (packet.targetPane != null && !hasId(packet.targetPane)) ||
         (packet.target != null && !hasId(packet.target)))) throw new Error('消息正文或目标窗格无效。');
     if (type === 'worktree' && !hasId(packet.action)) throw new Error('Worktree 操作类型无效。');
@@ -4218,6 +4507,7 @@ module.exports = {
     formatOrchestratorGuide,
     worktreeCreate,
     worktreeStatus,
+    worktreeFileDiff,
     worktreeMerge,
     worktreeRemove,
     runHost,
@@ -4229,6 +4519,7 @@ module.exports = {
     discoverSshConfigHosts,
     posixQuote,
     normalizeApprovalMode,
+    evaluateSafeApprovalFastPath,
     parseReviewDecision,
     testSshConnection,
     getLocalOutputsDir,

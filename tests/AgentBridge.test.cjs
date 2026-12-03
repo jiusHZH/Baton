@@ -19,6 +19,7 @@ const {
     formatOrchestratorGuide,
     worktreeCreate,
     worktreeStatus,
+    worktreeFileDiff,
     worktreeMerge,
     worktreeRemove,
     formatCodexQuota,
@@ -28,6 +29,7 @@ const {
     discoverSshConfigHosts,
     parseReviewDecision,
     normalizeApprovalMode,
+    evaluateSafeApprovalFastPath,
     spillAsyncJobOutput,
     TOOL_LIST,
     TURN_IDLE_TIMEOUT,
@@ -302,11 +304,12 @@ if (process.argv[2] === 'wire') {
         }
     });
 
-    test('3-mode approval: manual prompts user for main, delegates peer approval to main agent, and falls back safely', async () => {
+    test('3-mode approval: safe fast-path allows read-only & in-worktree edits transparently, escalates everything else directly to user with zero hidden AI calls', async () => {
         const events = [];
-        let reviewReply = '{"allow": true, "reason": "只读查询安全"}';
-        let reviewError = null;
+        let reviewerSpawned = false;
+        let userApprovalCount = 0;
         let peerAllowedResults = [];
+        const wtDir = path.join(os.tmpdir(), 'baton-fastpath-wt');
 
         const ws = {
             id: '33000000000000000000000000000000',
@@ -314,7 +317,7 @@ if (process.argv[2] === 'wire') {
             directory: os.tmpdir(),
             panes: [
                 { id: 'antigravity', agent: 'Antigravity', name: 'Antigravity', isMain: true },
-                { id: 'codex', agent: 'Codex', name: 'Codex', isMain: false }
+                { id: 'codex', agent: 'Codex', name: 'Codex', isMain: false, worktreePath: wtDir, worktreeBranch: 'baton/codex-wt' }
             ],
             preferences: { antigravity: { approval: 'manual' }, codex: { approval: 'manual' } },
             sessionIds: {}
@@ -323,34 +326,32 @@ if (process.argv[2] === 'wire') {
         let coordinator;
         coordinator = new Coordinator(event => {
             events.push(event);
-            if (event.type === 'approval') coordinator.approvalDecision(event.id, event.pane === 'codex');
-        }, 'fixture', (pane, workspace, observer, mcp, resolver, extras) => {
-            if (extras?.reviewerMode) {
-                return {
-                    async connect() { this.sessionId = 'reviewer'; },
-                    async prompt() { if (reviewError) throw reviewError; return reviewReply; },
-                    close() {}
-                };
+            if (event.type === 'approval') {
+                userApprovalCount++;
+                coordinator.approvalDecision(event.id, event.pane === 'codex' && event.kind === 'edit');
             }
+        }, 'fixture', (pane, workspace, observer, mcp, resolver, extras) => {
+            if (extras?.reviewerMode) reviewerSpawned = true;
             return {
                 async connect() { this.sessionId = pane.id; },
                 async prepareSettings(prefs) { return { approvalMode: normalizeApprovalMode(prefs?.approval) }; },
                 async prompt() {
                     if (pane.id === 'antigravity') {
-                        const mainDecision = await observer('approval', { kind: 'execute', text: 'rm -rf /tmp/demo' });
-                        assert.equal(mainDecision, false);
+                        const mainDanger = await observer('approval', { kind: 'execute', command: 'rm -rf /tmp/demo', text: 'rm -rf /tmp/demo' });
+                        assert.equal(mainDanger, false);
                         await coordinator.tool(ws.id, 'antigravity', 'ask_agent', { agent: 'Codex', message: 'step1' });
                         return 'main done';
                     }
-                    reviewReply = '{"allow": true, "reason": "只读查看状态"}';
-                    reviewError = null;
-                    peerAllowedResults.push(await observer('approval', { kind: 'execute', text: 'git status' }));
-
-                    reviewReply = '{"allow": false, "reason": "不允许删除文件"}';
-                    peerAllowedResults.push(await observer('approval', { kind: 'delete', text: 'rm -rf src' }));
-
-                    reviewError = new Error('主 Agent 暂时不可用');
-                    peerAllowedResults.push(await observer('approval', { kind: 'edit', text: 'edit app.js' }));
+                    // 1. Safe read-only command -> fast-path allow (no user prompt)
+                    peerAllowedResults.push(await observer('approval', { kind: 'execute', command: 'git status', text: 'git status' }));
+                    // 2. Chained command with && -> must NOT hit fast-path -> user prompt (denied)
+                    peerAllowedResults.push(await observer('approval', { kind: 'execute', command: 'git status && rm -rf src', text: 'git status && rm -rf src' }));
+                    // 3. Edit strictly inside Worktree -> fast-path allow (no user prompt)
+                    peerAllowedResults.push(await observer('approval', { kind: 'edit', paths: [path.join(wtDir, 'src', 'app.js')], text: 'edit src/app.js' }));
+                    // 4. Edit escaping outside Worktree -> must NOT hit fast-path -> user prompt (allowed by fixture)
+                    peerAllowedResults.push(await observer('approval', { kind: 'edit', paths: [path.join(wtDir, '..', 'outside.js')], text: 'edit ../outside.js' }));
+                    // 5. Delete action -> must NOT hit fast-path -> user prompt (denied)
+                    peerAllowedResults.push(await observer('approval', { kind: 'delete', paths: [path.join(wtDir, 'src', 'app.js')], text: 'delete src/app.js' }));
                     return 'peer done';
                 },
                 close() {}
@@ -358,12 +359,14 @@ if (process.argv[2] === 'wire') {
         });
 
         await coordinator.fromUser({ workspace: ws, id: 'run1', pane: 'antigravity', text: 'test approvals' });
-        assert.deepEqual(peerAllowedResults, [true, false, true]);
-        const logs = events.filter(e => e.type === 'approvalLog');
-        assert.equal(logs.length, 3);
-        assert.equal(logs[0].allow, true);
-        assert.equal(logs[1].allow, false);
-        assert.equal(logs[2].fallback, true);
+        assert.equal(reviewerSpawned, false, 'must never spawn hidden AI reviewer session');
+        assert.deepEqual(peerAllowedResults, [true, false, true, true, false]);
+        // User prompted for: main rm -rf (1) + peer chained cmd (1) + peer outside edit (1) + peer delete (1) = 4
+        assert.equal(userApprovalCount, 4);
+        const fastLogs = events.filter(e => e.type === 'approvalLog' && e.fastPath === true);
+        assert.equal(fastLogs.length, 2);
+        assert.equal(fastLogs[0].allow, true);
+        assert.equal(fastLogs[1].allow, true);
     });
 
     test('quota formatters, stderr sanitization, and Codex thread/list discovery', async () => {
@@ -1752,5 +1755,137 @@ if (process.argv[2] === 'wire') {
         ws.orchestrator = { maxAutoPeers: 8, autoSpawnEnabled: true };
         await assert.rejects(session.prompt('first', null, null, {}), /本轮未完成/);
         assert.match(input[0].text, /Updated user orchestration policy:[\s\S]*\/8/);
+    });
+
+    test('ACP injects roleInstructions once on first turn, avoids re-injection on later turns, and only sends incremental policy delta when edited', async () => {
+        const ws = {
+            id: '66000000000000000000000000000000',
+            main: 'antigravity',
+            directory: os.tmpdir(),
+            panes: [{ id: 'antigravity', agent: 'Antigravity', name: 'Antigravity', isMain: true }],
+            orchestrator: { maxAutoPeers: 3, autoSpawnEnabled: true }
+        };
+        const sentPrompts = [];
+        const session = new AgentSession(ws.panes[0], ws, () => true, null,
+            () => ({ protocol: 'acp', command: 'mock', args: [], cwd: os.tmpdir() }));
+        session.peer = {
+            notify() {},
+            async call(method, params) {
+                if (method === 'initialize') return { agentCapabilities: {} };
+                if (method === 'session/new') return { sessionId: 'acp-sess-1' };
+                if (method === 'session/prompt') {
+                    sentPrompts.push(params.prompt.map(item => item.text).join(''));
+                    session.event('session/update', {
+                        sessionId: 'acp-sess-1',
+                        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok-' + sentPrompts.length } }
+                    });
+                    return { stopReason: 'end_turn' };
+                }
+                return {};
+            }
+        };
+        session.sessionId = await session.openAcp();
+
+        // Turn 1: full roleInstructions injected once
+        await session.prompt('turn 1', null, null, {});
+        assert.match(sentPrompts[0], /\[Collaboration Chat context\]/);
+        assert.match(sentPrompts[0], /You own the task end-to-end/);
+
+        // Turn 2: zero repeated context injection (KV cache friendly)
+        await session.prompt('turn 2', null, null, {});
+        assert.equal(sentPrompts[1], 'turn 2');
+
+        // Turn 3 after policy edit: only concise incremental policy update
+        ws.orchestrator = { maxAutoPeers: 7, autoSpawnEnabled: true };
+        await session.prompt('turn 3', null, null, {});
+        assert.match(sentPrompts[2], /Updated user orchestration policy:[\s\S]*\/7/);
+        assert.doesNotMatch(sentPrompts[2], /You own the task end-to-end/);
+
+        // Turn 4 with unchanged policy: back to zero repeated injection
+        await session.prompt('turn 4', null, null, {});
+        assert.equal(sentPrompts[3], 'turn 4');
+    });
+
+    test('Worktree status returns per-file numstat and worktreeFileDiff fetches single-file diff on demand with traversal guard', async () => {
+        const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-filediff-'));
+        try {
+            const git = args => execFileSync('git', args, { cwd: tmpRepo, stdio: 'pipe' });
+            git(['init', '-b', 'main']);
+            git(['config', 'user.name', 'Test']);
+            git(['config', 'user.email', 'test@example.com']);
+            fs.writeFileSync(path.join(tmpRepo, 'a.txt'), 'line1\nline2\n');
+            fs.writeFileSync(path.join(tmpRepo, 'b.txt'), 'alpha\n');
+            git(['add', '.']);
+            git(['commit', '-m', 'init']);
+
+            const created = await worktreeCreate(tmpRepo, 'codex', 'Codex');
+            fs.writeFileSync(path.join(created.worktreePath, 'a.txt'), 'line1\nline2-edited\nline3\n');
+            fs.writeFileSync(path.join(created.worktreePath, 'new-file.txt'), 'hello\nworld\n');
+
+            const st = await worktreeStatus(created.worktreePath, null, process.env, tmpRepo);
+            assert.ok(Array.isArray(st.fileStats));
+            const aStat = st.fileStats.find(item => item.path === 'a.txt');
+            assert.ok(aStat);
+            assert.equal(aStat.added, 2);
+            assert.equal(aStat.removed, 1);
+            assert.equal(st.totalAdded, 2);
+            assert.equal(st.totalRemoved, 1);
+
+            const singleA = await worktreeFileDiff(created.worktreePath, 'a.txt', null, process.env, tmpRepo);
+            assert.match(singleA.diff, /\+line2-edited/);
+            assert.match(singleA.diff, /\+line3/);
+            assert.doesNotMatch(singleA.diff, /new-file\.txt/);
+
+            const singleNew = await worktreeFileDiff(created.worktreePath, 'new-file.txt', null, process.env, tmpRepo);
+            assert.match(singleNew.diff, /\+hello/);
+            assert.match(singleNew.diff, /\+world/);
+
+            await assert.rejects(worktreeFileDiff(created.worktreePath, '../secret.txt', null, process.env, tmpRepo), /上级目录跳转/);
+            await worktreeRemove(tmpRepo, created.worktreePath, created.branch);
+        } finally {
+            fs.rmSync(tmpRepo, { recursive: true, force: true });
+        }
+    });
+
+    test('generateHandoff reuses live session to write structured handoff memo and reports clean fallback error if unavailable', async () => {
+        const events = [];
+        const prompted = [];
+        const ws = {
+            id: '77000000000000000000000000000000',
+            main: 'codex',
+            directory: os.tmpdir(),
+            panes: [{ id: 'codex', agent: 'Codex', name: 'Codex', isMain: true }],
+            preferences: {},
+            sessionIds: { codex: 'sess-live' }
+        };
+        const coordinator = new Coordinator(event => events.push(event), 'fixture', () => ({
+            async connect(oldId) { this.sessionId = oldId || 'sess-live'; },
+            async prompt(text, origin, roster, opts) {
+                prompted.push({ text, skipRoleContext: opts?.skipRoleContext });
+                return '1. 目标：重构模块\n2. 已改文件：src/a.cs';
+            },
+            close() {}
+        }));
+
+        await coordinator.generateHandoff({
+            id: 'hoff-1',
+            workspace: ws,
+            pane: 'codex',
+            reason: '准备切入独立 Worktree'
+        });
+
+        const res = events.find(e => e.type === 'handoffResult' && e.run === 'hoff-1');
+        assert.ok(res);
+        assert.equal(res.ok, true);
+        assert.equal(res.source, 'agent');
+        assert.match(res.summary, /重构模块/);
+        assert.equal(prompted[0].skipRoleContext, true);
+
+        // Without bound session -> clean ok: false for local fallback
+        const wsUnbound = { ...ws, id: '88000000000000000000000000000000', sessionIds: {} };
+        await coordinator.generateHandoff({ id: 'hoff-2', workspace: wsUnbound, pane: 'codex', reason: 'test' });
+        const res2 = events.find(e => e.type === 'handoffResult' && e.run === 'hoff-2');
+        assert.ok(res2);
+        assert.equal(res2.ok, false);
     });
 }

@@ -821,11 +821,9 @@ namespace CollaborationChatPreview
             }
             else
             {
-                approvalCaption.Text = Data.IsMain ? "由我审" : "主代审";
+                approvalCaption.Text = "由我审";
                 ApprovalButton.SetResourceReference(Control.ForegroundProperty, "TransferBrush");
-                ApprovalButton.ToolTip = Data.IsMain
-                    ? "审批模式：由我审批（主 Agent 敏感操作弹窗由你确认）\n点击切换"
-                    : "审批模式：由我审批（副 Agent 敏感操作转交主 Agent 独立审阅，异常时降级弹窗由你兜底）\n点击切换";
+                ApprovalButton.ToolTip = "审批模式：由我审批（本地安全规则放行只读探查与 Worktree 隔离目录内编辑，其余操作一律由你亲自确认 · 零隐性模型调用）\n点击切换";
             }
         }
 

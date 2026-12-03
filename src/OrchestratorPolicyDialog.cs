@@ -155,7 +155,7 @@ namespace CollaborationChatPreview
         };
 
         private static readonly Tuple<string, string>[] ApprovalChoices = {
-            Tuple.Create("manual", "由我审批（主控代审）"),
+            Tuple.Create("manual", "由我审批（安全规则 + 人工确认）"),
             Tuple.Create("auto", "自动审批（Harness 原生）"),
             Tuple.Create("bypass", "无需审批（全自动放行）")
         };

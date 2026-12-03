@@ -1,11 +1,11 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
-using System.Windows.Input;
 using System.Windows.Media;
 
 namespace CollaborationChatPreview
@@ -20,6 +20,15 @@ namespace CollaborationChatPreview
             public int Removed;
         }
 
+        private sealed class FileStatItem
+        {
+            public string Path;
+            public string Status;
+            public int Added;
+            public int Removed;
+            public bool Binary;
+        }
+
         private readonly Window window;
         private readonly TextBlock summaryText;
         private readonly Border statsBadge;
@@ -31,18 +40,20 @@ namespace CollaborationChatPreview
         private readonly Button mergeCleanButton;
         private readonly Button mergeButton;
         private readonly Button removeButton;
-        private readonly Action<string, Action<bool, IDictionary<string, object>>> onCommand;
+        private readonly Action<string, string, Action<bool, IDictionary<string, object>>> onCommand;
         private readonly Action onCleaned;
         private readonly List<Button> fileButtons = new List<Button>();
-        private readonly List<DiffSection> parsedSections = new List<DiffSection>();
+        private readonly List<DiffSection> parsedSummarySections = new List<DiffSection>();
+        private readonly Dictionary<string, string> fileDiffCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private string rawDiffText = "";
         private string selectedFileFilter;
+        private int fileRequestToken;
         private bool busy;
         private bool mutating;
         private bool mergedOnce;
 
         public WorktreeDiffDialog(Window owner, string paneName, string branch, string worktreePath, string baseDir,
-            Action<string, Action<bool, IDictionary<string, object>>> onCommand, Action onCleaned)
+            Action<string, string, Action<bool, IDictionary<string, object>>> onCommand, Action onCleaned)
         {
             this.onCommand = onCommand;
             this.onCleaned = onCleaned;
@@ -130,9 +141,9 @@ namespace CollaborationChatPreview
             DockPanel.SetDock(footer, Dock.Bottom);
             root.Children.Add(footer);
 
-            // Master-detail split: clickable file navigator on left, line-numbered diff viewer on right
+            // Master-detail split: clickable file navigator with per-file numstat on left, on-demand diff viewer on right
             var bodyGrid = new Grid();
-            bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(240), MinWidth = 180 });
+            bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(256), MinWidth = 190 });
             bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
             bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
@@ -146,7 +157,7 @@ namespace CollaborationChatPreview
             filePanel.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
 
             var fileDock = new DockPanel { LastChildFill = true };
-            var fileHeading = SurfaceMenus.Text("变更文件列表", "MutedBrush", 11, true);
+            var fileHeading = SurfaceMenus.Text("变更文件（点击按需读取完整 Diff）", "MutedBrush", 10.8, true);
             fileHeading.Margin = new Thickness(6, 3, 6, 6);
             DockPanel.SetDock(fileHeading, Dock.Top);
             fileDock.Children.Add(fileHeading);
@@ -221,11 +232,23 @@ namespace CollaborationChatPreview
             }
         }
 
+        private static int ReadInt(IDictionary<string, object> bag, string key)
+        {
+            if (bag == null) return 0;
+            object val;
+            if (!bag.TryGetValue(key, out val) || val == null) return 0;
+            if (val is int) return (int)val;
+            int parsed;
+            return int.TryParse(val.ToString(), out parsed) ? parsed : 0;
+        }
+
         private void LoadDiff()
         {
             if (busy) return;
-            SetBusy(true, "正在读取 Worktree 变更与 Diff…");
-            onCommand("status", (ok, payload) =>
+            fileDiffCache.Clear();
+            fileRequestToken++;
+            SetBusy(true, "正在读取 Worktree 变更与行数统计…");
+            onCommand("status", null, (ok, payload) =>
             {
                 if (!window.IsLoaded) return;
                 SetBusy(false);
@@ -242,18 +265,53 @@ namespace CollaborationChatPreview
                 fileButtons.Clear();
                 selectedFileFilter = null;
 
-                var files = new List<string>();
-                object rawFiles;
-                if (payload != null && payload.TryGetValue("files", out rawFiles) && rawFiles is System.Collections.IEnumerable)
+                var statItems = new List<FileStatItem>();
+                object rawStats;
+                if (payload != null && payload.TryGetValue("fileStats", out rawStats) && rawStats is IEnumerable)
                 {
-                    foreach (object f in (System.Collections.IEnumerable)rawFiles)
-                        if (f is string && !string.IsNullOrWhiteSpace((string)f)) files.Add((string)f);
+                    foreach (object item in (IEnumerable)rawStats)
+                    {
+                        var dict = item as IDictionary<string, object>;
+                        if (dict == null) continue;
+                        string p = dict.ContainsKey("path") ? dict["path"] as string : null;
+                        if (string.IsNullOrWhiteSpace(p)) continue;
+                        statItems.Add(new FileStatItem
+                        {
+                            Path = p,
+                            Status = (dict.ContainsKey("status") ? dict["status"] as string : null) ?? "M",
+                            Added = ReadInt(dict, "added"),
+                            Removed = ReadInt(dict, "removed"),
+                            Binary = dict.ContainsKey("binary") && Equals(dict["binary"], true)
+                        });
+                    }
                 }
-                rawDiffText = payload != null && payload.ContainsKey("diff") ? (payload["diff"] as string ?? "") : "";
-                ParseDiffSections(rawDiffText);
+                if (statItems.Count == 0)
+                {
+                    object rawFiles;
+                    if (payload != null && payload.TryGetValue("files", out rawFiles) && rawFiles is IEnumerable)
+                    {
+                        foreach (object f in (IEnumerable)rawFiles)
+                        {
+                            string line = f as string;
+                            if (string.IsNullOrWhiteSpace(line)) continue;
+                            string code;
+                            string p = ParseFileEntry(line, out code);
+                            statItems.Add(new FileStatItem { Path = p, Status = code });
+                        }
+                    }
+                }
 
-                int totalAdd = parsedSections.Sum(s => s.Added);
-                int totalDel = parsedSections.Sum(s => s.Removed);
+                rawDiffText = payload != null && payload.ContainsKey("diff") ? (payload["diff"] as string ?? "") : "";
+                parsedSummarySections.Clear();
+                parsedSummarySections.AddRange(ParseDiffSections(rawDiffText));
+
+                int totalAdd = ReadInt(payload, "totalAdded");
+                int totalDel = ReadInt(payload, "totalRemoved");
+                if (totalAdd == 0 && totalDel == 0)
+                {
+                    totalAdd = parsedSummarySections.Sum(s => s.Added);
+                    totalDel = parsedSummarySections.Sum(s => s.Removed);
+                }
                 if (totalAdd > 0 || totalDel > 0)
                 {
                     addedStatText.Text = "+" + totalAdd;
@@ -267,23 +325,22 @@ namespace CollaborationChatPreview
 
                 object truncated;
                 bool isTruncated = payload != null && payload.TryGetValue("truncated", out truncated) && Equals(truncated, true);
-                summaryText.Text = (files.Count == 0
+                summaryText.Text = (statItems.Count == 0
                     ? "相对合并基点及当前工作区未检测到变更"
-                    : string.Format("共检测到 {0} 个变更文件（含已提交差异）", files.Count))
-                    + (isTruncated ? " · Diff 已截断" : "");
-                summaryText.SetResourceReference(TextBlock.ForegroundProperty, files.Count == 0 ? "MutedBrush" : "CompleteBrush");
+                    : string.Format("共检测到 {0} 个变更文件（含已提交差异）", statItems.Count))
+                    + (isTruncated ? " · 汇总预览已截断（点击左侧单文件按需查看完整内容）" : "");
+                summaryText.SetResourceReference(TextBlock.ForegroundProperty, statItems.Count == 0 ? "MutedBrush" : "CompleteBrush");
 
-                if (files.Count > 0)
+                if (statItems.Count > 0)
                 {
-                    AddFileNavButton(null, "ALL", "全部变更文件 (" + files.Count + ")", null);
-                    foreach (string line in files)
+                    AddFileNavButton(null, "ALL", "全部变更预览 (" + statItems.Count + ")", null, 0, 0, false);
+                    foreach (FileStatItem item in statItems)
                     {
-                        string statusCode;
-                        string path = ParseFileEntry(line, out statusCode);
-                        string fileName = Path.GetFileName(path);
-                        string dirName = Path.GetDirectoryName(path);
+                        string fileName = Path.GetFileName(item.Path);
+                        string dirName = Path.GetDirectoryName(item.Path);
                         if (!string.IsNullOrEmpty(dirName)) dirName = dirName.Replace('\\', '/');
-                        AddFileNavButton(path, statusCode, string.IsNullOrEmpty(fileName) ? path : fileName, dirName);
+                        AddFileNavButton(item.Path, item.Status, string.IsNullOrEmpty(fileName) ? item.Path : fileName,
+                            dirName, item.Added, item.Removed, item.Binary);
                     }
                     HighlightSelectedFileButton();
                 }
@@ -294,7 +351,7 @@ namespace CollaborationChatPreview
                     fileList.Children.Add(empty);
                 }
 
-                RenderFilteredDiff();
+                RenderSummaryDiff();
             });
         }
 
@@ -311,7 +368,7 @@ namespace CollaborationChatPreview
             return trimmed;
         }
 
-        private void AddFileNavButton(string filePath, string statusCode, string primaryLabel, string subPath)
+        private void AddFileNavButton(string filePath, string statusCode, string primaryLabel, string subPath, int added, int removed, bool binary)
         {
             var dock = new DockPanel { LastChildFill = true };
             string codeBrush = statusCode == "A" || statusCode == "??" ? "CompleteBrush"
@@ -334,13 +391,40 @@ namespace CollaborationChatPreview
             DockPanel.SetDock(codeBadge, Dock.Left);
             dock.Children.Add(codeBadge);
 
+            if (filePath != null && (binary || added > 0 || removed > 0))
+            {
+                var statPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(5, 0, 0, 0) };
+                if (binary)
+                {
+                    statPanel.Children.Add(SurfaceMenus.Text("bin", "MutedBrush", 9.8, true));
+                }
+                else
+                {
+                    if (added > 0)
+                    {
+                        var a = SurfaceMenus.Text("+" + added, "DiffAddTextBrush", 10, true);
+                        a.FontFamily = new FontFamily("Cascadia Code, Consolas");
+                        statPanel.Children.Add(a);
+                    }
+                    if (removed > 0)
+                    {
+                        var r = SurfaceMenus.Text("-" + removed, "DiffDelTextBrush", 10, true);
+                        r.FontFamily = new FontFamily("Cascadia Code, Consolas");
+                        if (added > 0) r.Margin = new Thickness(4, 0, 0, 0);
+                        statPanel.Children.Add(r);
+                    }
+                }
+                DockPanel.SetDock(statPanel, Dock.Right);
+                dock.Children.Add(statPanel);
+            }
+
             var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             var nameText = SurfaceMenus.Text(primaryLabel, "TextBrush", 11.8, filePath == null);
             nameText.TextTrimming = TextTrimming.CharacterEllipsis;
             textStack.Children.Add(nameText);
             if (!string.IsNullOrWhiteSpace(subPath))
             {
-                var dirText = SurfaceMenus.Text(subPath, "MutedBrush", 10.2);
+                var dirText = SurfaceMenus.Text(subPath, "MutedBrush", 10);
                 dirText.TextTrimming = TextTrimming.CharacterEllipsis;
                 textStack.Children.Add(dirText);
             }
@@ -353,17 +437,44 @@ namespace CollaborationChatPreview
                 HorizontalContentAlignment = HorizontalAlignment.Stretch,
                 Padding = new Thickness(6, 5, 6, 5),
                 Margin = new Thickness(0, 0, 0, 3),
-                ToolTip = filePath ?? "显示全部文件的完整 Diff",
+                ToolTip = filePath ?? "显示汇总预览 Diff",
                 DataContext = filePath
             };
-            btn.Click += (s, e) =>
-            {
-                selectedFileFilter = filePath;
-                HighlightSelectedFileButton();
-                RenderFilteredDiff();
-            };
+            btn.Click += (s, e) => SelectFile(filePath);
             fileButtons.Add(btn);
             fileList.Children.Add(btn);
+        }
+
+        private void SelectFile(string filePath)
+        {
+            selectedFileFilter = filePath;
+            HighlightSelectedFileButton();
+            if (string.IsNullOrEmpty(filePath))
+            {
+                RenderSummaryDiff();
+                return;
+            }
+            string cached;
+            if (fileDiffCache.TryGetValue(filePath, out cached))
+            {
+                RenderDiffSections(ParseDiffSections(cached), cached);
+                return;
+            }
+            int token = ++fileRequestToken;
+            RenderPlainMessage("正在按需读取「" + filePath + "」的完整 Diff…");
+            onCommand("fileDiff", filePath, (ok, payload) =>
+            {
+                if (!window.IsLoaded || token != fileRequestToken) return;
+                if (!ok)
+                {
+                    string err = payload != null && payload.ContainsKey("text") ? payload["text"] as string : "读取单文件 Diff 失败";
+                    RenderPlainMessage(err);
+                    return;
+                }
+                string diff = payload != null && payload.ContainsKey("diff") ? (payload["diff"] as string ?? "") : "";
+                fileDiffCache[filePath] = diff;
+                RenderDiffSections(ParseDiffSections(diff), diff);
+            });
         }
 
         private void HighlightSelectedFileButton()
@@ -376,11 +487,11 @@ namespace CollaborationChatPreview
             }
         }
 
-        private void ParseDiffSections(string diff)
+        private static List<DiffSection> ParseDiffSections(string diff)
         {
-            parsedSections.Clear();
+            var result = new List<DiffSection>();
             string normalized = (diff ?? "").Replace("\r\n", "\n");
-            if (string.IsNullOrWhiteSpace(normalized)) return;
+            if (string.IsNullOrWhiteSpace(normalized)) return result;
             string[] lines = normalized.Split('\n');
             DiffSection current = null;
             foreach (string line in lines)
@@ -389,17 +500,18 @@ namespace CollaborationChatPreview
                 {
                     string path = ExtractPathFromDiffHeader(line);
                     current = new DiffSection { Path = path };
-                    parsedSections.Add(current);
+                    result.Add(current);
                 }
                 else if (current == null)
                 {
                     current = new DiffSection { Path = "" };
-                    parsedSections.Add(current);
+                    result.Add(current);
                 }
                 current.Lines.Add(line);
                 if (line.StartsWith("+") && !line.StartsWith("+++")) current.Added++;
                 else if (line.StartsWith("-") && !line.StartsWith("---")) current.Removed++;
             }
+            return result;
         }
 
         private static string ExtractPathFromDiffHeader(string header)
@@ -418,32 +530,17 @@ namespace CollaborationChatPreview
             diffViewer.Document = doc;
         }
 
-        private void RenderFilteredDiff()
+        private void RenderSummaryDiff()
         {
-            if (parsedSections.Count == 0)
-            {
-                RenderPlainMessage(string.IsNullOrWhiteSpace(rawDiffText) ? "暂无文本 Diff 内容。" : rawDiffText);
-                return;
-            }
+            RenderDiffSections(parsedSummarySections, rawDiffText);
+        }
 
-            List<DiffSection> targets;
-            if (string.IsNullOrEmpty(selectedFileFilter))
+        private void RenderDiffSections(List<DiffSection> targets, string fallbackRaw)
+        {
+            if (targets == null || targets.Count == 0)
             {
-                targets = parsedSections;
-            }
-            else
-            {
-                string norm = selectedFileFilter.Replace('\\', '/');
-                targets = parsedSections.Where(sec =>
-                    !string.IsNullOrEmpty(sec.Path) &&
-                    (string.Equals(sec.Path.Replace('\\', '/'), norm, StringComparison.OrdinalIgnoreCase)
-                     || sec.Path.Replace('\\', '/').EndsWith("/" + norm, StringComparison.OrdinalIgnoreCase)
-                     || norm.EndsWith("/" + sec.Path.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase))).ToList();
-                if (targets.Count == 0)
-                {
-                    RenderPlainMessage("未在文本 Diff 中找到「" + selectedFileFilter + "」（可能是未追踪新文件或二进制变更）。");
-                    return;
-                }
+                RenderPlainMessage(string.IsNullOrWhiteSpace(fallbackRaw) ? "暂无文本 Diff 内容。" : fallbackRaw);
+                return;
             }
 
             var doc = new FlowDocument { PagePadding = new Thickness(0), ColumnWidth = double.PositiveInfinity };
@@ -464,10 +561,7 @@ namespace CollaborationChatPreview
                     var hDock = new DockPanel { LastChildFill = true };
                     var stat = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
                     if (sec.Added > 0)
-                    {
-                        var a = SurfaceMenus.Text("+" + sec.Added, "DiffAddTextBrush", 11, true);
-                        stat.Children.Add(a);
-                    }
+                        stat.Children.Add(SurfaceMenus.Text("+" + sec.Added, "DiffAddTextBrush", 11, true));
                     if (sec.Removed > 0)
                     {
                         var r = SurfaceMenus.Text("-" + sec.Removed, "DiffDelTextBrush", 11, true);
@@ -496,13 +590,9 @@ namespace CollaborationChatPreview
                     bool isHunk = line.StartsWith("@@");
 
                     if (isHunk)
-                    {
                         lineNo = ParseHunkStartLine(line);
-                    }
                     else if (!line.StartsWith("+++") && !line.StartsWith("---") && !line.StartsWith("index ") && !isDel)
-                    {
                         lineNo++;
-                    }
 
                     string gutter = isHunk || line.StartsWith("+++") || line.StartsWith("---") || line.StartsWith("index ")
                         ? "     "
@@ -557,7 +647,7 @@ namespace CollaborationChatPreview
                 null, cleanAfter ? "合并并清理" : "开始合并", "取消")) return;
             mutating = true;
             SetBusy(true, cleanAfter ? "正在合并并清理 Worktree…" : "正在合并到主工作区…");
-            onCommand(cleanAfter ? "mergeClean" : "merge", (ok, payload) =>
+            onCommand(cleanAfter ? "mergeClean" : "merge", null, (ok, payload) =>
             {
                 mutating = false;
                 if (ok && cleanAfter)
@@ -597,7 +687,7 @@ namespace CollaborationChatPreview
             if (!SurfaceDialog.Confirm(window, title, body, null, "确认清理", "取消", !mergedOnce)) return;
             mutating = true;
             SetBusy(true, "正在清理 Worktree…");
-            onCommand(mergedOnce ? "cleanupMerged" : "remove", (ok, payload) =>
+            onCommand(mergedOnce ? "cleanupMerged" : "remove", null, (ok, payload) =>
             {
                 mutating = false;
                 if (ok) onCleaned();

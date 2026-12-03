@@ -221,7 +221,7 @@ namespace CollaborationChatPreview
         {
             if (msg == null || msg.FromUser) return BubbleKind.Standard;
             string sp = msg.Speaker ?? "";
-            if (sp == "协作工具" || sp == "协作工具 · 自动唤醒" || sp == "连接状态" || sp == "审批记录" || sp == "主 Agent 审批")
+            if (sp == "协作工具" || sp == "协作工具 · 自动唤醒" || sp == "连接状态" || sp == "审批记录" || sp == "主 Agent 审批" || sp == "安全规则")
                 return BubbleKind.SystemEvent;
             if (sp.EndsWith(" · 进展", StringComparison.Ordinal))
                 return BubbleKind.Progress;
@@ -243,11 +243,11 @@ namespace CollaborationChatPreview
         {
             string sp = msg.Speaker ?? "系统";
             string iconName = sp == "连接状态" ? "alert"
-                : sp.IndexOf("审批", StringComparison.Ordinal) >= 0 ? "shield"
+                : sp.IndexOf("审批", StringComparison.Ordinal) >= 0 || sp == "安全规则" ? "shield"
                 : sp.IndexOf("唤醒", StringComparison.Ordinal) >= 0 ? "zap"
                 : "info";
             string iconBrush = sp == "连接状态" ? "AttentionBrush"
-                : sp.IndexOf("审批", StringComparison.Ordinal) >= 0 ? "TransferBrush"
+                : sp.IndexOf("审批", StringComparison.Ordinal) >= 0 || sp == "安全规则" ? "CompleteBrush"
                 : "MutedBrush";
 
             var pill = new Border
