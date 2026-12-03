@@ -2334,17 +2334,16 @@ class AgentSession {
         return this.catalog;
     }
 
-    approvalChoices(isMain) {
+    approvalChoices() {
         const supportsNativeAuto = this.agent === 'Codex' || this.agent === 'Antigravity' || this.agent === 'WorkBuddy';
         return [
-            { value: 'manual', label: '由我审批（安全规则 + 人工确认）' },
-            { value: 'auto', label: supportsNativeAuto ? '自动审批（原生）' : '自动审批（按工具默认）' },
+            { value: 'manual', label: '由我审批' },
+            { value: 'auto', label: '自动审批', tooltip: supportsNativeAuto ? undefined : '此工具使用默认审批规则。' },
             { value: 'bypass', label: '无需审批' }
         ];
     }
 
     async settingsFields(preferences = {}, refresh = false) {
-        const isMain = this.paneId === this.workspace.main;
         const currentApproval = normalizeApprovalMode(preferences.approval);
         if (this.definition.protocol === 'codex') {
             const { models, modes, access } = await this.codexCatalog(refresh);
@@ -2360,7 +2359,7 @@ class AgentSession {
                 settingField('access', preferences.access || defaults.activePermissionProfile?.id ||
                     ({ readOnly: ':read-only', workspaceWrite: ':workspace', dangerFullAccess: ':danger-full-access' })[defaults.sandbox?.type],
                     access.filter(profile => profile.allowed === true).map(profile => ({ value: profile.id, label: ACCESS_NAMES[profile.id] || profile.name || profile.id }))),
-                settingField('approval', currentApproval, this.approvalChoices(isMain))
+                settingField('approval', currentApproval, this.approvalChoices())
             ];
             return fields.filter(field => field.choices.length);
         }
@@ -2379,7 +2378,7 @@ class AgentSession {
         if (this.acpModes?.availableModes?.length && !fields.some(field => field.id === 'mode'))
             fields.push(settingField('mode', this.acpModes.currentModeId,
                 this.acpModes.availableModes.map(mode => ({ value: mode.id, label: MODE_NAMES[mode.id] || mode.name })), 'session/set_mode'));
-        fields.push(settingField('approval', currentApproval, this.approvalChoices(isMain)));
+        fields.push(settingField('approval', currentApproval, this.approvalChoices()));
         return fields;
     }
 

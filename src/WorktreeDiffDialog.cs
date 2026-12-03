@@ -158,7 +158,7 @@ namespace CollaborationChatPreview
             filePanel.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
 
             var fileDock = new DockPanel { LastChildFill = true };
-            var fileHeading = SurfaceMenus.Text("变更文件（点击按需读取完整 Diff）", "MutedBrush", 10.8, true);
+            var fileHeading = SurfaceMenus.Text("变更文件", "MutedBrush", 10.8, true);
             fileHeading.Margin = new Thickness(6, 3, 6, 6);
             DockPanel.SetDock(fileHeading, Dock.Top);
             fileDock.Children.Add(fileHeading);
@@ -838,7 +838,7 @@ namespace CollaborationChatPreview
                 fileDiffCache.Clear();
                 parsedFileCache.Clear();
                 LoadDiff();
-                summaryText.Text = msg + "（可点击左下角「清理已合并 Worktree」移除临时分支）";
+                summaryText.Text = msg;
                 summaryText.SetResourceReference(TextBlock.ForegroundProperty, "CompleteBrush");
             });
         }

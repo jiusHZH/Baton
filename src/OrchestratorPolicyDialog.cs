@@ -182,9 +182,9 @@ namespace CollaborationChatPreview
         };
 
         private static readonly Tuple<string, string>[] ApprovalChoices = {
-            Tuple.Create("manual", "由我审批（安全规则 + 人工确认）"),
-            Tuple.Create("auto", "自动审批（Harness 原生）"),
-            Tuple.Create("bypass", "无需审批（全自动放行）")
+            Tuple.Create("manual", "由我审批"),
+            Tuple.Create("auto", "自动审批"),
+            Tuple.Create("bypass", "无需审批")
         };
 
         public OrchestratorPolicyDialog(Window owner, OrchestratorPolicy current, Action<OrchestratorPolicy> onSave)
@@ -456,8 +456,9 @@ namespace CollaborationChatPreview
             row1.Children.Add(prioWrap);
 
             var modelWrap = new StackPanel();
-            modelWrap.Children.Add(SmallCaption("默认推荐模型（支持模糊匹配）"));
+            modelWrap.Children.Add(SmallCaption("默认模型"));
             var modelBox = SingleLineBox(PaneView.AgentName(draft.Agent) + " 默认模型", draft.DefaultModel);
+            modelBox.ToolTip = "支持模糊匹配";
             modelBox.TextChanged += (s, e) =>
             {
                 string sanitized = (modelBox.Text ?? "").Replace("\r", "").Replace("\n", "");

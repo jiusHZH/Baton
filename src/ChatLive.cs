@@ -943,7 +943,7 @@ namespace CollaborationChatPreview
             bool supportsNativeAuto = pane.Data.Agent == AgentKind.Codex || pane.Data.Agent == AgentKind.Antigravity || pane.Data.Agent == AgentKind.WorkBuddy;
             var menu = CreateMenu(pane.ApprovalButton);
             menu.Width = 316;
-            menu.Tag = SurfaceMenus.Heading(pane.Name + " 审批权限", "零隐性模型调用 · 透明本地安全规则");
+            menu.Tag = SurfaceMenus.Heading(pane.Name + " 审批权限");
             AddMenuItem(menu, "由我审批", () => SetPaneApproval(pane, "manual"), current == "manual");
             var autoApproval = AddMenuItem(menu, "自动审批", () => SetPaneApproval(pane, "auto"), current == "auto");
             if (!supportsNativeAuto) autoApproval.ToolTip = "此工具使用默认审批规则。";
@@ -958,7 +958,7 @@ namespace CollaborationChatPreview
             pane.RefreshApprovalCaption();
             RememberWorkspace();
             SyncVisibleAgents();
-            string label = mode == "bypass" ? "无需审批" : mode == "auto" ? "自动审批" : "由我审批（安全规则 + 人工确认）";
+            string label = mode == "bypass" ? "无需审批" : mode == "auto" ? "自动审批" : "由我审批";
             SetStatus(pane.Name + " 审批模式已设为：" + label);
         }
 
@@ -999,7 +999,7 @@ namespace CollaborationChatPreview
                 if (item.Status == "sending" || item.Status == "running") item.Status = "cancelled";
             }
             UpdateSshButton();
-            SetStatus(workspace.ProjectDirectory == null ? "就绪 · 拖动窗格间分隔线可自由调整大小" : "项目 · " + workspace.ProjectDirectory);
+            SetStatus(workspace.ProjectDirectory == null ? "就绪" : "项目 · " + workspace.ProjectDirectory);
         }
 
         private CollaborationExchange LastExchange(string paneId)
@@ -1314,12 +1314,12 @@ namespace CollaborationChatPreview
             var anchor = Element<Button>("ProjectButton");
             var menu = CreateMenu(anchor);
             menu.Width = 330;
-            menu.Tag = SurfaceMenus.Heading("主工作区与常用项目", workspace.ProjectDirectory ?? "默认无项目目录（适合日常对话）");
+            menu.Tag = SurfaceMenus.Heading("主工作区与常用项目", workspace.ProjectDirectory ?? "未指定项目目录");
             bool changeable = liveTurns.Count == 0 && pendingAgentSettings.Count == 0 && connectionRun == null && workspace.Panes.All(pane => string.IsNullOrEmpty(pane.SessionId));
             if (changeable)
             {
                 AddMenuItem(menu, "选择本机项目目录…", ChooseProjectDirectory);
-                if (workspace.ProjectDirectory != null) AddMenuItem(menu, "恢复默认（无指定项目目录）", () => SetProjectDirectory(null));
+                if (workspace.ProjectDirectory != null) AddMenuItem(menu, "清除项目目录", () => SetProjectDirectory(null));
             }
             else menu.Items.Add(new MenuItem { Header = "新建对话后可更改主工作区目录", IsEnabled = false });
             menu.Items.Add(new Separator());
@@ -1329,7 +1329,7 @@ namespace CollaborationChatPreview
             if (recent.Count > 0)
             {
                 menu.Items.Add(new Separator());
-                menu.Items.Add(SurfaceMenus.SectionMenuItem("常用项目（自动从历史与 Codex 发现）"));
+                menu.Items.Add(SurfaceMenus.SectionMenuItem("常用项目"));
                 foreach (KnownProject proj in recent)
                 {
                     KnownProject target = proj;

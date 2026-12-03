@@ -55,6 +55,7 @@ namespace CollaborationChatPreview
 
             var buttons = new DockPanel { LastChildFill = false, Margin = new Thickness(0, 12, 0, 0) };
             testButton = Button("测试连接");
+            testButton.ToolTip = "验证免密登录并检测已安装的 Harness。项目路径留空时自动探测远端主目录。";
             testButton.Click += (sender, args) => RunTest();
             DockPanel.SetDock(testButton, Dock.Left);
             buttons.Children.Add(testButton);
@@ -183,7 +184,8 @@ namespace CollaborationChatPreview
                 CornerRadius = new CornerRadius(8),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(9, 7, 9, 7),
-                Margin = new Thickness(0, 10, 0, 0)
+                Margin = new Thickness(0, 10, 0, 0),
+                Visibility = Visibility.Collapsed
             };
             statusBanner.SetResourceReference(Border.BackgroundProperty, "EventBgBrush");
             statusBanner.SetResourceReference(Border.BorderBrushProperty, "EventBorderBrush");
@@ -197,7 +199,7 @@ namespace CollaborationChatPreview
             };
             DockPanel.SetDock(statusIconHost, Dock.Left);
             statusDock.Children.Add(statusIconHost);
-            statusText = SurfaceMenus.Text("选好主机后可点“测试连接”，验证免密登录、自动探测远端目录与已安装的 Harness。", "MutedBrush", 11.5);
+            statusText = SurfaceMenus.Text("", "MutedBrush", 11.5);
             statusText.TextWrapping = TextWrapping.Wrap;
             statusDock.Children.Add(statusText);
             statusBanner.Child = statusDock;
@@ -229,7 +231,7 @@ namespace CollaborationChatPreview
                 if (target != null)
                 {
                     ApplyDiscoveredHost(target, false);
-                    SetStatus("已选中 ~/.ssh/config 中的主机「" + target.Alias + "」，请确认远端目录或直接点击“测试连接”。", "TransferBrush");
+                    SetStatus("已选中主机「" + target.Alias + "」。", "TransferBrush");
                     return;
                 }
             }
@@ -247,7 +249,7 @@ namespace CollaborationChatPreview
             {
                 SetStatus(discoveredHosts.Count > 0
                     ? "已刷新 ~/.ssh/config，共识别到 " + discoveredHosts.Count + " 个主机配置。"
-                    : "未在 ~/.ssh/config 中发现可用 Host 配置，你可以直接在下方手动填写自定义配置。", "MutedBrush");
+                    : "未发现 SSH 主机预设。", "MutedBrush");
             }
         }
 
@@ -282,12 +284,13 @@ namespace CollaborationChatPreview
 
         private void UpdatePresetSummary()
         {
+            presetDetailText.Visibility = selectedDiscovered == null ? Visibility.Collapsed : Visibility.Visible;
             if (selectedDiscovered != null)
             {
                 presetSelectLabel.Text = selectedDiscovered.DisplayLabel();
                 presetSelectButton.ToolTip = "来源：" + selectedDiscovered.ShortSource() + "\n目标：" + selectedDiscovered.EndpointSummary();
                 string portHint = string.IsNullOrWhiteSpace(selectedDiscovered.Port)
-                    ? "端口留空将使用默认端口（22），如需临时覆盖可在下方填写"
+                    ? "默认端口 22"
                     : "config 已指定端口 " + selectedDiscovered.Port;
                 presetDetailText.Text = "来源 " + selectedDiscovered.ShortSource() + " · " + selectedDiscovered.EndpointSummary() + " · " + portHint;
                 presetDetailText.SetResourceReference(TextBlock.ForegroundProperty, "TransferBrush");
@@ -296,20 +299,14 @@ namespace CollaborationChatPreview
             {
                 bool hasCustom = !string.IsNullOrWhiteSpace(hostBox.Text);
                 presetSelectLabel.Text = hasCustom
-                    ? "自定义配置（手动输入）"
-                    : "已识别 " + discoveredHosts.Count + " 个 ~/.ssh/config 主机 — 点击选择";
-                presetSelectButton.ToolTip = "点击从本机 ~/.ssh/config 选择主机，或继续使用手动自定义配置";
-                presetDetailText.Text = hasCustom
-                    ? "当前使用手动自定义 SSH 配置；仍可随时从上方下拉切回 ~/.ssh/config 中的 " + discoveredHosts.Count + " 个已识别主机。"
-                    : "点击上方下拉即可一键选用 ~/.ssh/config 中的主机，或直接在下方手动填写。";
-                presetDetailText.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+                    ? "自定义配置"
+                    : "已识别 " + discoveredHosts.Count + " 个主机";
+                presetSelectButton.ToolTip = "~/.ssh/config 中的主机";
             }
             else
             {
-                presetSelectLabel.Text = "未检测到 ~/.ssh/config 主机（使用自定义配置）";
+                presetSelectLabel.Text = "未检测到 SSH 主机预设";
                 presetSelectButton.ToolTip = "未在 ~/.ssh/config 或系统 ssh_config 中检测到具名 Host 条目";
-                presetDetailText.Text = "未在 ~/.ssh/config 中检测到具名 Host 条目，请直接在下方填写自定义 Host / 端口。";
-                presetDetailText.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
             }
         }
 
@@ -326,7 +323,7 @@ namespace CollaborationChatPreview
             SurfaceMenus.Apply(menu, presetSelectButton);
             menu.Tag = SurfaceMenus.Heading("自动识别的 SSH Config",
                 discoveredHosts.Count > 0
-                    ? "共发现 " + discoveredHosts.Count + " 个主机（自动解析 ~/.ssh/config 与 Include）"
+                    ? "共发现 " + discoveredHosts.Count + " 个主机"
                     : "未在 ~/.ssh/config 发现具名 Host");
 
             foreach (DiscoveredSshHost host in discoveredHosts)
@@ -344,7 +341,7 @@ namespace CollaborationChatPreview
                 item.Click += (sender, args) =>
                 {
                     ApplyDiscoveredHost(captured, true);
-                    SetStatus("已选用 ~/.ssh/config 主机「" + captured.Alias + "」（" + captured.EndpointSummary() + "）。", "TransferBrush");
+                    SetStatus("已选用主机「" + captured.Alias + "」。", "TransferBrush");
                 };
                 menu.Items.Add(item);
             }
@@ -355,7 +352,7 @@ namespace CollaborationChatPreview
             bool isCustom = selectedDiscovered == null;
             var customItem = new MenuItem
             {
-                Header = "自定义 SSH 配置（手动输入 Host / 端口）",
+                Header = "自定义配置",
                 IsCheckable = isCustom,
                 IsChecked = isCustom
             };
@@ -447,6 +444,7 @@ namespace CollaborationChatPreview
 
         private void SetStatus(string text, string brush)
         {
+            statusBanner.Visibility = Visibility.Visible;
             statusText.Text = text;
             statusText.SetResourceReference(TextBlock.ForegroundProperty, brush);
             string iconName = brush == "CompleteBrush" ? "check"
@@ -463,7 +461,7 @@ namespace CollaborationChatPreview
             if (!ValidateDraft(draft, false, true)) return;
             testing = true;
             testButton.IsEnabled = browseButton.IsEnabled = false;
-            SetStatus("正在通过 ssh.exe 测试连接并检查远端目录和 Harness…", "TransferBrush");
+            SetStatus("正在测试 SSH 连接…", "TransferBrush");
             onTest(draft, (ok, message, detectedDirectory) =>
             {
                 if (!window.IsLoaded) return;

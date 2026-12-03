@@ -117,18 +117,17 @@ namespace CollaborationChatPreview
                 : Enumerable.Empty<IDictionary<string, object>>();
         }
 
-        private static string CurrentChoice(IDictionary<string, object> field)
+        private static IDictionary<string, object> CurrentChoice(IDictionary<string, object> field)
         {
             string current = Read(field, "current");
-            var selected = Objects(field, "choices").FirstOrDefault(choice => Read(choice, "value") == current);
-            return selected == null ? null : Read(selected, "label");
+            return Objects(field, "choices").FirstOrDefault(choice => Read(choice, "value") == current);
         }
 
         private static string SettingsSummary(IEnumerable<IDictionary<string, object>> fields)
         {
             return string.Join(" · ", fields.Where(field => Read(field, "id") == "model" || Read(field, "id") == "effort" || Read(field, "id") == "access" ||
                 (Read(field, "id") == "mode" && Read(field, "current") != "default"))
-                .Select(CurrentChoice).Where(label => !string.IsNullOrEmpty(label)));
+                .Select(field => Read(CurrentChoice(field), "label")).Where(label => !string.IsNullOrEmpty(label)));
         }
 
         private void FillAgentSettingsMenu(PaneView pane, ContextMenu menu, List<IDictionary<string, object>> fields, string error = null)
@@ -137,7 +136,9 @@ namespace CollaborationChatPreview
             menu.Items.Clear();
             foreach (var field in fields)
             {
-                var row = new MenuItem { Header = Read(field, "label"), InputGestureText = CurrentChoice(field) ?? "选择",
+                var choice = CurrentChoice(field);
+                var row = new MenuItem { Header = Read(field, "label"), InputGestureText = Read(choice, "label") ?? "选择",
+                    ToolTip = Read(choice, "tooltip"),
                     StaysOpenOnClick = true };
                 row.Click += (sender, args) => ShowAgentChoices(pane, menu, fields, field);
                 menu.Items.Add(row);
@@ -171,7 +172,7 @@ namespace CollaborationChatPreview
             {
                 string value = Read(choice, "value");
                 string label = Read(choice, "label");
-                var item = new MenuItem { Header = label, IsCheckable = value == current, IsChecked = value == current,
+                var item = new MenuItem { Header = label, IsCheckable = value == current, IsChecked = value == current, ToolTip = Read(choice, "tooltip"),
                     StaysOpenOnClick = true };
                 item.Click += (sender, args) =>
                 {

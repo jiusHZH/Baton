@@ -504,10 +504,7 @@ namespace CollaborationChatPreview
                 foreach (PaneView pane in views.Values) pane.SetExpanded(false);
                 RenderLayout();
                 RememberWorkspace();
-                string msg = IsCanvasMode()
-                    ? "已切换为可缩放节点画布（拖顶栏移动卡片 · 四角/四边调大小 · Ctrl+滚轮缩放）"
-                    : "已切换为主副分屏布局（左侧主控，右侧副窗格）";
-                SetStatus(msg);
+                SetStatus(IsCanvasMode() ? "已切换到节点画布" : "已切换到主副分屏");
             });
         }
 
@@ -861,7 +858,7 @@ namespace CollaborationChatPreview
             if (!addButton.IsEnabled) return;
             var menu = CreateMenu(addButton);
             menu.Width = 296;
-            menu.Tag = SurfaceMenus.Heading("添加并发窗格", string.Format("已打开 {0} / {1}（支持同种 Harness 多开）", visiblePanes.Count, PaneLimit));
+            menu.Tag = SurfaceMenus.Heading("添加并发窗格", string.Format("已打开 {0} / {1}", visiblePanes.Count, PaneLimit));
             foreach (AgentKind agent in Agents)
             {
                 int count = visiblePanes.Count(pane => pane.Agent == agent);
@@ -911,7 +908,7 @@ namespace CollaborationChatPreview
             UpdatePanes();
             SelectPane(pane);
             ScheduleAutoConnect(new[] { pane.Id });
-            SetStatus("已添加并发窗格：" + pane.DisplayName + "（正在自动连接并载入默认模型偏好）");
+            SetStatus("已添加窗格：" + pane.DisplayName);
         }
 
         private void RestoreClosedPane(ChatPane pane)
@@ -1649,8 +1646,7 @@ namespace CollaborationChatPreview
 
         private void RenamePane(PaneView pane)
         {
-            string renamed = SurfaceDialog.PromptText(this, "重命名窗格",
-                "自定义便于识别的窗格名称（例如：Antigravity 审阅、Codex 后端）：", pane.Name, "保存", "取消");
+            string renamed = SurfaceDialog.PromptText(this, "重命名窗格", null, pane.Name, "保存", "取消");
             if (string.IsNullOrWhiteSpace(renamed)) return;
             string clean = renamed.Trim();
             if (workspace.Panes.Any(p => p != pane.Data && !p.IsClosed && string.Equals(PaneView.PaneTitle(p), clean, StringComparison.OrdinalIgnoreCase)))
