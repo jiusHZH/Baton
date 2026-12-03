@@ -6,7 +6,7 @@
 
 Give one task to a lead agent. It delegates work according to your model policy, runs peers in parallel, and brings their results back into the conversation. Peer agents can work in separate Git worktrees so you can review each diff and decide what to merge.
 
-[Quick start](#quick-start) · [Common workflows](#common-workflows) · [Development and contributing](#development-and-contributing)
+[Download for Windows](https://github.com/jiusHZH/Baton/releases/latest) · [Quick start](#quick-start) · [Common workflows](#common-workflows) · [Development and contributing](#development-and-contributing)
 
 ## Workspace views
 
@@ -32,6 +32,8 @@ Give one task to a lead agent. It delegates work according to your model policy,
 
 ## Quick start
 
+Download the Windows ZIP from [GitHub Releases](https://github.com/jiusHZH/Baton/releases/latest), extract it, and open `Baton.exe`.
+
 ### Requirements
 
 - 64-bit Windows 10 or 11 with .NET Framework 4.8 and [Node.js](https://nodejs.org/) 20 or later.
@@ -45,7 +47,7 @@ Give one task to a lead agent. It delegates work according to your model policy,
 | [CodeBuddy CLI (WorkBuddy)](https://www.codebuddy.ai/docs/cli/README) | `codebuddy --acp` |
 | [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) | `dsh --profile acp` |
 
-### Build and launch
+### Build from source
 
 Clone the repository or download and extract the source archive. From the repository root, run the following in Windows PowerShell.
 

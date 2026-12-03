@@ -6,7 +6,7 @@
 
 在一个对话里交给主控 Agent 一项任务，由它按你的模型策略分工、并行派发并汇总结果。副 Agent 可以使用独立的 Git Worktree，你可以逐个查看差异，再决定如何合并。
 
-[快速开始](#快速开始) · [常用操作](#常用操作) · [开发与贡献](#开发与贡献)
+[下载 Windows 版](https://github.com/jiusHZH/Baton/releases/latest) · [快速开始](#快速开始) · [常用操作](#常用操作) · [开发与贡献](#开发与贡献)
 
 ## 工作区预览
 
@@ -32,6 +32,8 @@
 
 ## 快速开始
 
+从 [GitHub Releases](https://github.com/jiusHZH/Baton/releases/latest) 下载 Windows ZIP，解压后双击 `Baton.exe`。
+
 ### 环境要求
 
 - Windows 10 或 11（64 位），安装 .NET Framework 4.8 和 [Node.js](https://nodejs.org/) 20 或更新版本。
@@ -45,7 +47,7 @@
 | [CodeBuddy CLI (WorkBuddy)](https://www.codebuddy.ai/docs/zh/cli/installation) | `codebuddy --acp` |
 | [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) | `dsh --profile acp` |
 
-### 构建并启动
+### 从源码构建
 
 克隆仓库或下载并解压源码，然后在仓库根目录打开 Windows PowerShell。
 
