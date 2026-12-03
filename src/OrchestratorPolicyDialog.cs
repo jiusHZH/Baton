@@ -89,12 +89,35 @@ namespace CollaborationChatPreview
 
             public void Select(T target, bool notify = false)
             {
-                Tuple<T, string> match = options.FirstOrDefault(item => EqualityComparer<T>.Default.Equals(item.Item1, target))
-                    ?? options.FirstOrDefault();
-                if (match == null) return;
-                Value = match.Item1;
-                labelText.Text = match.Item2;
-                Button.ToolTip = match.Item2;
+                bool isString = typeof(T) == typeof(string);
+                Tuple<T, string> match = options.FirstOrDefault(item =>
+                {
+                    if (isString)
+                        return string.Equals(item.Item1 as string, target as string, StringComparison.OrdinalIgnoreCase);
+                    return EqualityComparer<T>.Default.Equals(item.Item1, target);
+                });
+                if (match != null)
+                {
+                    Value = match.Item1;
+                    labelText.Text = match.Item2;
+                    Button.ToolTip = match.Item2;
+                }
+                else
+                {
+                    string raw = target == null ? "" : target.ToString();
+                    if (string.IsNullOrEmpty(raw) && options.Count > 0)
+                    {
+                        Value = options[0].Item1;
+                        labelText.Text = options[0].Item2;
+                        Button.ToolTip = options[0].Item2;
+                    }
+                    else
+                    {
+                        Value = target;
+                        labelText.Text = raw + " (自定义)";
+                        Button.ToolTip = raw;
+                    }
+                }
                 if (notify && OnChanged != null) OnChanged(Value);
             }
 
@@ -109,10 +132,13 @@ namespace CollaborationChatPreview
                     FontSize = 12.5
                 };
                 SurfaceMenus.Apply(menu, Button);
+                bool isString = typeof(T) == typeof(string);
                 foreach (Tuple<T, string> option in options)
                 {
                     Tuple<T, string> captured = option;
-                    bool selected = EqualityComparer<T>.Default.Equals(Value, captured.Item1);
+                    bool selected = isString
+                        ? string.Equals(Value as string, captured.Item1 as string, StringComparison.OrdinalIgnoreCase)
+                        : EqualityComparer<T>.Default.Equals(Value, captured.Item1);
                     var item = new MenuItem
                     {
                         Header = captured.Item2,
@@ -123,6 +149,7 @@ namespace CollaborationChatPreview
                     item.Click += (sender, args) => Select(captured.Item1, true);
                     menu.Items.Add(item);
                 }
+                menu.Closed += (sender, args) => { if (Button.ContextMenu == menu) Button.ContextMenu = null; };
                 Button.ContextMenu = menu;
                 menu.IsOpen = true;
             }
@@ -397,9 +424,10 @@ namespace CollaborationChatPreview
             DockPanel.SetDock(icon, Dock.Left);
             header.Children.Add(icon);
 
+            AgentCatalog.Entry roleMeta = AgentCatalog.Get(draft.Agent);
             var titleStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             titleStack.Children.Add(SurfaceMenus.Text(PaneView.AgentName(draft.Agent), "TextBrush", 14.5, true));
-            titleStack.Children.Add(SurfaceMenus.Text(AgentCatalog.Get(draft.Agent).FullName, "MutedBrush", 11));
+            titleStack.Children.Add(SurfaceMenus.Text(roleMeta != null ? roleMeta.FullName : "", "MutedBrush", 11));
             DockPanel.SetDock(titleStack, Dock.Left);
             header.Children.Add(titleStack);
 
@@ -430,7 +458,17 @@ namespace CollaborationChatPreview
             var modelWrap = new StackPanel();
             modelWrap.Children.Add(SmallCaption("默认推荐模型（支持模糊匹配）"));
             var modelBox = SingleLineBox(PaneView.AgentName(draft.Agent) + " 默认模型", draft.DefaultModel);
-            modelBox.TextChanged += (s, e) => { draft.DefaultModel = (modelBox.Text ?? "").Trim(); SyncNavSummary(draft); };
+            modelBox.TextChanged += (s, e) =>
+            {
+                string sanitized = (modelBox.Text ?? "").Replace("\r", "").Replace("\n", "");
+                if (!string.Equals(sanitized, modelBox.Text, StringComparison.Ordinal))
+                {
+                    modelBox.Text = sanitized;
+                    modelBox.CaretIndex = sanitized.Length;
+                }
+                draft.DefaultModel = sanitized.Trim();
+                SyncNavSummary(draft);
+            };
             modelWrap.Children.Add(modelBox);
             Grid.SetColumn(modelWrap, 2);
             row1.Children.Add(modelWrap);
@@ -466,7 +504,12 @@ namespace CollaborationChatPreview
             descBox.TextChanged += (s, e) => { draft.Description = descBox.Text ?? ""; };
             stack.Children.Add(descBox);
 
-            roleDetailHost.Child = stack;
+            roleDetailHost.Child = new ScrollViewer
+            {
+                Content = stack,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+            };
         }
 
         private void Commit()
@@ -525,7 +568,7 @@ namespace CollaborationChatPreview
 
         private static TextBox SingleLineBox(string name, string initial)
         {
-            var box = new TextBox { Text = initial ?? "", FontSize = 12.5, Padding = new Thickness(8, 5, 8, 5), BorderThickness = new Thickness(1), MinHeight = 30 };
+            var box = new TextBox { Text = initial ?? "", MaxLength = 128, FontSize = 12.5, Padding = new Thickness(8, 5, 8, 5), BorderThickness = new Thickness(1), MinHeight = 30 };
             box.SetResourceReference(FrameworkElement.StyleProperty, "EditorTextBox");
             box.SetResourceReference(Control.BackgroundProperty, "InputBrush");
             box.SetResourceReference(Control.ForegroundProperty, "TextBrush");

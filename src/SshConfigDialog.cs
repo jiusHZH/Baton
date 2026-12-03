@@ -35,11 +35,12 @@ namespace CollaborationChatPreview
 
         public SshConfigDialog(Window owner, SshConfig current, bool canApplyAll,
             Action<SshConfig, Action<bool, string, string>> onTest, Action<SshConfig, bool> onSave,
-            string preselectHost = null)
+            string preselectHost = null, Action onClosed = null)
         {
             this.onTest = onTest;
             this.onSave = onSave;
             window = SurfaceDialog.NewWindow(owner, "SSH / WSL 远程环境配置", 540);
+            if (onClosed != null) window.Closed += (sender, args) => onClosed();
             Border frame = SurfaceDialog.Frame();
             var content = new DockPanel { LastChildFill = true };
 
@@ -402,6 +403,11 @@ namespace CollaborationChatPreview
                 SetStatus("请填写或选择 SSH Host（如 ~/.ssh/config 别名或 user@127.0.0.1）。", "AttentionBrush");
                 return false;
             }
+            if (draft.Host.StartsWith("-", StringComparison.Ordinal) || draft.Host.Any(c => char.IsWhiteSpace(c) || char.IsControl(c)))
+            {
+                SetStatus("SSH Host 不能以 - 开头，且不能包含空格或控制字符。", "AttentionBrush");
+                return false;
+            }
             if (!string.IsNullOrEmpty(draft.Port))
             {
                 int port;
@@ -417,9 +423,9 @@ namespace CollaborationChatPreview
                 SetStatus("远端项目目录必须是以 / 开头的 Linux 绝对路径（也可先留空并点击“测试连接”自动探测远端 $HOME）。", "AttentionBrush");
                 return false;
             }
-            if (!draft.Directory.StartsWith("/", StringComparison.Ordinal))
+            if (draft.Directory.Any(char.IsControl) || !draft.Directory.StartsWith("/", StringComparison.Ordinal))
             {
-                SetStatus("远端项目目录必须是以 / 开头的 Linux 绝对路径（例如 /home/zihenghe/project）。", "AttentionBrush");
+                SetStatus("远端项目目录必须是以 / 开头的有效 Linux 绝对路径，且不能包含控制字符。", "AttentionBrush");
                 return false;
             }
             return true;

@@ -47,12 +47,12 @@ namespace CollaborationChatPreview
             DockPanel.SetDock(defaultButton, Dock.Left);
             buttons.Children.Add(defaultButton);
             saveButton = Button("保存", true);
-            saveButton.Click += async (sender, args) => await Validate(true);
+            saveButton.Click += (sender, args) => RunValidation(true);
             DockPanel.SetDock(saveButton, Dock.Right);
             buttons.Children.Add(saveButton);
             detectButton = Button("检测路径");
             detectButton.Margin = new Thickness(0, 0, 4, 0);
-            detectButton.Click += async (sender, args) => await Validate(false);
+            detectButton.Click += (sender, args) => RunValidation(false);
             DockPanel.SetDock(detectButton, Dock.Right);
             buttons.Children.Add(detectButton);
             var close = Button("关闭");
@@ -146,8 +146,8 @@ namespace CollaborationChatPreview
         {
             pathLabel.Text = "程序或启动脚本路径";
             distributionGroup.Visibility = Visibility.Collapsed;
-            path.Text = entry.Path ?? "";
-            distribution.Text = "";
+            path.Text = entry != null ? (entry.Path ?? "") : "";
+            distribution.Text = entry != null ? (entry.Distribution ?? "") : "";
             ResetStatus();
         }
 
@@ -155,7 +155,8 @@ namespace CollaborationChatPreview
         {
             string value = path.Text.Trim();
             if (value.Length >= 2 && value[0] == '"' && value[value.Length - 1] == '"') value = value.Substring(1, value.Length - 2);
-            return new AgentLaunchSettings { Agent = selected, Path = value, Distribution = null };
+            string distro = string.IsNullOrWhiteSpace(distribution.Text) ? null : distribution.Text.Trim();
+            return new AgentLaunchSettings { Agent = selected, Path = value, Distribution = distro };
         }
 
         private void ResetStatus()
@@ -172,6 +173,22 @@ namespace CollaborationChatPreview
             foreach (Button item in selectors.Values) item.IsEnabled = !value;
         }
 
+        private async void RunValidation(bool commit)
+        {
+            try
+            {
+                await Validate(commit);
+            }
+            catch (Exception error)
+            {
+                if (!closed)
+                {
+                    status.Text = "检测失败：" + error.Message;
+                    status.SetResourceReference(TextBlock.ForegroundProperty, "AttentionBrush");
+                }
+            }
+        }
+
         private async Task Validate(bool commit)
         {
             if (checking) return;
@@ -181,13 +198,12 @@ namespace CollaborationChatPreview
             status.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
             try
             {
-                LaunchCheck report = await Task.Run(() => NativeAgentPrograms.Check(entry)).ConfigureAwait(false);
-                await window.Dispatcher.InvokeAsync(() => ApplyCheck(entry, report, commit));
+                LaunchCheck report = await Task.Run(() => NativeAgentPrograms.Check(entry));
+                ApplyCheck(entry, report, commit);
             }
             finally
             {
-                if (!window.Dispatcher.HasShutdownStarted)
-                    window.Dispatcher.Invoke(new Action(() => { if (!closed) Busy(false); }));
+                if (!closed) Busy(false);
             }
         }
 

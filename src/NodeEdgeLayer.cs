@@ -32,6 +32,23 @@ namespace CollaborationChatPreview
             public Border Badge;
             public TextBlock BadgeText;
             public string CurrentAnimMode;
+            public string LastStatus;
+            public string LastBrushKey;
+            public string LastBadgeLabel;
+            public string LastTooltip;
+            public Point P0, P1, P2, P3;
+        }
+
+        private static readonly DoubleCollection Dash64 = FreezeDash(6, 4);
+        private static readonly DoubleCollection Dash54 = FreezeDash(5, 4);
+        private static readonly DoubleCollection Dash43 = FreezeDash(4, 3);
+        private static readonly DoubleCollection Dash44 = FreezeDash(4, 4);
+
+        private static DoubleCollection FreezeDash(params double[] values)
+        {
+            var dc = new DoubleCollection(values);
+            dc.Freeze();
+            return dc;
         }
 
         private readonly Dictionary<string, EdgeVisual> visuals = new Dictionary<string, EdgeVisual>(StringComparer.Ordinal);
@@ -106,8 +123,8 @@ namespace CollaborationChatPreview
                     }
                     EdgeTelemetryState state = null;
                     if (states != null) states.TryGetValue(peerId, out state);
-                    UpdateGeometry(visual, mainRect, peerRect, side, slotRatio);
                     UpdateVisualStyle(visual, state);
+                    UpdateGeometry(visual, mainRect, peerRect, side, slotRatio);
                 }
             }
         }
@@ -257,6 +274,11 @@ namespace CollaborationChatPreview
                 p2 = new Point(p3.X - pull, p3.Y);
             }
 
+            visual.P0 = p0;
+            visual.P1 = p1;
+            visual.P2 = p2;
+            visual.P3 = p3;
+
             var figure = new PathFigure { StartPoint = p0, IsClosed = false };
             figure.Segments.Add(new BezierSegment(p1, p2, p3, true));
             var geom = new PathGeometry();
@@ -313,7 +335,7 @@ namespace CollaborationChatPreview
                 brushKey = "TransferBrush";
                 thickness = 2.5;
                 glowOpacity = 0.16;
-                dash = new DoubleCollection(new double[] { 6, 4 });
+                dash = Dash64;
                 animMode = "forward";
             }
             else if (status == "approval")
@@ -321,7 +343,7 @@ namespace CollaborationChatPreview
                 brushKey = "AttentionBrush";
                 thickness = 2.6;
                 glowOpacity = 0.22;
-                dash = new DoubleCollection(new double[] { 5, 4 });
+                dash = Dash54;
                 animMode = "reverse";
             }
             else if (status == "returning")
@@ -329,7 +351,7 @@ namespace CollaborationChatPreview
                 brushKey = "CompleteBrush";
                 thickness = 2.5;
                 glowOpacity = 0.18;
-                dash = new DoubleCollection(new double[] { 6, 4 });
+                dash = Dash64;
                 animMode = "reverse";
             }
             else if (status == "completed")
@@ -343,19 +365,19 @@ namespace CollaborationChatPreview
                 brushKey = "ErrorBrush";
                 thickness = 2.2;
                 glowOpacity = 0.15;
-                dash = new DoubleCollection(new double[] { 4, 3 });
+                dash = Dash43;
             }
             else if (status == "cancelled")
             {
                 brushKey = "AttentionBrush";
                 thickness = 1.8;
-                dash = new DoubleCollection(new double[] { 4, 4 });
+                dash = Dash44;
             }
             else if (status == "offline")
             {
                 brushKey = "MutedBrush";
                 thickness = 1.5;
-                dash = new DoubleCollection(new double[] { 4, 4 });
+                dash = Dash44;
             }
             else if (status == "connected")
             {
@@ -363,14 +385,26 @@ namespace CollaborationChatPreview
                 thickness = 1.8;
             }
 
-            visual.MainPath.SetResourceReference(Shape.StrokeProperty, brushKey);
-            visual.GlowPath.SetResourceReference(Shape.StrokeProperty, brushKey);
-            visual.ArrowHead.SetResourceReference(Shape.StrokeProperty, brushKey);
-            visual.StartDot.SetResourceReference(Shape.StrokeProperty, brushKey);
-            visual.EndDot.SetResourceReference(Shape.StrokeProperty, brushKey);
-            visual.MainPath.StrokeThickness = thickness;
-            visual.GlowPath.Opacity = glowOpacity;
-            visual.MainPath.StrokeDashArray = dash;
+            if (visual.LastStatus != status)
+            {
+                visual.LastStatus = status;
+                visual.MainPath.StrokeThickness = thickness;
+                visual.GlowPath.Opacity = glowOpacity;
+                visual.MainPath.StrokeDashArray = dash;
+            }
+
+            bool brushChanged = visual.LastBrushKey != brushKey;
+            if (brushChanged)
+            {
+                visual.LastBrushKey = brushKey;
+                visual.MainPath.SetResourceReference(Shape.StrokeProperty, brushKey);
+                visual.GlowPath.SetResourceReference(Shape.StrokeProperty, brushKey);
+                visual.ArrowHead.SetResourceReference(Shape.StrokeProperty, brushKey);
+                visual.StartDot.SetResourceReference(Shape.StrokeProperty, brushKey);
+                visual.EndDot.SetResourceReference(Shape.StrokeProperty, brushKey);
+                visual.BadgeText.SetResourceReference(TextBlock.ForegroundProperty, brushKey == "LineBrush" ? "MutedBrush" : brushKey);
+                visual.Badge.SetResourceReference(Border.BorderBrushProperty, brushKey);
+            }
 
             if (visual.CurrentAnimMode != animMode)
             {
@@ -395,19 +429,31 @@ namespace CollaborationChatPreview
             else if (!string.IsNullOrWhiteSpace(badgeLabel) && state != null && !string.IsNullOrWhiteSpace(state.WorktreeBranch))
                 badgeLabel = badgeLabel + " · " + ShortBranch(state.WorktreeBranch);
 
-            if (!string.IsNullOrWhiteSpace(badgeLabel))
-            {
-                visual.BadgeText.Text = badgeLabel;
-                visual.BadgeText.SetResourceReference(TextBlock.ForegroundProperty, brushKey == "LineBrush" ? "MutedBrush" : brushKey);
-                visual.Badge.SetResourceReference(Border.BorderBrushProperty, brushKey);
-                visual.Badge.ToolTip = state != null && !string.IsNullOrWhiteSpace(state.Detail)
+            string normalizedBadge = string.IsNullOrWhiteSpace(badgeLabel) ? "" : badgeLabel;
+            string tooltip = !string.IsNullOrWhiteSpace(normalizedBadge)
+                ? (state != null && !string.IsNullOrWhiteSpace(state.Detail)
                     ? state.Detail
-                    : "点击聚焦此副窗格或查看 Worktree Diff";
-                visual.Badge.Visibility = Visibility.Visible;
-            }
-            else
+                    : "点击聚焦此副窗格或查看 Worktree Diff")
+                : "";
+
+            if (visual.LastBadgeLabel != normalizedBadge)
             {
-                visual.Badge.Visibility = Visibility.Collapsed;
+                visual.LastBadgeLabel = normalizedBadge;
+                if (normalizedBadge.Length > 0)
+                {
+                    visual.BadgeText.Text = normalizedBadge;
+                    visual.Badge.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    visual.Badge.Visibility = Visibility.Collapsed;
+                }
+            }
+
+            if (visual.LastTooltip != tooltip)
+            {
+                visual.LastTooltip = tooltip;
+                visual.Badge.ToolTip = tooltip.Length > 0 ? tooltip : null;
             }
         }
 
@@ -424,6 +470,90 @@ namespace CollaborationChatPreview
             visual.MainPath.BeginAnimation(Shape.StrokeDashOffsetProperty, null);
             visual.MainPath.StrokeDashOffset = 0;
             visual.CurrentAnimMode = "none";
+        }
+
+        public void PlayMessageFlight(string peerPaneId, bool reverse = false)
+        {
+            EdgeVisual visual;
+            if (string.IsNullOrEmpty(peerPaneId) || !visuals.TryGetValue(peerPaneId, out visual)) return;
+
+            Point a0 = reverse ? visual.P3 : visual.P0;
+            Point a1 = reverse ? visual.P2 : visual.P1;
+            Point a2 = reverse ? visual.P1 : visual.P2;
+            Point a3 = reverse ? visual.P0 : visual.P3;
+            if (a0 == a3) return;
+
+            string brushKey = reverse ? "CompleteBrush" : "TransferBrush";
+            string iconName = reverse ? "mail" : "send";
+
+            var rot = new RotateTransform(0);
+            var scale = new ScaleTransform(0.75, 0.75);
+            var tg = new TransformGroup();
+            tg.Children.Add(scale);
+            tg.Children.Add(rot);
+
+            var flyer = new Border
+            {
+                Width = 28,
+                Height = 28,
+                CornerRadius = new CornerRadius(14),
+                BorderThickness = new Thickness(1.4),
+                IsHitTestVisible = false,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = tg,
+                Opacity = 0,
+                Child = UiIcons.Icon(iconName, 14, brushKey, 1.95),
+                Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 12, ShadowDepth = 0, Opacity = 0.45, Color = Colors.Black }
+            };
+            flyer.SetResourceReference(Border.BackgroundProperty, "MenuBrush");
+            flyer.SetResourceReference(Border.BorderBrushProperty, brushKey);
+            Panel.SetZIndex(flyer, 12);
+            Children.Add(flyer);
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            const double durationMs = 920.0;
+            var timer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Render)
+            {
+                Interval = TimeSpan.FromMilliseconds(16)
+            };
+            timer.Tick += (s, e) =>
+            {
+                double rawT = sw.Elapsed.TotalMilliseconds / durationMs;
+                if (rawT >= 1.0)
+                {
+                    timer.Stop();
+                    Children.Remove(flyer);
+                    return;
+                }
+                // Cubic ease-in-out
+                double t = rawT < 0.5 ? 4 * rawT * rawT * rawT : 1 - Math.Pow(-2 * rawT + 2, 3) / 2.0;
+                double u = 1.0 - t;
+                double x = u * u * u * a0.X + 3 * u * u * t * a1.X + 3 * u * t * t * a2.X + t * t * t * a3.X;
+                double y = u * u * u * a0.Y + 3 * u * u * t * a1.Y + 3 * u * t * t * a2.Y + t * t * t * a3.Y;
+                Canvas.SetLeft(flyer, x - 14);
+                Canvas.SetTop(flyer, y - 14);
+
+                if (!reverse)
+                {
+                    // Align paper-plane nose along cubic Bezier tangent B'(t)
+                    double dx = 3 * u * u * (a1.X - a0.X) + 6 * u * t * (a2.X - a1.X) + 3 * t * t * (a3.X - a2.X);
+                    double dy = 3 * u * u * (a1.Y - a0.Y) + 6 * u * t * (a2.Y - a1.Y) + 3 * t * t * (a3.Y - a2.Y);
+                    if (dx * dx + dy * dy > 0.01)
+                    {
+                        double angleDeg = Math.Atan2(dy, dx) * 180.0 / Math.PI;
+                        rot.Angle = angleDeg + 45.0; // send icon points up-right (-45 deg)
+                    }
+                }
+
+                double alpha = rawT < 0.14 ? rawT / 0.14 : (rawT > 0.82 ? (1.0 - rawT) / 0.18 : 1.0);
+                double sc = rawT < 0.16 ? (0.72 + 0.34 * (rawT / 0.16)) : (rawT > 0.82 ? (1.06 - 0.25 * ((rawT - 0.82) / 0.18)) : 1.04);
+                flyer.Opacity = Math.Max(0, Math.Min(1, alpha));
+                scale.ScaleX = sc;
+                scale.ScaleY = sc;
+            };
+            Canvas.SetLeft(flyer, a0.X - 14);
+            Canvas.SetTop(flyer, a0.Y - 14);
+            timer.Start();
         }
     }
 }

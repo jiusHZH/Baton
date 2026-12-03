@@ -4,6 +4,8 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace CollaborationChatPreview
 {
@@ -26,12 +28,157 @@ namespace CollaborationChatPreview
         private static readonly string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         private static readonly string system = Environment.GetFolderPath(Environment.SpecialFolder.System);
         private static readonly string powershell = Path.Combine(system, "WindowsPowerShell", "v1.0", "powershell.exe");
-        private static readonly Lazy<CodexInstallation> codex = new Lazy<CodexInstallation>(FindCodex);
+        private static readonly object codexSync = new object();
+        private static CodexInstallation cachedCodex;
+        private static long codexLastAttemptUtcTicks;
+        private static int codexPreloading;
 
         private sealed class CodexInstallation
         {
             public string AppId;
             public string File;
+            public string InstallLocation;
+        }
+
+        public static void PreloadCodexAsync()
+        {
+            if (Interlocked.CompareExchange(ref codexPreloading, 1, 0) != 0) return;
+            Task.Run(delegate
+            {
+                try { GetCodex(); }
+                finally { Interlocked.Exchange(ref codexPreloading, 0); }
+            });
+        }
+
+        private static CodexInstallation GetCodex()
+        {
+            lock (codexSync)
+            {
+                if (cachedCodex != null) return cachedCodex;
+                long nowTicks = DateTime.UtcNow.Ticks;
+                if (codexLastAttemptUtcTicks != 0 && (nowTicks - codexLastAttemptUtcTicks) < TimeSpan.FromSeconds(15).Ticks)
+                    return null;
+                codexLastAttemptUtcTicks = nowTicks;
+            }
+            CodexInstallation found = FindCodexFast() ?? FindCodex();
+            if (found != null)
+            {
+                lock (codexSync) cachedCodex = found;
+            }
+            return found;
+        }
+
+        private static CodexInstallation FindCodexFast()
+        {
+            try
+            {
+                string packagesRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WindowsApps");
+                string bestDir = null;
+                // 1. Registry AppModel lookup (fast and works even if WindowsApps folder listing is restricted)
+                try
+                {
+                    using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"))
+                    {
+                        if (key != null)
+                        {
+                            string[] names = key.GetSubKeyNames()
+                                .Where(n => n.StartsWith("OpenAI.Codex_", StringComparison.OrdinalIgnoreCase))
+                                .OrderByDescending(n => n, StringComparer.OrdinalIgnoreCase)
+                                .ToArray();
+                            foreach (string sub in names)
+                            {
+                                using (var pkg = key.OpenSubKey(sub))
+                                {
+                                    string rootFolder = pkg == null ? null : pkg.GetValue("PackageRootFolder") as string;
+                                    if (!string.IsNullOrWhiteSpace(rootFolder) && Directory.Exists(rootFolder))
+                                    {
+                                        bestDir = rootFolder;
+                                        string family = pkg.GetValue("PackageFamilyName") as string;
+                                        string exe = ResolveCodexExeInPackage(bestDir);
+                                        if (!string.IsNullOrEmpty(exe))
+                                            return new CodexInstallation
+                                            {
+                                                AppId = string.IsNullOrWhiteSpace(family) ? null : family + "!App",
+                                                File = exe,
+                                                InstallLocation = bestDir
+                                            };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                // 2. Direct WindowsApps directory scan fallback
+                if (bestDir == null && Directory.Exists(packagesRoot))
+                {
+                    foreach (string dir in Directory.EnumerateDirectories(packagesRoot, "OpenAI.Codex_*").OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase))
+                    {
+                        string exe = ResolveCodexExeInPackage(dir);
+                        if (!string.IsNullOrEmpty(exe))
+                            return new CodexInstallation { AppId = null, File = exe, InstallLocation = dir };
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static string ResolveCodexExeInPackage(string installDir)
+        {
+            if (string.IsNullOrWhiteSpace(installDir)) return null;
+            string[] candidates = {
+                Path.Combine(installDir, "app", "Codex.exe"),
+                Path.Combine(installDir, "Codex.exe")
+            };
+            foreach (string c in candidates)
+                if (File.Exists(c)) return c;
+            try
+            {
+                string manifest = Path.Combine(installDir, "AppxManifest.xml");
+                if (File.Exists(manifest))
+                {
+                    string xml = File.ReadAllText(manifest, Encoding.UTF8);
+                    Match m = Regex.Match(xml, @"Executable\s*=\s*""([^""]+\.exe)""", RegexOptions.IgnoreCase);
+                    if (m.Success)
+                    {
+                        string rel = m.Groups[1].Value.Replace('/', '\\');
+                        string full = Path.Combine(installDir, rel);
+                        if (File.Exists(full)) return full;
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        public static string IconAssetPath(AgentKind agent)
+        {
+            if (agent != AgentKind.Codex) return null;
+            CodexInstallation info = GetCodex();
+            string root = info == null ? null : (info.InstallLocation ?? (string.IsNullOrEmpty(info.File) ? null : Path.GetDirectoryName(info.File)));
+            if (string.IsNullOrWhiteSpace(root)) return null;
+            try
+            {
+                string assetsDir = Path.Combine(root, "Assets");
+                if (!Directory.Exists(assetsDir))
+                {
+                    string parent = Path.GetDirectoryName(root);
+                    if (!string.IsNullOrEmpty(parent)) assetsDir = Path.Combine(parent, "Assets");
+                }
+                if (Directory.Exists(assetsDir))
+                {
+                    string[] patterns = { "*Square44x44Logo*targetsize-48*.png", "*Square44x44Logo*scale-200*.png", "*Square44x44Logo*.png", "*StoreLogo*.png", "*Logo*.png" };
+                    foreach (string pat in patterns)
+                    {
+                        string hit = Directory.EnumerateFiles(assetsDir, pat).FirstOrDefault();
+                        if (!string.IsNullOrEmpty(hit)) return hit;
+                    }
+                }
+            }
+            catch { }
+            return null;
         }
 
         public static AgentLaunchSettings Default(AgentKind agent)
@@ -40,7 +187,8 @@ namespace CollaborationChatPreview
             switch (agent)
             {
                 case AgentKind.Codex:
-                    value.Path = codex.Value == null ? "" : codex.Value.File;
+                    CodexInstallation codexInfo = GetCodex();
+                    value.Path = codexInfo == null ? "" : codexInfo.File;
                     break;
                 case AgentKind.Dsh:
                     value.Path = Path.Combine(local, "Programs", "DeepSeek Harness", "DeepSeek Harness.exe");
@@ -103,7 +251,8 @@ namespace CollaborationChatPreview
 
         private static CodexInstallation FindCodex()
         {
-            string query = "$p=Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1; " +
+            string query = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " +
+                "$p=Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1; " +
                 "if($p){$a=(Get-AppxPackageManifest $p).Package.Applications.Application | Where-Object Id -eq 'App' | Select-Object -First 1; " +
                 "if($a){[Console]::WriteLine($p.PackageFamilyName+'!'+$a.Id);[Console]::WriteLine((Join-Path $p.InstallLocation $a.Executable))}}";
             if (!File.Exists(powershell)) return null;
@@ -115,7 +264,7 @@ namespace CollaborationChatPreview
             catch (System.ComponentModel.Win32Exception) { return null; }
             var lines = output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
             if (lines.Length != 2 || !lines[0].StartsWith("OpenAI.Codex_", StringComparison.OrdinalIgnoreCase) || !File.Exists(lines[1])) return null;
-            return new CodexInstallation { AppId = lines[0], File = lines[1] };
+            return new CodexInstallation { AppId = lines[0], File = lines[1], InstallLocation = Path.GetDirectoryName(Path.GetDirectoryName(lines[1])) ?? Path.GetDirectoryName(lines[1]) };
         }
 
         public static LaunchCheck Check(AgentLaunchSettings entry)
@@ -129,9 +278,12 @@ namespace CollaborationChatPreview
                 if (!File.Exists(file)) return Invalid("找不到这个文件。");
                 string extension = Path.GetExtension(file);
                 string terminal = AgentCatalog.TerminalName(entry.Agent);
-                if (terminal != null && string.Equals(extension, ".cmd", StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(file, FindTerminal(terminal), StringComparison.OrdinalIgnoreCase))
-                    return new LaunchCheck(LaunchVerification.Verified, "已识别为本机安装的 " + PaneView.AgentName(entry.Agent) + " CLI。");
+                if (terminal != null && string.Equals(extension, ".cmd", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (string.Equals(file, FindTerminal(terminal), StringComparison.OrdinalIgnoreCase))
+                        return new LaunchCheck(LaunchVerification.Verified, "已识别为本机安装的 " + PaneView.AgentName(entry.Agent) + " CLI。");
+                    return new LaunchCheck(LaunchVerification.Unverified, "这是自定义 .cmd 启动脚本，打开前会显示路径并再次确认。");
+                }
                 if (entry.Agent == AgentKind.Antigravity && string.Equals(extension, ".bat", StringComparison.OrdinalIgnoreCase)) return CheckBatch(file);
                 if (!string.Equals(extension, ".exe", StringComparison.OrdinalIgnoreCase)) return Invalid("请选择这个 Agent 的 .exe 启动文件。");
                 return CheckWindowsProgram(entry.Agent, file);
@@ -151,7 +303,7 @@ namespace CollaborationChatPreview
             string product = (version.ProductName ?? "").Trim();
             string description = (version.FileDescription ?? "").Trim();
             string metadata = product + " " + description;
-            if (Regex.IsMatch(baseName, @"^(?:uninstall|setup|installer|squirrel[.]exe)|webview", RegexOptions.IgnoreCase) ||
+            if (Regex.IsMatch(baseName, @"^(?:uninstall|setup|installer|squirrel|update)|webview", RegexOptions.IgnoreCase) ||
                 Regex.IsMatch(metadata, @"\buninstaller\b", RegexOptions.IgnoreCase)) return Invalid("这是安装或卸载程序，请选择主程序。");
 
             AgentKind detected = DetectProduct(product, description);
@@ -190,22 +342,33 @@ namespace CollaborationChatPreview
 
         public static ProcessStartInfo CreateStartInfo(AgentLaunchSettings entry)
         {
+            string workingDir = "";
+            try { workingDir = Path.GetDirectoryName(entry.Path) ?? ""; } catch (ArgumentException) { }
             if (AgentCatalog.TerminalName(entry.Agent) != null &&
                 string.Equals(Path.GetExtension(entry.Path), ".cmd", StringComparison.OrdinalIgnoreCase))
             {
-                string script = "& " + ShellWord(entry.Path);
-                return new ProcessStartInfo(powershell, "-NoLogo -NoProfile -NoExit -EncodedCommand " + Encode(script)) { UseShellExecute = true };
+                string pathB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(entry.Path));
+                string script = "$t=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + pathB64 + "')); & $t";
+                return new ProcessStartInfo(powershell, "-NoLogo -NoProfile -NoExit -EncodedCommand " + Encode(script))
+                {
+                    UseShellExecute = true,
+                    WorkingDirectory = workingDir
+                };
             }
-            if (entry.Agent == AgentKind.Codex && codex.Value != null &&
-                string.Equals(Path.GetFullPath(entry.Path), Path.GetFullPath(codex.Value.File), StringComparison.OrdinalIgnoreCase))
+            CodexInstallation codexInfo = entry.Agent == AgentKind.Codex ? GetCodex() : null;
+            if (codexInfo != null &&
+                string.Equals(Path.GetFullPath(entry.Path), Path.GetFullPath(codexInfo.File), StringComparison.OrdinalIgnoreCase))
             {
                 string explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
-                return new ProcessStartInfo(explorer, Quote("shell:AppsFolder\\" + codex.Value.AppId)) { UseShellExecute = true };
+                return new ProcessStartInfo(explorer, Quote("shell:AppsFolder\\" + codexInfo.AppId))
+                {
+                    UseShellExecute = true,
+                    WorkingDirectory = workingDir
+                };
             }
-            return new ProcessStartInfo(entry.Path) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(entry.Path) };
+            return new ProcessStartInfo(entry.Path) { UseShellExecute = true, WorkingDirectory = workingDir };
         }
 
-        private static string ShellWord(string text) { return "'" + text.Replace("'", "''") + "'"; }
         private static string Encode(string script) { return Convert.ToBase64String(Encoding.Unicode.GetBytes(script)); }
 
         private static string Quote(string text)
@@ -228,22 +391,51 @@ namespace CollaborationChatPreview
             var start = new ProcessStartInfo(executable, args)
             {
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
             };
             using (Process process = Process.Start(start))
             {
+                if (process == null)
+                {
+                    output = "";
+                    return -1;
+                }
                 var stdout = process.StandardOutput.ReadToEndAsync();
                 var stderr = process.StandardError.ReadToEndAsync();
                 if (!process.WaitForExit(9500))
                 {
-                    try { process.Kill(); } catch (InvalidOperationException) { }
+                    KillProcessTree(process);
+                    Task.WhenAll(stdout, stderr).Wait(1000);
                     output = "";
                     return -1;
                 }
-                output = stdout.GetAwaiter().GetResult().Replace("\0", "").Trim();
-                stderr.GetAwaiter().GetResult();
+                if (!Task.WhenAll(stdout, stderr).Wait(1500))
+                {
+                    output = stdout.IsCompleted ? stdout.Result.Replace("\0", "").Trim() : "";
+                    return process.ExitCode;
+                }
+                output = stdout.Result.Replace("\0", "").Trim();
                 return process.ExitCode;
             }
+        }
+
+        private static void KillProcessTree(Process process)
+        {
+            try
+            {
+                var tk = new ProcessStartInfo(Path.Combine(system, "taskkill.exe"), "/T /F /PID " + process.Id)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                using (Process killer = Process.Start(tk))
+                {
+                    if (killer != null) killer.WaitForExit(2000);
+                }
+            }
+            catch (Exception) { }
+            try { if (!process.HasExited) process.Kill(); } catch (Exception) { }
         }
 
         private static LaunchCheck Invalid(string text) { return new LaunchCheck(LaunchVerification.Invalid, text); }

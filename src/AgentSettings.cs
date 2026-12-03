@@ -19,41 +19,62 @@ namespace CollaborationChatPreview
             if (pane.Data.Agent == AgentKind.None) return;
             if (pane.Data.WorktreeParked) { SetStatus("发送消息恢复泊车会话后可读取原生设置。"); return; }
             if (pendingAgentSettings.ContainsKey(pane.PaneId)) return;
+            if (liveTurns.ContainsKey(pane.PaneId) || pendingFollowups.Contains(pane.PaneId) || connectionRun != null)
+            {
+                SetStatus("请在该窗格空闲时更改设置。");
+                return;
+            }
             var menu = CreateMenu(pane.SettingsButton);
             menu.Width = 296;
             menu.Placement = PlacementMode.Bottom;
             menu.VerticalOffset = 4;
-            RequestAgentSettings(pane, menu, null, null);
-            menu.IsOpen = true;
+            if (RequestAgentSettings(pane, menu, null, null)) menu.IsOpen = true;
         }
 
-        private void RequestAgentSettings(PaneView pane, ContextMenu menu, string key, string value)
+        private bool RequestAgentSettings(PaneView pane, ContextMenu menu, string key, string value)
         {
             string paneId = pane.PaneId;
-            if (pendingAgentSettings.ContainsKey(paneId)) return;
+            if (pendingAgentSettings.ContainsKey(paneId)) return false;
             if (liveTurns.ContainsKey(paneId) || pendingFollowups.Contains(paneId) || connectionRun != null)
             {
                 SetStatus("请在该窗格空闲时更改设置。");
-                return;
+                return false;
             }
             menu.Tag = SurfaceMenus.Heading(pane.Name + " 设置", "当前窗格会话");
             menu.Items.Clear();
             menu.Items.Add(new MenuItem { Header = key == null ? "正在读取原生选项…" : "正在应用选择…", IsEnabled = false });
             string id = Guid.NewGuid().ToString("N");
+            long expectedEpoch = workspaceEpoch;
             pendingAgentSettings[paneId] = id;
             UpdateConnectButton();
+            StartRequestTimeout("settings:" + paneId + ":" + id, 30000, () =>
+            {
+                string currentId;
+                if (workspaceEpoch == expectedEpoch && pendingAgentSettings.TryGetValue(paneId, out currentId) && currentId == id)
+                {
+                    pendingAgentSettings.Remove(paneId);
+                    UpdateConnectButton();
+                    SetStatus("读取或应用 Agent 设置超时（30s）。");
+                    var openMenu = pane.SettingsButton.ContextMenu;
+                    if (openMenu != null && openMenu.IsOpen)
+                        FillAgentSettingsMenu(pane, openMenu, new List<IDictionary<string, object>>(), "请求超时，请重试。");
+                }
+            });
             try
             {
                 bridge.Send(new { type = "agentSettings", id, workspace = BridgeSettings(), pane = paneId, agent = paneId,
                     change = key == null ? null : new { id = key, value } });
+                return true;
             }
             catch (Exception error)
             {
+                CancelRequestTimeout("settings:" + paneId + ":" + id);
                 if (!IsBridgeError(error)) throw;
                 pendingAgentSettings.Remove(paneId);
                 UpdateConnectButton();
                 FillAgentSettingsMenu(pane, menu, new List<IDictionary<string, object>>(), error.Message);
                 SetStatus(error.Message);
+                return true;
             }
         }
 
@@ -61,6 +82,7 @@ namespace CollaborationChatPreview
         {
             string request;
             if (!pendingAgentSettings.TryGetValue(pane.PaneId, out request) || request != Read(packet, "run")) return;
+            CancelRequestTimeout("settings:" + pane.PaneId + ":" + request);
             pendingAgentSettings.Remove(pane.PaneId);
             UpdateConnectButton();
             var fields = Objects(packet, "fields").ToList();

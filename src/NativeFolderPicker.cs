@@ -9,24 +9,61 @@ namespace CollaborationChatPreview
 {
     internal static class NativeFolderPicker
     {
+        private sealed class WindowOwnerWrapper : Forms.IWin32Window
+        {
+            private readonly IntPtr handle;
+            public WindowOwnerWrapper(IntPtr handle) { this.handle = handle; }
+            public IntPtr Handle { get { return handle; } }
+        }
+
         public static string PickFolder(Window owner, string title, string initialDirectory)
         {
+            string resolvedInitial = NormalizeInitialDirectory(initialDirectory);
             try
             {
-                string modern = PickFolderVista(owner, title, initialDirectory);
-                if (modern != null) return modern;
-                return null;
+                return PickFolderVista(owner, title, resolvedInitial);
             }
-            catch (COMException) { }
-            catch (InvalidCastException) { }
-            catch (EntryPointNotFoundException) { }
-            catch (DllNotFoundException) { }
+            catch (Exception error)
+            {
+                if (error is OutOfMemoryException || error is StackOverflowException) throw;
+            }
 
             using (var picker = new Forms.FolderBrowserDialog { Description = title ?? "选择文件夹", ShowNewFolderButton = false })
             {
-                if (!string.IsNullOrWhiteSpace(initialDirectory) && Directory.Exists(initialDirectory))
-                    picker.SelectedPath = initialDirectory;
-                return picker.ShowDialog() == Forms.DialogResult.OK ? picker.SelectedPath : null;
+                if (resolvedInitial != null) picker.SelectedPath = resolvedInitial;
+                IntPtr ownerHwnd = GetOwnerHandle(owner);
+                Forms.DialogResult result = ownerHwnd != IntPtr.Zero
+                    ? picker.ShowDialog(new WindowOwnerWrapper(ownerHwnd))
+                    : picker.ShowDialog();
+                return result == Forms.DialogResult.OK ? picker.SelectedPath : null;
+            }
+        }
+
+        private static string NormalizeInitialDirectory(string initialDirectory)
+        {
+            if (string.IsNullOrWhiteSpace(initialDirectory)) return null;
+            try
+            {
+                string full = Path.GetFullPath(initialDirectory.Trim());
+                return Directory.Exists(full) ? full : null;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        private static IntPtr GetOwnerHandle(Window owner)
+        {
+            if (owner == null) return IntPtr.Zero;
+            try
+            {
+                var helper = new WindowInteropHelper(owner);
+                return helper.Handle != IntPtr.Zero ? helper.Handle : helper.EnsureHandle();
+            }
+            catch (InvalidOperationException)
+            {
+                return IntPtr.Zero;
             }
         }
 
@@ -41,15 +78,15 @@ namespace CollaborationChatPreview
                 if (!string.IsNullOrWhiteSpace(title)) dialog.SetTitle(title);
                 if (!string.IsNullOrWhiteSpace(initialDirectory) && Directory.Exists(initialDirectory))
                 {
-                    IShellItem folder;
+                    IShellItem folder = null;
                     Guid iid = typeof(IShellItem).GUID;
                     if (SHCreateItemFromParsingName(initialDirectory, IntPtr.Zero, ref iid, out folder) == 0 && folder != null)
                     {
-                        dialog.SetFolder(folder);
-                        Marshal.ReleaseComObject(folder);
+                        try { dialog.SetFolder(folder); }
+                        finally { Marshal.ReleaseComObject(folder); }
                     }
                 }
-                IntPtr hwnd = owner != null ? new WindowInteropHelper(owner).Handle : IntPtr.Zero;
+                IntPtr hwnd = GetOwnerHandle(owner);
                 int hr = dialog.Show(hwnd);
                 if (hr == unchecked((int)0x800704C7)) return null; // ERROR_CANCELLED
                 if (hr != 0) Marshal.ThrowExceptionForHR(hr);

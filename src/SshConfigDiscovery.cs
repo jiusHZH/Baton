@@ -59,15 +59,66 @@ namespace CollaborationChatPreview
             public string ProxyJump;
         }
 
+        private sealed class CacheSnapshot
+        {
+            public Dictionary<string, DateTime> FileMtimes;
+            public List<DiscoveredSshHost> Results;
+        }
+
+        private static readonly object cacheLock = new object();
+        private static CacheSnapshot cachedSnapshot;
+
         public static List<DiscoveredSshHost> DiscoverFromEnvironment()
         {
+            List<string> roots = DefaultConfigPaths();
+            lock (cacheLock)
+            {
+                if (cachedSnapshot != null && IsSnapshotValid(cachedSnapshot, roots))
+                    return cachedSnapshot.Results.ToList();
+            }
+
             var blocks = new List<HostBlock>();
-            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var activeStack = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var touchedFiles = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
-            foreach (string path in DefaultConfigPaths())
-                ParseFileRecursive(path, Path.GetDirectoryName(path), blocks, visited, 0);
+            foreach (string path in roots)
+                ParseFileRecursive(path, Path.GetDirectoryName(path), blocks, activeStack, touchedFiles, 0);
 
-            return ResolveHosts(blocks);
+            List<DiscoveredSshHost> results = ResolveHosts(blocks);
+            lock (cacheLock)
+            {
+                cachedSnapshot = new CacheSnapshot
+                {
+                    FileMtimes = touchedFiles,
+                    Results = results
+                };
+            }
+            return results.ToList();
+        }
+
+        private static bool IsSnapshotValid(CacheSnapshot snapshot, List<string> roots)
+        {
+            if (snapshot == null || snapshot.FileMtimes == null) return false;
+            foreach (string root in roots)
+            {
+                string fullRoot;
+                try { fullRoot = Path.GetFullPath(root); }
+                catch (Exception) { continue; }
+                bool existsNow = File.Exists(fullRoot);
+                bool existedThen = snapshot.FileMtimes.ContainsKey(fullRoot);
+                if (existsNow != existedThen) return false;
+            }
+            foreach (var pair in snapshot.FileMtimes)
+            {
+                try
+                {
+                    if (!File.Exists(pair.Key)) return false;
+                    if (File.GetLastWriteTimeUtc(pair.Key) != pair.Value) return false;
+                }
+                catch (IOException) { return false; }
+                catch (UnauthorizedAccessException) { return false; }
+            }
+            return true;
         }
 
         public static List<string> DefaultConfigPaths()
@@ -91,12 +142,12 @@ namespace CollaborationChatPreview
         public static List<DiscoveredSshHost> ParseText(string content, string sourcePath = "~/.ssh/config")
         {
             var blocks = new List<HostBlock>();
-            ParseLines(content ?? "", sourcePath, null, blocks, new HashSet<string>(StringComparer.OrdinalIgnoreCase), 0);
+            ParseLines(content ?? "", sourcePath, null, blocks, new HashSet<string>(StringComparer.OrdinalIgnoreCase), null, 0);
             return ResolveHosts(blocks);
         }
 
         private static void ParseFileRecursive(string filePath, string sshRootDir, List<HostBlock> blocks,
-            HashSet<string> visited, int depth)
+            HashSet<string> activeStack, Dictionary<string, DateTime> touchedFiles, int depth)
         {
             if (depth > 8 || string.IsNullOrWhiteSpace(filePath)) return;
             string fullPath;
@@ -105,20 +156,35 @@ namespace CollaborationChatPreview
             catch (NotSupportedException) { return; }
             catch (PathTooLongException) { return; }
 
-            if (!File.Exists(fullPath) || !visited.Add(fullPath)) return;
+            if (!File.Exists(fullPath) || !activeStack.Add(fullPath)) return;
 
-            string text;
-            try { text = File.ReadAllText(fullPath); }
-            catch (IOException) { return; }
-            catch (UnauthorizedAccessException) { return; }
+            try
+            {
+                if (touchedFiles != null)
+                {
+                    try { touchedFiles[fullPath] = File.GetLastWriteTimeUtc(fullPath); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
 
-            string root = string.IsNullOrWhiteSpace(sshRootDir) ? Path.GetDirectoryName(fullPath) : sshRootDir;
-            ParseLines(text, fullPath, root, blocks, visited, depth);
+                string text;
+                try { text = File.ReadAllText(fullPath); }
+                catch (IOException) { return; }
+                catch (UnauthorizedAccessException) { return; }
+
+                string root = string.IsNullOrWhiteSpace(sshRootDir) ? Path.GetDirectoryName(fullPath) : sshRootDir;
+                ParseLines(text, fullPath, root, blocks, activeStack, touchedFiles, depth);
+            }
+            finally
+            {
+                activeStack.Remove(fullPath);
+            }
         }
 
         private static void ParseLines(string content, string sourcePath, string sshRootDir,
-            List<HostBlock> blocks, HashSet<string> visited, int depth)
+            List<HostBlock> blocks, HashSet<string> activeStack, Dictionary<string, DateTime> touchedFiles, int depth)
         {
+            HostBlock globalDefaults = null;
             HostBlock current = null;
             bool inMatch = false;
 
@@ -127,20 +193,20 @@ namespace CollaborationChatPreview
                 string rawLine;
                 while ((rawLine = reader.ReadLine()) != null)
                 {
-                    string line = StripComment(rawLine).Trim();
-                    if (string.IsNullOrEmpty(line)) continue;
+                    string trimmed = rawLine.Trim();
+                    if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith("#", StringComparison.Ordinal)) continue;
 
                     string key;
                     string value;
-                    if (!TrySplitDirective(line, out key, out value)) continue;
+                    if (!TrySplitDirective(trimmed, out key, out value)) continue;
 
                     if (key.Equals("Include", StringComparison.OrdinalIgnoreCase))
                     {
-                        if (!string.IsNullOrWhiteSpace(sshRootDir))
+                        if (!inMatch && !string.IsNullOrWhiteSpace(sshRootDir))
                         {
                             foreach (string token in SplitTokens(value))
                                 foreach (string expanded in ExpandIncludePattern(token, sshRootDir))
-                                    ParseFileRecursive(expanded, sshRootDir, blocks, visited, depth + 1);
+                                    ParseFileRecursive(expanded, sshRootDir, blocks, activeStack, touchedFiles, depth + 1);
                         }
                         continue;
                     }
@@ -162,29 +228,39 @@ namespace CollaborationChatPreview
                         continue;
                     }
 
-                    if (inMatch || current == null) continue;
+                    if (inMatch) continue;
+                    HostBlock target = current;
+                    if (target == null)
+                    {
+                        if (globalDefaults == null)
+                        {
+                            globalDefaults = new HostBlock { Patterns = new List<string> { "*" }, SourcePath = sourcePath };
+                            blocks.Add(globalDefaults);
+                        }
+                        target = globalDefaults;
+                    }
                     string cleanValue = Unquote(value);
                     if (string.IsNullOrWhiteSpace(cleanValue)) continue;
 
                     if (key.Equals("HostName", StringComparison.OrdinalIgnoreCase))
                     {
-                        if (string.IsNullOrEmpty(current.HostName)) current.HostName = cleanValue;
+                        if (string.IsNullOrEmpty(target.HostName)) target.HostName = cleanValue;
                     }
                     else if (key.Equals("User", StringComparison.OrdinalIgnoreCase))
                     {
-                        if (string.IsNullOrEmpty(current.User)) current.User = cleanValue;
+                        if (string.IsNullOrEmpty(target.User)) target.User = cleanValue;
                     }
                     else if (key.Equals("Port", StringComparison.OrdinalIgnoreCase))
                     {
-                        if (string.IsNullOrEmpty(current.Port)) current.Port = cleanValue;
+                        if (string.IsNullOrEmpty(target.Port)) target.Port = cleanValue;
                     }
                     else if (key.Equals("IdentityFile", StringComparison.OrdinalIgnoreCase))
                     {
-                        if (string.IsNullOrEmpty(current.IdentityFile)) current.IdentityFile = cleanValue;
+                        if (string.IsNullOrEmpty(target.IdentityFile)) target.IdentityFile = cleanValue;
                     }
                     else if (key.Equals("ProxyJump", StringComparison.OrdinalIgnoreCase))
                     {
-                        if (string.IsNullOrEmpty(current.ProxyJump)) current.ProxyJump = cleanValue;
+                        if (string.IsNullOrEmpty(target.ProxyJump)) target.ProxyJump = cleanValue;
                     }
                 }
             }
@@ -221,7 +297,7 @@ namespace CollaborationChatPreview
                 {
                     if (!MatchesBlock(alias, block.Patterns)) continue;
                     if (string.IsNullOrEmpty(entry.HostName) && !string.IsNullOrEmpty(block.HostName))
-                        entry.HostName = block.HostName.Replace("%h", alias);
+                        entry.HostName = ExpandSshTokens(block.HostName, alias, alias);
                     if (string.IsNullOrEmpty(entry.User) && !string.IsNullOrEmpty(block.User))
                         entry.User = block.User;
                     if (string.IsNullOrEmpty(entry.Port) && !string.IsNullOrEmpty(block.Port))
@@ -231,9 +307,33 @@ namespace CollaborationChatPreview
                     if (string.IsNullOrEmpty(entry.ProxyJump) && !string.IsNullOrEmpty(block.ProxyJump))
                         entry.ProxyJump = block.ProxyJump;
                 }
+                string effectiveHost = string.IsNullOrEmpty(entry.HostName) ? alias : entry.HostName;
+                if (!string.IsNullOrEmpty(entry.IdentityFile))
+                    entry.IdentityFile = ExpandSshTokens(entry.IdentityFile, effectiveHost, alias);
+                if (!string.IsNullOrEmpty(entry.ProxyJump))
+                    entry.ProxyJump = ExpandSshTokens(entry.ProxyJump, effectiveHost, alias);
                 results.Add(entry);
             }
             return results;
+        }
+
+        private static string ExpandSshTokens(string value, string targetHost, string alias)
+        {
+            if (string.IsNullOrEmpty(value) || value.IndexOf('%') < 0) return value;
+            var sb = new System.Text.StringBuilder(value.Length + 16);
+            for (int i = 0; i < value.Length; i++)
+            {
+                char ch = value[i];
+                if (ch == '%' && i + 1 < value.Length)
+                {
+                    char code = value[i + 1];
+                    if (code == '%') { sb.Append('%'); i++; continue; }
+                    if (code == 'h') { sb.Append(targetHost ?? ""); i++; continue; }
+                    if (code == 'n') { sb.Append(alias ?? ""); i++; continue; }
+                }
+                sb.Append(ch);
+            }
+            return sb.ToString();
         }
 
         private static bool IsConcreteHostAlias(string pattern)
@@ -292,27 +392,75 @@ namespace CollaborationChatPreview
 
             try
             {
-                string dir = Path.GetDirectoryName(pattern);
-                string search = Path.GetFileName(pattern);
-                if (string.IsNullOrWhiteSpace(dir) || string.IsNullOrWhiteSpace(search) || !Directory.Exists(dir))
-                    return Enumerable.Empty<string>();
-                return Directory.GetFiles(dir, search).OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToArray();
+                return ExpandMultiLevelGlob(pattern)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
             }
             catch (IOException) { return Enumerable.Empty<string>(); }
             catch (UnauthorizedAccessException) { return Enumerable.Empty<string>(); }
             catch (ArgumentException) { return Enumerable.Empty<string>(); }
         }
 
-        private static string StripComment(string line)
+        private static IEnumerable<string> ExpandMultiLevelGlob(string pattern)
         {
-            bool inQuotes = false;
-            for (int i = 0; i < line.Length; i++)
+            string root = Path.GetPathRoot(pattern) ?? "";
+            string remainder = pattern.Substring(root.Length);
+            string[] segments = remainder.Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Length == 0 || string.IsNullOrEmpty(root)) return Enumerable.Empty<string>();
+
+            var currentDirs = new List<string> { root };
+            for (int i = 0; i < segments.Length - 1; i++)
             {
-                char ch = line[i];
-                if (ch == '"') inQuotes = !inQuotes;
-                else if (ch == '#' && !inQuotes) return line.Substring(0, i);
+                string seg = segments[i];
+                var nextDirs = new List<string>();
+                bool hasWildcard = seg.IndexOf('*') >= 0 || seg.IndexOf('?') >= 0;
+                foreach (string dir in currentDirs)
+                {
+                    if (!Directory.Exists(dir)) continue;
+                    if (!hasWildcard)
+                    {
+                        string combined = Path.Combine(dir, seg);
+                        if (Directory.Exists(combined)) nextDirs.Add(combined);
+                        continue;
+                    }
+                    try
+                    {
+                        foreach (string sub in Directory.GetDirectories(dir, "*"))
+                        {
+                            if (WildcardMatch(Path.GetFileName(sub), seg)) nextDirs.Add(sub);
+                        }
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+                currentDirs = nextDirs;
+                if (currentDirs.Count == 0) return Enumerable.Empty<string>();
             }
-            return line;
+
+            string filePattern = segments[segments.Length - 1];
+            bool fileWildcard = filePattern.IndexOf('*') >= 0 || filePattern.IndexOf('?') >= 0;
+            var matches = new List<string>();
+            foreach (string dir in currentDirs)
+            {
+                if (!Directory.Exists(dir)) continue;
+                if (!fileWildcard)
+                {
+                    string candidate = Path.Combine(dir, filePattern);
+                    if (File.Exists(candidate)) matches.Add(candidate);
+                    continue;
+                }
+                try
+                {
+                    foreach (string file in Directory.GetFiles(dir, "*"))
+                    {
+                        if (WildcardMatch(Path.GetFileName(file), filePattern)) matches.Add(file);
+                    }
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            return matches;
         }
 
         private static bool TrySplitDirective(string line, out string key, out string value)

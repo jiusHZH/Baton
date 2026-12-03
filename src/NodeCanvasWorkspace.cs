@@ -17,6 +17,10 @@ namespace CollaborationChatPreview
         private double offsetX;
         private double offsetY;
         private bool showGrid = true;
+        private DrawingBrush cachedTileBrush;
+        private Brush cachedDotBrush;
+        private double cachedStep;
+        private double cachedRadius;
 
         public DotGridBackground()
         {
@@ -42,6 +46,7 @@ namespace CollaborationChatPreview
             if (brush == null) return;
 
             double step = 28.0 * zoom;
+            if (double.IsNaN(step) || double.IsInfinity(step) || step <= 0) return;
             while (step < 14.0) step *= 2.0;
             while (step > 56.0) step *= 0.5;
 
@@ -51,13 +56,28 @@ namespace CollaborationChatPreview
             if (startY < 0) startY += step;
 
             double r = zoom < 0.55 ? 0.9 : 1.15;
-            for (double x = startX; x < ActualWidth; x += step)
+            if (cachedTileBrush == null || cachedDotBrush != brush
+                || Math.Abs(cachedStep - step) > 0.01 || Math.Abs(cachedRadius - r) > 0.01)
             {
-                for (double y = startY; y < ActualHeight; y += step)
+                cachedDotBrush = brush;
+                cachedStep = step;
+                cachedRadius = r;
+                var geom = new EllipseGeometry(new Point(step * 0.5, step * 0.5), r, r);
+                geom.Freeze();
+                var drawing = new GeometryDrawing(brush, null, geom);
+                drawing.Freeze();
+                cachedTileBrush = new DrawingBrush(drawing)
                 {
-                    dc.DrawEllipse(brush, null, new Point(x, y), r, r);
-                }
+                    TileMode = TileMode.Tile,
+                    ViewportUnits = BrushMappingMode.Absolute,
+                    ViewboxUnits = BrushMappingMode.Absolute,
+                    Viewbox = new Rect(0, 0, step, step),
+                    Stretch = Stretch.None
+                };
             }
+
+            cachedTileBrush.Viewport = new Rect(startX - step * 0.5, startY - step * 0.5, step, step);
+            dc.DrawRectangle(cachedTileBrush, null, new Rect(0, 0, ActualWidth, ActualHeight));
         }
     }
 
@@ -70,8 +90,33 @@ namespace CollaborationChatPreview
         private double mapScale = 1.0;
         private double mapPadX;
         private double mapPadY;
+        private static readonly Pen MainNodeOutlinePen = CreateFrozenPen(Brushes.White, 1.0);
+        private Pen cachedBorderPen;
+        private Brush cachedBorderBrush;
+        private Pen cachedEdgePen;
+        private Brush cachedEdgeBrush;
+        private Pen cachedViewportPen;
+        private Brush cachedViewportBrush;
         private bool dragging;
         private readonly Action<Point> onNavigateWorldCenter;
+
+        private static Pen CreateFrozenPen(Brush brush, double thickness)
+        {
+            var pen = new Pen(brush, thickness);
+            pen.Freeze();
+            return pen;
+        }
+
+        private Pen ResolvePen(string key, Brush fallback, double thickness, ref Pen cachedPen, ref Brush cachedBrush)
+        {
+            var brush = TryFindResource(key) as Brush ?? fallback;
+            if (cachedPen == null || cachedBrush != brush)
+            {
+                cachedBrush = brush;
+                cachedPen = CreateFrozenPen(brush, thickness);
+            }
+            return cachedPen;
+        }
 
         public CanvasMinimap(Action<Point> onNavigateWorldCenter)
         {
@@ -100,6 +145,7 @@ namespace CollaborationChatPreview
                 ReleaseMouseCapture();
                 e.Handled = true;
             };
+            LostMouseCapture += (s, e) => dragging = false;
         }
 
         public void Refresh(Rect main, IList<Tuple<Rect, bool, string>> nodes, Rect viewport)
@@ -125,8 +171,8 @@ namespace CollaborationChatPreview
             if (ActualWidth <= 0 || ActualHeight <= 0) return;
 
             var bg = TryFindResource("MenuBrush") as Brush ?? Brushes.Black;
-            var border = TryFindResource("MenuLineBrush") as Brush ?? Brushes.Gray;
-            dc.DrawRoundedRectangle(bg, new Pen(border, 1), new Rect(0.5, 0.5, ActualWidth - 1, ActualHeight - 1), 8, 8);
+            Pen borderPen = ResolvePen("MenuLineBrush", Brushes.Gray, 1.0, ref cachedBorderPen, ref cachedBorderBrush);
+            dc.DrawRoundedRectangle(bg, borderPen, new Rect(0.5, 0.5, ActualWidth - 1, ActualHeight - 1), 8, 8);
 
             Rect union = viewportWorld;
             foreach (var item in nodeRects)
@@ -141,7 +187,6 @@ namespace CollaborationChatPreview
             mapPadX = 8 + (innerW - union.Width * mapScale) * 0.5;
             mapPadY = 8 + (innerH - union.Height * mapScale) * 0.5;
 
-            var lineBrush = TryFindResource("LineBrush") as Brush ?? Brushes.Gray;
             var mainBrush = TryFindResource("AccentBrush") as Brush ?? Brushes.DodgerBlue;
             var activeBrush = TryFindResource("TransferBrush") as Brush ?? Brushes.CornflowerBlue;
             var okBrush = TryFindResource("CompleteBrush") as Brush ?? Brushes.SeaGreen;
@@ -152,7 +197,7 @@ namespace CollaborationChatPreview
             if (!mainRect.IsEmpty)
             {
                 Point mCenter = ToMap(new Point(mainRect.X + mainRect.Width * 0.5, mainRect.Y + mainRect.Height * 0.5));
-                var edgePen = new Pen(lineBrush, 1.0);
+                Pen edgePen = ResolvePen("LineBrush", Brushes.Gray, 1.0, ref cachedEdgePen, ref cachedEdgeBrush);
                 foreach (var item in nodeRects)
                 {
                     if (item.Item2) continue;
@@ -170,14 +215,14 @@ namespace CollaborationChatPreview
                 else if (st == "approval") fill = warnBrush;
                 else if (st == "failed") fill = errBrush;
                 else if (st == "completed" || st == "returning") fill = okBrush;
-                Pen nodeOutline = item.Item2 ? new Pen(Brushes.White, 1.0) : null;
+                Pen nodeOutline = item.Item2 ? MainNodeOutlinePen : null;
                 dc.DrawRoundedRectangle(fill, nodeOutline, r, 2.5, 2.5);
             }
 
             if (!viewportWorld.IsEmpty)
             {
                 Rect vp = ToMapRect(viewportWorld);
-                var vpPen = new Pen(mainBrush, 1.3);
+                Pen vpPen = ResolvePen("AccentBrush", Brushes.DodgerBlue, 1.3, ref cachedViewportPen, ref cachedViewportBrush);
                 dc.DrawRectangle(null, vpPen, vp);
             }
         }
@@ -210,12 +255,14 @@ namespace CollaborationChatPreview
         {
             public PaneView Pane;
             public Grid Frame;
+            public Border ShadowBackdrop;
             public Border ShadowHost;
             public Thumb TopResize;
             public Thumb BottomResize;
             public MouseButtonEventHandler HeaderDownHandler;
             public MouseEventHandler HeaderMoveHandler;
             public MouseButtonEventHandler HeaderUpHandler;
+            public MouseEventHandler HeaderLostCaptureHandler;
             public bool DragArmed;
             public bool Dragging;
             public Point DragStartScreen;
@@ -462,7 +509,7 @@ namespace CollaborationChatPreview
         {
             viewportSurface.PreviewMouseWheel += (s, e) =>
             {
-                if (focusedPaneView != null || e.Delta == 0) return;
+                if (focusedPaneView != null || e.Delta == 0 || nodes.Values.Any(n => n.Dragging)) return;
                 bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
                 bool overBlank = e.OriginalSource == viewportSurface || e.OriginalSource == worldRoot || e.OriginalSource == nodeLayer || e.OriginalSource == edgeLayer;
                 if (ctrl || overBlank || zoom < 0.62)
@@ -517,6 +564,15 @@ namespace CollaborationChatPreview
                 ScheduleCrispSettle();
                 e.Handled = true;
             };
+
+            viewportSurface.LostMouseCapture += (s, e) =>
+            {
+                if (!panning) return;
+                panning = false;
+                viewportSurface.Cursor = spacePressed ? Cursors.Hand : Cursors.Arrow;
+                TextOptions.SetTextRenderingMode(worldRoot, TextRenderingMode.ClearType);
+                ScheduleCrispSettle();
+            };
         }
 
         public void Render(Grid host, Conversation conversation, IList<PaneView> panes, PaneView main, PaneView focused, IDictionary<string, EdgeTelemetryState> edgeStates)
@@ -530,11 +586,11 @@ namespace CollaborationChatPreview
             if (conversationChanged)
             {
                 hasInitialFitted = false;
-                if (conversation != null && conversation.CanvasViewport != null && conversation.CanvasViewport.Zoom > 0.05)
+                if (conversation != null && conversation.CanvasViewport != null && IsFinite(conversation.CanvasViewport.Zoom) && conversation.CanvasViewport.Zoom > 0.05)
                 {
                     zoom = ClampZoom(conversation.CanvasViewport.Zoom);
-                    offsetX = conversation.CanvasViewport.OffsetX;
-                    offsetY = conversation.CanvasViewport.OffsetY;
+                    offsetX = IsFinite(conversation.CanvasViewport.OffsetX) ? conversation.CanvasViewport.OffsetX : 48;
+                    offsetY = IsFinite(conversation.CanvasViewport.OffsetY) ? conversation.CanvasViewport.OffsetY : 36;
                     showGrid = !conversation.CanvasViewport.HideGrid;
                     showMinimap = conversation.CanvasViewport.ShowMinimap;
                     hasInitialFitted = true;
@@ -624,6 +680,41 @@ namespace CollaborationChatPreview
             }
         }
 
+        public void CancelActiveInteractions()
+        {
+            crispTimer.Stop();
+            spacePressed = false;
+            if (panning)
+            {
+                panning = false;
+                if (viewportSurface.IsMouseCaptured) viewportSurface.ReleaseMouseCapture();
+                viewportSurface.Cursor = Cursors.Arrow;
+            }
+            TextOptions.SetTextRenderingMode(worldRoot, TextRenderingMode.ClearType);
+            ghostBorder.Visibility = Visibility.Collapsed;
+            foreach (NodeEntry entry in nodes.Values)
+            {
+                entry.DragArmed = false;
+                if (entry.Dragging)
+                {
+                    entry.Dragging = false;
+                    SetCardElevation(entry.ShadowBackdrop, false);
+                }
+                if (entry.Pane.Header.IsMouseCaptured) entry.Pane.Header.ReleaseMouseCapture();
+            }
+        }
+
+        public void Reset()
+        {
+            CancelActiveInteractions();
+            DetachAllPanes();
+            currentConversation = null;
+            mainPaneView = null;
+            focusedPaneView = null;
+            lastEdgeStates = new Dictionary<string, EdgeTelemetryState>(StringComparer.Ordinal);
+            hasInitialFitted = false;
+        }
+
         public void DetachAllPanes()
         {
             focusOverlay.Children.Clear();
@@ -652,6 +743,27 @@ namespace CollaborationChatPreview
             }
             edgeLayer.SyncEdges(mainRect, peerRects, lastEdgeStates);
             RefreshMinimap();
+        }
+
+        public void PlayEdgeFlight(string peerPaneId, bool reverse = false)
+        {
+            if (edgeLayer != null && !string.IsNullOrEmpty(peerPaneId))
+                edgeLayer.PlayMessageFlight(peerPaneId, reverse);
+        }
+
+        public void FocusPeerNodeAndFly(PaneView peer)
+        {
+            if (peer == null) return;
+            NodeEntry entry;
+            if (!nodes.TryGetValue(peer.PaneId, out entry)) return;
+            if (peer.IsCollapsed) ToggleNodeFold(entry);
+            BringToFront(entry);
+            Rect r = GetNodeRect(entry);
+            Rect vpWorld = new Rect(-offsetX / zoom, -offsetY / zoom, viewportSurface.ActualWidth / zoom, viewportSurface.ActualHeight / zoom);
+            Point center = new Point(r.X + r.Width * 0.5, r.Y + r.Height * 0.5);
+            if (!vpWorld.Contains(center))
+                NavigateWorldCenter(center);
+            edgeLayer.PlayMessageFlight(peer.PaneId, false);
         }
 
         private bool EnsureNodePositions(IList<PaneView> panes, PaneView main)
@@ -720,12 +832,19 @@ namespace CollaborationChatPreview
 
         private NodeEntry CreateNodeEntry(PaneView pane)
         {
-            var shadowHost = new Border
+            var shadowBackdrop = new Border
             {
                 CornerRadius = new CornerRadius(12),
+                IsHitTestVisible = false,
                 Effect = new DropShadowEffect { BlurRadius = 18, ShadowDepth = 4, Opacity = 0.22, Color = Colors.Black }
             };
+            shadowBackdrop.SetResourceReference(Border.BackgroundProperty, "PanelBrush");
+            var shadowHost = new Border
+            {
+                CornerRadius = new CornerRadius(12)
+            };
             var frame = new Grid();
+            frame.Children.Add(shadowBackdrop);
             frame.Children.Add(shadowHost);
 
             // 4 edges outset outside card boundary so right-edge resize never overlaps the inner scrollbar
@@ -767,6 +886,7 @@ namespace CollaborationChatPreview
             {
                 Pane = pane,
                 Frame = frame,
+                ShadowBackdrop = shadowBackdrop,
                 ShadowHost = shadowHost,
                 TopResize = topResize,
                 BottomResize = bottomResize
@@ -807,7 +927,7 @@ namespace CollaborationChatPreview
                 if (!entry.Dragging)
                 {
                     entry.Dragging = true;
-                    SetCardElevation(entry.ShadowHost, true);
+                    SetCardElevation(entry.ShadowBackdrop, true);
                 }
                 pane.Data.CanvasNode.X = entry.DragStartX + dxScreen / zoom;
                 pane.Data.CanvasNode.Y = entry.DragStartY + dyScreen / zoom;
@@ -823,7 +943,7 @@ namespace CollaborationChatPreview
                 if (entry.Dragging)
                 {
                     entry.Dragging = false;
-                    SetCardElevation(entry.ShadowHost, false);
+                    SetCardElevation(entry.ShadowBackdrop, false);
                     bool snapToGrid = (Keyboard.Modifiers & ModifierKeys.Alt) == 0;
                     if (snapToGrid)
                     {
@@ -842,9 +962,21 @@ namespace CollaborationChatPreview
                     if (onChanged != null) onChanged();
                 }
             };
+            entry.HeaderLostCaptureHandler = (s, e) =>
+            {
+                if (!entry.DragArmed && !entry.Dragging) return;
+                entry.DragArmed = false;
+                if (entry.Dragging)
+                {
+                    entry.Dragging = false;
+                    SetCardElevation(entry.ShadowBackdrop, false);
+                    UpdateEdges(lastEdgeStates);
+                }
+            };
             pane.Header.MouseLeftButtonDown += entry.HeaderDownHandler;
             pane.Header.MouseMove += entry.HeaderMoveHandler;
             pane.Header.MouseLeftButtonUp += entry.HeaderUpHandler;
+            pane.Header.LostMouseCapture += entry.HeaderLostCaptureHandler;
 
             WireGhostResize(entry, leftResize, -1, 0);
             WireGhostResize(entry, rightResize, 1, 0);
@@ -916,9 +1048,16 @@ namespace CollaborationChatPreview
         private void DetachNodeEntry(NodeEntry entry)
         {
             if (entry == null) return;
+            entry.DragArmed = false;
+            if (entry.Dragging)
+            {
+                entry.Dragging = false;
+                SetCardElevation(entry.ShadowBackdrop, false);
+            }
             entry.Pane.Header.MouseLeftButtonDown -= entry.HeaderDownHandler;
             entry.Pane.Header.MouseMove -= entry.HeaderMoveHandler;
             entry.Pane.Header.MouseLeftButtonUp -= entry.HeaderUpHandler;
+            entry.Pane.Header.LostMouseCapture -= entry.HeaderLostCaptureHandler;
             entry.Pane.Header.Cursor = Cursors.Arrow;
             entry.Pane.OnFoldToggled = null;
             if (entry.ShadowHost.Child == entry.Pane.Container) entry.ShadowHost.Child = null;
@@ -1016,6 +1155,7 @@ namespace CollaborationChatPreview
             {
                 if (ghostBorder.Visibility != Visibility.Visible) return;
                 ghostBorder.Visibility = Visibility.Collapsed;
+                if (e.Canceled) return;
                 entry.Pane.Data.CanvasNode.X = Math.Round(ghostX);
                 entry.Pane.Data.CanvasNode.Y = Math.Round(ghostY);
                 entry.Pane.Data.CanvasNode.Width = Math.Round(ghostW);
@@ -1029,14 +1169,18 @@ namespace CollaborationChatPreview
         private void ApplyNodeGeometryFromData(NodeEntry entry)
         {
             CanvasNodeState node = entry.Pane.Data.CanvasNode;
-            double w = node.Width > 0 ? node.Width : (entry.Pane.Data.IsMain ? DefaultMainWidth : DefaultPeerWidth);
+            double x = IsFinite(node.X) ? node.X : 60;
+            double y = IsFinite(node.Y) ? node.Y : 80;
+            if (!IsFinite(node.X)) node.X = x;
+            if (!IsFinite(node.Y)) node.Y = y;
+            double w = IsFinite(node.Width) && node.Width > 0 ? node.Width : (entry.Pane.Data.IsMain ? DefaultMainWidth : DefaultPeerWidth);
             double h = entry.Pane.IsCollapsed
                 ? CollapsedHeight
-                : (node.Height > 0 ? node.Height : (entry.Pane.Data.IsMain ? DefaultMainHeight : DefaultPeerHeight));
+                : (IsFinite(node.Height) && node.Height > 0 ? node.Height : (entry.Pane.Data.IsMain ? DefaultMainHeight : DefaultPeerHeight));
             entry.Frame.Width = w;
             entry.Frame.Height = h;
-            Canvas.SetLeft(entry.Frame, node.X);
-            Canvas.SetTop(entry.Frame, node.Y);
+            Canvas.SetLeft(entry.Frame, x);
+            Canvas.SetTop(entry.Frame, y);
             Panel.SetZIndex(entry.Frame, node.ZIndex > 0 ? node.ZIndex : 1);
             Visibility vResize = entry.Pane.IsCollapsed ? Visibility.Collapsed : Visibility.Visible;
             entry.TopResize.Visibility = vResize;
@@ -1046,9 +1190,11 @@ namespace CollaborationChatPreview
         private Rect GetNodeRect(NodeEntry entry)
         {
             CanvasNodeState node = entry.Pane.Data.CanvasNode;
-            double w = !double.IsNaN(entry.Frame.Width) ? entry.Frame.Width : (node.Width > 0 ? node.Width : DefaultPeerWidth);
-            double h = !double.IsNaN(entry.Frame.Height) ? entry.Frame.Height : (entry.Pane.IsCollapsed ? CollapsedHeight : (node.Height > 0 ? node.Height : DefaultPeerHeight));
-            return new Rect(node.X, node.Y, w, h);
+            double x = IsFinite(node.X) ? node.X : 0;
+            double y = IsFinite(node.Y) ? node.Y : 0;
+            double w = IsFinite(entry.Frame.Width) ? entry.Frame.Width : (IsFinite(node.Width) && node.Width > 0 ? node.Width : DefaultPeerWidth);
+            double h = IsFinite(entry.Frame.Height) ? entry.Frame.Height : (entry.Pane.IsCollapsed ? CollapsedHeight : (IsFinite(node.Height) && node.Height > 0 ? node.Height : DefaultPeerHeight));
+            return new Rect(x, y, w, h);
         }
 
         private void BringToFront(NodeEntry entry)
@@ -1091,9 +1237,10 @@ namespace CollaborationChatPreview
             foldAllButton.Content = UiIcons.Label(anyExpanded ? "chevron-up" : "chevron-down", anyExpanded ? "全部折叠" : "全部展开", 12.5);
         }
 
-        private static void SetCardElevation(Border shadowHost, bool lifted)
+        private static void SetCardElevation(Border shadowBackdrop, bool lifted)
         {
-            var fx = shadowHost.Effect as DropShadowEffect;
+            if (shadowBackdrop == null) return;
+            var fx = shadowBackdrop.Effect as DropShadowEffect;
             if (fx == null) return;
             fx.BlurRadius = lifted ? 28 : 18;
             fx.ShadowDepth = lifted ? 8 : 4;
@@ -1225,17 +1372,23 @@ namespace CollaborationChatPreview
 
         private void ApplyWorldMatrix(bool interactive)
         {
+            if (!IsFinite(zoom) || zoom <= 0.05) zoom = 1.0;
+            if (!IsFinite(offsetX)) offsetX = 48;
+            if (!IsFinite(offsetY)) offsetY = 36;
             worldTransform.Matrix = new Matrix(zoom, 0, 0, zoom, offsetX, offsetY);
             zoomLabel.Text = Math.Round(zoom * 100) + "%";
             dotGrid.UpdateTransform(zoom, offsetX, offsetY, showGrid);
             foreach (NodeEntry entry in nodes.Values)
+            {
+                if (entry.Pane == focusedPaneView) continue;
                 entry.Pane.SetCanvasInteraction(true, true, zoom >= 0.62 && !entry.Pane.IsCollapsed);
+            }
             RefreshMinimap();
         }
 
         private void RefreshMinimap()
         {
-            if (!showMinimap || minimap.Visibility != Visibility.Visible || viewportSurface.ActualWidth <= 0) return;
+            if (!showMinimap || minimap.Visibility != Visibility.Visible || viewportSurface.ActualWidth <= 0 || viewportSurface.ActualHeight <= 0) return;
             Rect mainRect = mainPaneView != null && nodes.ContainsKey(mainPaneView.PaneId)
                 ? GetNodeRect(nodes[mainPaneView.PaneId])
                 : Rect.Empty;
@@ -1275,8 +1428,14 @@ namespace CollaborationChatPreview
             if (onEdgeBadgeClick != null) onEdgeBadgeClick(entry.Pane);
         }
 
+        private static bool IsFinite(double value)
+        {
+            return !double.IsNaN(value) && !double.IsInfinity(value);
+        }
+
         private static double ClampZoom(double value)
         {
+            if (!IsFinite(value)) return 1.0;
             if (value < MinZoom) return MinZoom;
             if (value > MaxZoom) return MaxZoom;
             return value;

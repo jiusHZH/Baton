@@ -49,6 +49,7 @@ namespace CollaborationChatPreview
 
         public Action<PaneView> OnRenameRequested;
         public Action<PaneView> OnFoldToggled;
+        public Action<ChatMessage> OnDispatchMessageClicked;
         public Func<IList<MentionCandidate>> MentionCandidatesProvider;
 
         private readonly Border topAccentBar;
@@ -93,6 +94,7 @@ namespace CollaborationChatPreview
         private bool isActiveFocus;
         private bool singlePaneMode;
         private bool consumeWheelInCanvas;
+        private bool autoFollow = true;
         private bool hasUnreadWhileScrolledUp;
         private AgentKind shownIcon;
         private ChatMessage streaming;
@@ -199,11 +201,20 @@ namespace CollaborationChatPreview
 
             scrollToBottomButton.Click += (sender, args) =>
             {
+                autoFollow = true;
                 hasUnreadWhileScrolledUp = false;
                 ScrollToEnd();
                 UpdateScrollToBottomButton();
             };
-            scroll.ScrollChanged += (sender, args) => UpdateScrollToBottomButton();
+            scroll.ScrollChanged += (sender, args) =>
+            {
+                if (args.ExtentHeightChange == 0)
+                {
+                    autoFollow = scroll.ScrollableHeight - scroll.VerticalOffset <= 12;
+                    if (autoFollow) hasUnreadWhileScrolledUp = false;
+                }
+                UpdateScrollToBottomButton();
+            };
 
             collapsedSummary.MouseLeftButtonDown += (sender, args) =>
             {
@@ -229,7 +240,7 @@ namespace CollaborationChatPreview
 
             messages.PreviewMouseWheel += (sender, args) =>
             {
-                if ((Keyboard.Modifiers & ModifierKeys.Control) != 0) return;
+                if ((Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Shift)) != 0) return;
                 if (args.Delta == 0) return;
                 if (scroll.ScrollableHeight > 0)
                 {
@@ -244,7 +255,7 @@ namespace CollaborationChatPreview
                 }
             };
 
-            streamRefresh = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(120) };
+            streamRefresh = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(320) };
             streamRefresh.Tick += (sender, args) =>
             {
                 streamRefresh.Stop();
@@ -263,6 +274,9 @@ namespace CollaborationChatPreview
             {
                 streamRefresh.Stop();
                 runClock.Stop();
+                resizeDebounce.Stop();
+                SetDotPulse(false);
+                SetTopAccentBar(false, "TransferBrush", false);
                 CloseMentionPopup();
             };
             Container.Loaded += (sender, args) =>
@@ -279,18 +293,20 @@ namespace CollaborationChatPreview
 
             Composer.TextChanged += (sender, args) =>
             {
-                placeholder.Visibility = Composer.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+                UpdatePlaceholderVisibility();
                 sendButton.IsEnabled = !string.IsNullOrWhiteSpace(Composer.Text);
                 UpdateCharCounter();
                 if (Data.IsMain && !suppressMentionRefresh) RefreshMentionPopup();
             };
             Composer.GotKeyboardFocus += (sender, args) =>
             {
+                UpdatePlaceholderVisibility();
                 inputArea.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
                 SetActiveFocus(true);
             };
             Composer.LostKeyboardFocus += (sender, args) =>
             {
+                UpdatePlaceholderVisibility();
                 inputArea.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
                 Container.Dispatcher.BeginInvoke(DispatcherPriority.Background, (Action)(() =>
                 {
@@ -338,9 +354,60 @@ namespace CollaborationChatPreview
             Container.SizeChanged += (sender, args) => ResizePane(args.NewSize.Height);
 
             foreach (ChatMessage message in Data.Messages)
-                messages.Children.Add(new MessageBubble(message, Data.IsMain, onRead));
+                messages.Children.Add(new MessageBubble(message, Data.IsMain, onRead, HandleDispatchClicked));
             Refresh();
             ScrollToEnd();
+        }
+
+        private void UpdatePlaceholderVisibility()
+        {
+            if (placeholder == null) return;
+            placeholder.Visibility = (Composer.Text.Length == 0 && !Composer.IsKeyboardFocused)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+        }
+
+        private void HandleDispatchClicked(ChatMessage msg)
+        {
+            if (OnDispatchMessageClicked != null) OnDispatchMessageClicked(msg);
+        }
+
+        public bool FocusAndHighlightMessage(string dispatchId, string fallbackText)
+        {
+            MessageBubble match = null;
+            string trimmedFallback = (fallbackText ?? "").Trim();
+            for (int i = messages.Children.Count - 1; i >= 0; i--)
+            {
+                var bubble = messages.Children[i] as MessageBubble;
+                if (bubble == null || bubble.Message == null) continue;
+                if (!string.IsNullOrEmpty(dispatchId) && string.Equals(bubble.Message.DispatchId, dispatchId, StringComparison.Ordinal))
+                {
+                    match = bubble;
+                    break;
+                }
+            }
+            if (match == null && !string.IsNullOrEmpty(trimmedFallback))
+            {
+                for (int i = messages.Children.Count - 1; i >= 0; i--)
+                {
+                    var bubble = messages.Children[i] as MessageBubble;
+                    if (bubble == null || bubble.Message == null || !bubble.Message.FromUser) continue;
+                    string candidate = (bubble.Message.Text ?? "").Trim();
+                    if (string.Equals(candidate, trimmedFallback, StringComparison.Ordinal))
+                    {
+                        match = bubble;
+                        break;
+                    }
+                }
+            }
+            if (match == null) return false;
+            autoFollow = false;
+            Container.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, (Action)(() =>
+            {
+                match.BringIntoView();
+                match.FlashHighlight();
+            }));
+            return true;
         }
 
         private void UpdateCharCounter()
@@ -416,7 +483,7 @@ namespace CollaborationChatPreview
                 return;
             }
             string prefix = text.Substring(1, Math.Min(caret - 1, text.Length - 1));
-            if (prefix.IndexOfAny(new[] { ' ', '\t', '\r', '\n' }) >= 0)
+            if (prefix.IndexOfAny(new[] { '\t', '\r', '\n' }) >= 0)
             {
                 CloseMentionPopup();
                 return;
@@ -561,12 +628,22 @@ namespace CollaborationChatPreview
             Composer.Focus();
         }
 
-        private void CloseMentionPopup()
+        internal void CloseMentionPopup()
         {
             if (mentionPopup != null) mentionPopup.IsOpen = false;
             filteredMentions.Clear();
             mentionRows.Clear();
             mentionSelectedIndex = -1;
+        }
+
+        public void Dispose()
+        {
+            streamRefresh.Stop();
+            runClock.Stop();
+            resizeDebounce.Stop();
+            SetDotPulse(false);
+            SetTopAccentBar(false, "TransferBrush", false);
+            CloseMentionPopup();
         }
 
         private void UpdateScrollToBottomButton()
@@ -602,6 +679,11 @@ namespace CollaborationChatPreview
             FoldButton.Content = UiIcons.Icon(collapsed ? "chevron-down" : "chevron-up", 13, null, 1.9);
             FoldButton.ToolTip = collapsed ? "展开完整对话卡片" : "折叠为精简摘要卡";
             Refresh();
+            if (!collapsed)
+            {
+                ResizeMessages();
+                if (streamingBubble != null) RefreshStream();
+            }
             UpdateCollapsedSummary();
         }
 
@@ -633,7 +715,9 @@ namespace CollaborationChatPreview
 
         public static string AgentName(AgentKind agent)
         {
-            return agent == AgentKind.None ? "主对话" : AgentCatalog.Get(agent).Name;
+            if (agent == AgentKind.None) return "主对话";
+            AgentCatalog.Entry meta = AgentCatalog.Get(agent);
+            return meta != null ? meta.Name : "Agent";
         }
 
         public static string PaneTitle(ChatPane pane)
@@ -838,11 +922,13 @@ namespace CollaborationChatPreview
 
         public void AddMessage(ChatMessage message)
         {
-            bool follow = message.FromUser || AtEnd();
+            if (message.FromUser) autoFollow = true;
+            bool follow = message.FromUser || autoFollow || AtEnd();
             Data.Messages.Add(message);
-            messages.Children.Add(new MessageBubble(message, Data.IsMain, onRead));
+            var bubble = new MessageBubble(message, Data.IsMain, onRead, HandleDispatchClicked);
+            messages.Children.Add(bubble);
             Refresh();
-            ResizeMessages();
+            if (!isCollapsed) bubble.Configure(AvailableMessageWidth(), compact);
             if (follow) ScrollToEnd();
             else
             {
@@ -1128,12 +1214,12 @@ namespace CollaborationChatPreview
             if (target != previewReply || delta.Length == 0) return true;
             if (streaming == null)
             {
-                bool follow = AtEnd();
-                streaming = new ChatMessage { Speaker = Name + " · 进展", Text = delta, CreatedAt = DateTime.UtcNow };
+                bool follow = autoFollow || AtEnd();
+                streaming = new ChatMessage { Speaker = Name + " · 进展", Kind = "progress", Text = delta, CreatedAt = DateTime.UtcNow };
                 streamingBubble = new MessageBubble(streaming, Data.IsMain, onRead);
                 messages.Children.Add(streamingBubble);
                 Refresh();
-                ResizeMessages();
+                if (!isCollapsed) streamingBubble.Configure(AvailableMessageWidth(), compact);
                 if (follow) ScrollToEnd();
                 else
                 {
@@ -1141,7 +1227,11 @@ namespace CollaborationChatPreview
                     UpdateScrollToBottomButton();
                 }
             }
-            if (!streamRefresh.IsEnabled) streamRefresh.Start();
+            if (!streamRefresh.IsEnabled)
+            {
+                streamRefresh.Interval = TimeSpan.FromMilliseconds(previewReply.Text.Length >= 4096 ? 160 : 350);
+                streamRefresh.Start();
+            }
             return true;
         }
 
@@ -1154,7 +1244,8 @@ namespace CollaborationChatPreview
                 if (success) messages.Children.Remove(streamingBubble);
                 else
                 {
-                    RefreshStream();
+                    streaming.Text = previewReply.Text.ToString();
+                    if (!isCollapsed) streamingBubble.Render(true, false);
                     Data.Messages.Add(streaming);
                 }
                 streaming = null;
@@ -1163,15 +1254,21 @@ namespace CollaborationChatPreview
             else if (!success && (progressReply.Text.Length != 0 || finalReply.Text.Length != 0))
             {
                 string partial = progressReply.Text.Length != 0 ? progressReply.Text.ToString() : finalReply.Text.ToString();
-                AddMessage(new ChatMessage { Speaker = Name + " · 进展", Text = partial, CreatedAt = started });
+                AddMessage(new ChatMessage { Speaker = Name + " · 进展", Kind = "progress", Text = partial, CreatedAt = started });
+            }
+            if (!success && streaming == null && finalReply.Text.Length != 0 && previewReply.Text.Length == 0)
+            {
+                AddMessage(new ChatMessage { Speaker = Name, Kind = "assistant", Text = finalReply.Text.ToString(), CreatedAt = DateTime.UtcNow });
             }
             if (success)
             {
                 string progress = progressReply.Text.ToString();
                 if (!string.IsNullOrWhiteSpace(progress))
-                    AddMessage(new ChatMessage { Speaker = Name + " · 进展", Text = progress, CreatedAt = started });
+                    AddMessage(new ChatMessage { Speaker = Name + " · 进展", Kind = "progress", Text = progress, CreatedAt = started });
                 if (finalReply.Text.Length != 0)
-                    AddMessage(new ChatMessage { Speaker = Name, Text = finalReply.Text.ToString(), CreatedAt = DateTime.UtcNow, IsFinalReply = Data.IsMain });
+                    AddMessage(new ChatMessage { Speaker = Name, Kind = "assistant", Text = finalReply.Text.ToString(), CreatedAt = DateTime.UtcNow, IsFinalReply = Data.IsMain });
+                else
+                    Refresh();
             }
             ClearReplyStreams();
         }
@@ -1185,10 +1282,16 @@ namespace CollaborationChatPreview
 
         private void RefreshStream()
         {
-            bool follow = AtEnd();
+            if (streamingBubble == null) return;
             streaming.Text = previewReply.Text.ToString();
-            streamingBubble.Render();
-            if (isCollapsed) UpdateCollapsedSummary();
+            if (isCollapsed)
+            {
+                UpdateCollapsedSummary();
+                return;
+            }
+            bool follow = autoFollow || AtEnd();
+            bool plainMode = streaming.Text.Length >= 4096;
+            streamingBubble.Render(false, plainMode);
             if (follow) ScrollToEnd();
             else
             {
@@ -1218,8 +1321,8 @@ namespace CollaborationChatPreview
                 inputArea.Padding = new Thickness(compact ? 2 : 4);
                 messages.Margin = compact ? new Thickness(8, 6, 8, 2) : new Thickness(16, 12, 16, 8);
                 Composer.MinHeight = compact ? 28 : 36;
-                Composer.Padding = compact ? new Thickness(6, 4, 3, 4) : new Thickness(9, 7, 4, 7);
-                placeholder.Margin = compact ? new Thickness(8, 5, 4, 0) : new Thickness(11, 8, 4, 0);
+                Composer.Padding = compact ? new Thickness(6, 5, 3, 5) : new Thickness(9, 8, 4, 8);
+                placeholder.Margin = compact ? new Thickness(8, 5, 4, 5) : new Thickness(11, 8, 4, 8);
                 sendButton.MinHeight = compact ? 26 : 30;
                 ScrollToEnd();
             }
@@ -1232,12 +1335,17 @@ namespace CollaborationChatPreview
             else { resizeDebounce.Stop(); resizeDebounce.Start(); }
         }
 
+        private double AvailableMessageWidth()
+        {
+            double hostWidth = Container.ActualWidth > 0 ? Container.ActualWidth : (double.IsNaN(Container.Width) ? 500 : Container.Width);
+            double effectiveWidth = singlePaneMode ? Math.Min(hostWidth, 860) : hostWidth;
+            return Math.Max(120, effectiveWidth - (compact ? 24 : 38));
+        }
+
         internal void ResizeMessages()
         {
             if (isCollapsed) return;
-            double hostWidth = Container.ActualWidth > 0 ? Container.ActualWidth : (double.IsNaN(Container.Width) ? 500 : Container.Width);
-            double effectiveWidth = singlePaneMode ? Math.Min(hostWidth, 860) : hostWidth;
-            double available = Math.Max(120, effectiveWidth - (compact ? 24 : 38));
+            double available = AvailableMessageWidth();
             foreach (MessageBubble group in messages.Children) group.Configure(available, compact);
         }
     }

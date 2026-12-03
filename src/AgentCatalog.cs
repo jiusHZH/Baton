@@ -43,7 +43,11 @@ namespace CollaborationChatPreview
             }
         }
 
-        public static Entry Get(AgentKind agent) { return entries[agent]; }
+        public static Entry Get(AgentKind agent)
+        {
+            Entry entry;
+            return entries.TryGetValue(agent, out entry) ? entry : null;
+        }
 
         public static AgentKind MentionedAgent(string text, out int end)
         {

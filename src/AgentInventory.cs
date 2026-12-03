@@ -183,10 +183,20 @@ namespace CollaborationChatPreview
         {
             if (inventory == null || installationRun != null) return;
             inventory.Begin();
-            installationRun = Guid.NewGuid().ToString("N");
-            try { bridge.Send(new { type = "detectAgents", id = installationRun }); }
+            string runId = Guid.NewGuid().ToString("N");
+            installationRun = runId;
+            StartRequestTimeout("install:" + runId, 35000, () =>
+            {
+                if (inventory != null && installationRun == runId)
+                {
+                    installationRun = null;
+                    inventory.Complete(Enumerable.Empty<IDictionary<string, object>>(), "安装检测超时（35s），请重试。");
+                }
+            });
+            try { bridge.Send(new { type = "detectAgents", id = runId }); }
             catch (Exception error)
             {
+                CancelRequestTimeout("install:" + runId);
                 if (!IsBridgeError(error)) throw;
                 installationRun = null;
                 inventory.Complete(Enumerable.Empty<IDictionary<string, object>>(), error.Message);
@@ -196,6 +206,7 @@ namespace CollaborationChatPreview
         private void ReceiveInstallations(IDictionary<string, object> packet)
         {
             if (inventory == null || installationRun != Read(packet, "run")) return;
+            CancelRequestTimeout("install:" + installationRun);
             installationRun = null;
             inventory.Complete(Objects(packet, "results"), Read(packet, "text"));
         }

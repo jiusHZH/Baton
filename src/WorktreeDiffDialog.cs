@@ -44,7 +44,8 @@ namespace CollaborationChatPreview
         private readonly Action onCleaned;
         private readonly List<Button> fileButtons = new List<Button>();
         private readonly List<DiffSection> parsedSummarySections = new List<DiffSection>();
-        private readonly Dictionary<string, string> fileDiffCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> fileDiffCache = new Dictionary<string, string>(StringComparer.Ordinal);
+        private readonly Dictionary<string, List<DiffSection>> parsedFileCache = new Dictionary<string, List<DiffSection>>(StringComparer.Ordinal);
         private string rawDiffText = "";
         private string selectedFileFilter;
         private int fileRequestToken;
@@ -225,6 +226,7 @@ namespace CollaborationChatPreview
             mergeCleanButton.IsEnabled = !value;
             mergeButton.IsEnabled = !value;
             removeButton.IsEnabled = !value;
+            fileList.IsEnabled = !value;
             if (message != null)
             {
                 summaryText.Text = message;
@@ -246,6 +248,7 @@ namespace CollaborationChatPreview
         {
             if (busy) return;
             fileDiffCache.Clear();
+            parsedFileCache.Clear();
             fileRequestToken++;
             SetBusy(true, "正在读取 Worktree 变更与行数统计…");
             onCommand("status", null, (ok, payload) =>
@@ -336,9 +339,9 @@ namespace CollaborationChatPreview
                     AddFileNavButton(null, "ALL", "全部变更预览 (" + statItems.Count + ")", null, 0, 0, false);
                     foreach (FileStatItem item in statItems)
                     {
-                        string fileName = Path.GetFileName(item.Path);
-                        string dirName = Path.GetDirectoryName(item.Path);
-                        if (!string.IsNullOrEmpty(dirName)) dirName = dirName.Replace('\\', '/');
+                        string dirName;
+                        string fileName;
+                        SplitPosixPath(item.Path, out dirName, out fileName);
                         AddFileNavButton(item.Path, item.Status, string.IsNullOrEmpty(fileName) ? item.Path : fileName,
                             dirName, item.Added, item.Removed, item.Binary);
                     }
@@ -355,17 +358,44 @@ namespace CollaborationChatPreview
             });
         }
 
+        private static void SplitPosixPath(string path, out string dirName, out string fileName)
+        {
+            if (string.IsNullOrEmpty(path))
+            {
+                dirName = null;
+                fileName = "";
+                return;
+            }
+            string normalized = path.Replace('\\', '/');
+            int slash = normalized.LastIndexOf('/');
+            if (slash < 0)
+            {
+                dirName = null;
+                fileName = normalized;
+                return;
+            }
+            dirName = slash == 0 ? "/" : normalized.Substring(0, slash);
+            fileName = normalized.Substring(slash + 1);
+        }
+
         private static string ParseFileEntry(string raw, out string code)
         {
-            string trimmed = (raw ?? "").Trim();
+            string value = raw ?? "";
+            if (value.Length > 3 && value[2] == ' ')
+            {
+                code = value.Substring(0, 2).Trim();
+                if (string.IsNullOrEmpty(code)) code = "M";
+                return value.Substring(3);
+            }
+            string trimmed = value.TrimStart();
             int space = trimmed.IndexOf(' ');
             if (space > 0 && space <= 3)
             {
                 code = trimmed.Substring(0, space).Trim();
-                return trimmed.Substring(space + 1).Trim();
+                return trimmed.Substring(space + 1);
             }
             code = "M";
-            return trimmed;
+            return value;
         }
 
         private void AddFileNavButton(string filePath, string statusCode, string primaryLabel, string subPath, int added, int removed, bool binary)
@@ -447,6 +477,8 @@ namespace CollaborationChatPreview
 
         private void SelectFile(string filePath)
         {
+            if (busy || mutating) return;
+            int token = ++fileRequestToken;
             selectedFileFilter = filePath;
             HighlightSelectedFileButton();
             if (string.IsNullOrEmpty(filePath))
@@ -457,10 +489,15 @@ namespace CollaborationChatPreview
             string cached;
             if (fileDiffCache.TryGetValue(filePath, out cached))
             {
-                RenderDiffSections(ParseDiffSections(cached), cached);
+                List<DiffSection> cachedSections;
+                if (!parsedFileCache.TryGetValue(filePath, out cachedSections))
+                {
+                    cachedSections = ParseDiffSections(cached);
+                    parsedFileCache[filePath] = cachedSections;
+                }
+                RenderDiffSections(cachedSections, cached);
                 return;
             }
-            int token = ++fileRequestToken;
             RenderPlainMessage("正在按需读取「" + filePath + "」的完整 Diff…");
             onCommand("fileDiff", filePath, (ok, payload) =>
             {
@@ -472,8 +509,10 @@ namespace CollaborationChatPreview
                     return;
                 }
                 string diff = payload != null && payload.ContainsKey("diff") ? (payload["diff"] as string ?? "") : "";
+                List<DiffSection> sections = ParseDiffSections(diff);
                 fileDiffCache[filePath] = diff;
-                RenderDiffSections(ParseDiffSections(diff), diff);
+                parsedFileCache[filePath] = sections;
+                RenderDiffSections(sections, diff);
             });
         }
 
@@ -482,7 +521,7 @@ namespace CollaborationChatPreview
             foreach (Button btn in fileButtons)
             {
                 string path = btn.DataContext as string;
-                bool match = selectedFileFilter == null ? path == null : string.Equals(path, selectedFileFilter, StringComparison.OrdinalIgnoreCase);
+                bool match = selectedFileFilter == null ? path == null : string.Equals(path, selectedFileFilter, StringComparison.Ordinal);
                 btn.Tag = match ? "active" : null;
             }
         }
@@ -494,32 +533,142 @@ namespace CollaborationChatPreview
             if (string.IsNullOrWhiteSpace(normalized)) return result;
             string[] lines = normalized.Split('\n');
             DiffSection current = null;
+            bool inHeader = false;
+            bool inHunk = false;
             foreach (string line in lines)
             {
                 if (line.StartsWith("diff --git ", StringComparison.Ordinal))
                 {
-                    string path = ExtractPathFromDiffHeader(line);
-                    current = new DiffSection { Path = path };
+                    current = new DiffSection { Path = ExtractPathFromDiffHeader(line) };
                     result.Add(current);
+                    inHeader = true;
+                    inHunk = false;
                 }
                 else if (current == null)
                 {
                     current = new DiffSection { Path = "" };
                     result.Add(current);
+                    inHeader = false;
+                    inHunk = line.StartsWith("@@", StringComparison.Ordinal);
                 }
+
                 current.Lines.Add(line);
-                if (line.StartsWith("+") && !line.StartsWith("+++")) current.Added++;
-                else if (line.StartsWith("-") && !line.StartsWith("---")) current.Removed++;
+
+                if (inHeader)
+                {
+                    if (line.StartsWith("@@", StringComparison.Ordinal))
+                    {
+                        inHeader = false;
+                        inHunk = true;
+                    }
+                    else if (line.StartsWith("rename to ", StringComparison.Ordinal))
+                    {
+                        string renamed = StripGitDiffPrefix(UnescapeGitPath(line.Substring("rename to ".Length)), "b/");
+                        if (!string.IsNullOrWhiteSpace(renamed)) current.Path = renamed;
+                    }
+                    else if (line.StartsWith("+++ ", StringComparison.Ordinal))
+                    {
+                        string target = UnescapeGitPath(line.Substring(4));
+                        if (!string.Equals(target, "/dev/null", StringComparison.Ordinal))
+                        {
+                            string stripped = StripGitDiffPrefix(target, "b/");
+                            if (!string.IsNullOrWhiteSpace(stripped)) current.Path = stripped;
+                        }
+                    }
+                    continue;
+                }
+
+                if (line.StartsWith("@@", StringComparison.Ordinal))
+                {
+                    inHunk = true;
+                    continue;
+                }
+
+                if (inHunk)
+                {
+                    if (line.StartsWith("+", StringComparison.Ordinal)) current.Added++;
+                    else if (line.StartsWith("-", StringComparison.Ordinal)) current.Removed++;
+                }
             }
             return result;
         }
 
         private static string ExtractPathFromDiffHeader(string header)
         {
-            int bIdx = header.LastIndexOf(" b/", StringComparison.Ordinal);
-            if (bIdx >= 0 && bIdx + 3 < header.Length)
-                return header.Substring(bIdx + 3).Trim().Trim('"');
+            if (string.IsNullOrEmpty(header)) return "";
+            string rest = header.StartsWith("diff --git ", StringComparison.Ordinal)
+                ? header.Substring("diff --git ".Length).Trim()
+                : header.Trim();
+            if (rest.StartsWith("\"", StringComparison.Ordinal))
+            {
+                int firstEnd = FindClosingQuote(rest, 0);
+                if (firstEnd > 0 && firstEnd + 1 < rest.Length)
+                {
+                    string second = rest.Substring(firstEnd + 1).Trim();
+                    return StripGitDiffPrefix(UnescapeGitPath(second), "b/");
+                }
+            }
+            int quotedB = rest.LastIndexOf(" \"b/", StringComparison.Ordinal);
+            if (quotedB >= 0 && quotedB + 1 < rest.Length)
+                return StripGitDiffPrefix(UnescapeGitPath(rest.Substring(quotedB + 1)), "b/");
+            int bIdx = rest.LastIndexOf(" b/", StringComparison.Ordinal);
+            if (bIdx >= 0 && bIdx + 1 < rest.Length)
+                return StripGitDiffPrefix(UnescapeGitPath(rest.Substring(bIdx + 1)), "b/");
             return header;
+        }
+
+        private static int FindClosingQuote(string text, int startQuote)
+        {
+            for (int i = startQuote + 1; i < text.Length; i++)
+            {
+                if (text[i] == '\\') { i++; continue; }
+                if (text[i] == '"') return i;
+            }
+            return -1;
+        }
+
+        private static string StripGitDiffPrefix(string path, string prefix)
+        {
+            if (string.IsNullOrEmpty(path)) return "";
+            if (path.StartsWith(prefix, StringComparison.Ordinal))
+                return path.Substring(prefix.Length);
+            return path;
+        }
+
+        private static string UnescapeGitPath(string raw)
+        {
+            string trimmed = (raw ?? "").Trim();
+            if (trimmed.Length < 2 || trimmed[0] != '"' || trimmed[trimmed.Length - 1] != '"')
+                return trimmed;
+            var bytes = new List<byte>(trimmed.Length);
+            for (int i = 1; i < trimmed.Length - 1; i++)
+            {
+                char ch = trimmed[i];
+                if (ch != '\\' || i + 1 >= trimmed.Length - 1)
+                {
+                    byte[] utf8 = System.Text.Encoding.UTF8.GetBytes(new[] { ch });
+                    bytes.AddRange(utf8);
+                    continue;
+                }
+                char next = trimmed[++i];
+                if (next >= '0' && next <= '7' && i + 2 < trimmed.Length - 1
+                    && trimmed[i + 1] >= '0' && trimmed[i + 1] <= '7'
+                    && trimmed[i + 2] >= '0' && trimmed[i + 2] <= '7')
+                {
+                    int oct = ((next - '0') * 64) + ((trimmed[i + 1] - '0') * 8) + (trimmed[i + 2] - '0');
+                    bytes.Add((byte)oct);
+                    i += 2;
+                    continue;
+                }
+                char decoded = next == 'n' ? '\n'
+                    : next == 'r' ? '\r'
+                    : next == 't' ? '\t'
+                    : next == 'b' ? '\b'
+                    : next == 'f' ? '\f'
+                    : next;
+                bytes.AddRange(System.Text.Encoding.UTF8.GetBytes(new[] { decoded }));
+            }
+            return System.Text.Encoding.UTF8.GetString(bytes.ToArray());
         }
 
         private void RenderPlainMessage(string text)
@@ -579,22 +728,36 @@ namespace CollaborationChatPreview
 
                 var para = new Paragraph { Margin = new Thickness(0, 0, 0, 10), LineHeight = 18.5 };
                 int lineNo = 0;
+                bool inHunk = false;
                 for (int i = 0; i < sec.Lines.Count; i++)
                 {
                     string line = sec.Lines[i];
-                    if (line.StartsWith("diff --git ", StringComparison.Ordinal) && !string.IsNullOrEmpty(sec.Path)) continue;
+                    if (line.StartsWith("diff --git ", StringComparison.Ordinal) && !string.IsNullOrEmpty(sec.Path))
+                    {
+                        inHunk = false;
+                        continue;
+                    }
                     if (para.Inlines.Count > 0) para.Inlines.Add(new LineBreak());
 
-                    bool isAdd = line.StartsWith("+") && !line.StartsWith("+++");
-                    bool isDel = line.StartsWith("-") && !line.StartsWith("---");
-                    bool isHunk = line.StartsWith("@@");
+                    bool isHunk = line.StartsWith("@@", StringComparison.Ordinal);
+                    if (isHunk) inHunk = true;
+
+                    bool isAdd = inHunk && !isHunk && line.StartsWith("+", StringComparison.Ordinal);
+                    bool isDel = inHunk && !isHunk && line.StartsWith("-", StringComparison.Ordinal);
+                    bool isHeaderMeta = !inHunk && (line.StartsWith("+++", StringComparison.Ordinal)
+                        || line.StartsWith("---", StringComparison.Ordinal)
+                        || line.StartsWith("index ", StringComparison.Ordinal)
+                        || line.StartsWith("new file ", StringComparison.Ordinal)
+                        || line.StartsWith("deleted file ", StringComparison.Ordinal)
+                        || line.StartsWith("rename ", StringComparison.Ordinal)
+                        || line.StartsWith("similarity ", StringComparison.Ordinal));
 
                     if (isHunk)
                         lineNo = ParseHunkStartLine(line);
-                    else if (!line.StartsWith("+++") && !line.StartsWith("---") && !line.StartsWith("index ") && !isDel)
+                    else if (inHunk && !isDel)
                         lineNo++;
 
-                    string gutter = isHunk || line.StartsWith("+++") || line.StartsWith("---") || line.StartsWith("index ")
+                    string gutter = isHunk || isHeaderMeta || !inHunk
                         ? "     "
                         : isDel ? "  -  " : string.Format("{0,4} ", lineNo);
 
@@ -672,6 +835,9 @@ namespace CollaborationChatPreview
                     return;
                 }
                 string msg = payload != null && payload.ContainsKey("text") ? payload["text"] as string : "合并成功。";
+                fileDiffCache.Clear();
+                parsedFileCache.Clear();
+                LoadDiff();
                 summaryText.Text = msg + "（可点击左下角「清理已合并 Worktree」移除临时分支）";
                 summaryText.SetResourceReference(TextBlock.ForegroundProperty, "CompleteBrush");
             });

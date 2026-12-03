@@ -18,6 +18,7 @@ namespace CollaborationChatPreview
         private void InitializeLaunchers()
         {
             if (state.Launchers == null) state.Launchers = new List<AgentLaunchSettings>();
+            NativeAgentPrograms.PreloadCodexAsync();
             launchAgentButton = Element<Button>("LaunchAgentButton");
             launchAgentButton.Click += (sender, args) => ShowLaunchMenu();
         }
@@ -93,10 +94,12 @@ namespace CollaborationChatPreview
             }
             catch (Exception error)
             {
-                if (!(IsBridgeError(error) || error is ArgumentException || error is NotSupportedException)) throw;
-                SetStatus(name + " 启动失败 · " + error.Message);
+                if (IsLoaded) SetStatus(name + " 启动失败 · " + error.Message);
             }
-            finally { launchAgentButton.IsEnabled = true; }
+            finally
+            {
+                if (!Dispatcher.HasShutdownStarted) launchAgentButton.IsEnabled = true;
+            }
         }
     }
 }

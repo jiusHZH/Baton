@@ -18,22 +18,33 @@ namespace CollaborationChatPreview
         {
             Window dialog = NewWindow(owner, title, 470);
             var panel = Frame();
-            var layout = new StackPanel();
-            layout.Children.Add(Header(dialog, title));
-
-            var description = SurfaceMenus.Text(body, "MutedBrush", 12.8);
-            description.Margin = new Thickness(0, 2, 0, 0);
-            description.TextWrapping = TextWrapping.Wrap;
-            layout.Children.Add(description);
-
-            if (!string.IsNullOrWhiteSpace(detail))
-                layout.Children.Add(DetailExcerpt(detail));
+            var layout = new DockPanel { LastChildFill = true };
+            FrameworkElement head = Header(dialog, title);
+            DockPanel.SetDock(head, Dock.Top);
+            layout.Children.Add(head);
 
             var controls = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 15, 0, 0) };
             var okButton = new Button { Content = ok, IsDefault = true, IsCancel = true, Style = (Style)dialog.FindResource("AccentButton"), MinWidth = 78 };
             okButton.Click += (sender, args) => dialog.DialogResult = true;
             controls.Children.Add(okButton);
+            DockPanel.SetDock(controls, Dock.Bottom);
             layout.Children.Add(controls);
+
+            var bodyStack = new StackPanel();
+            var description = SurfaceMenus.Text(body, "MutedBrush", 12.8);
+            description.Margin = new Thickness(0, 2, 0, 0);
+            description.TextWrapping = TextWrapping.Wrap;
+            bodyStack.Children.Add(description);
+
+            if (!string.IsNullOrWhiteSpace(detail))
+                bodyStack.Children.Add(DetailExcerpt(detail));
+
+            layout.Children.Add(new ScrollViewer
+            {
+                Content = bodyStack,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+            });
 
             panel.Child = layout;
             dialog.Content = panel;
@@ -77,26 +88,38 @@ namespace CollaborationChatPreview
 
         internal static Window NewWindow(Window owner, string title, double desiredWidth, double maxHeight = 540)
         {
-            FrameworkElement styles = owner.Content as FrameworkElement ?? owner;
+            bool validOwner = owner != null && owner.IsLoaded && owner.IsVisible;
+            FrameworkElement styles = (owner != null ? owner.Content as FrameworkElement : null)
+                ?? (Application.Current != null && Application.Current.MainWindow != null
+                    ? Application.Current.MainWindow.Content as FrameworkElement
+                    : null)
+                ?? owner;
+            double ownerW = validOwner && owner.ActualWidth > 0 ? owner.ActualWidth : SystemParameters.WorkArea.Width;
             var dialog = new Window
             {
-                Owner = owner, Title = title, ShowInTaskbar = false,
-                WindowStartupLocation = WindowStartupLocation.CenterOwner, WindowStyle = WindowStyle.None,
+                Owner = validOwner ? owner : null, Title = title, ShowInTaskbar = !validOwner,
+                WindowStartupLocation = validOwner ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen, WindowStyle = WindowStyle.None,
                 ResizeMode = ResizeMode.NoResize, AllowsTransparency = true, Background = Brushes.Transparent,
-                Width = Math.Min(desiredWidth, Math.Max(346, owner.ActualWidth - 16)), SizeToContent = SizeToContent.Height,
+                Width = Math.Min(desiredWidth, Math.Max(346, ownerW - 16)), SizeToContent = SizeToContent.Height,
                 MaxHeight = Math.Min(maxHeight, SystemParameters.WorkArea.Height - 26),
-                FontFamily = owner.FontFamily, UseLayoutRounding = true
+                FontFamily = owner != null ? owner.FontFamily : SystemFonts.MessageFontFamily, UseLayoutRounding = true
             };
-            foreach (System.Collections.DictionaryEntry entry in owner.Resources)
-                if (entry.Key is string && entry.Value is Brush) dialog.Resources[entry.Key] = entry.Value;
-            foreach (string name in new[] { "SurfaceMenu", "SurfaceMenuItem", "SurfaceSeparator", "QuietButton", "ChipButton", "InlineMetaButton", "AccentButton", "DangerButton", "SegmentedButton", "ToggleChipButton", "EditorTextBox", "SurfaceCheckBox", "SurfaceSelectButton" })
+            if (owner != null)
             {
-                object style = styles.TryFindResource(name);
-                if (style != null) dialog.Resources[name] = style;
+                foreach (System.Collections.DictionaryEntry entry in owner.Resources)
+                    if (entry.Key is string && entry.Value is Brush) dialog.Resources[entry.Key] = entry.Value;
             }
-            object scrollStyle = styles.TryFindResource(typeof(ScrollBar));
-            if (scrollStyle != null) dialog.Resources[typeof(ScrollBar)] = scrollStyle;
-            var backdrop = styles.FindName("DialogBackdrop") as Border;
+            if (styles != null)
+            {
+                foreach (string name in new[] { "SurfaceMenu", "SurfaceMenuItem", "SurfaceSeparator", "QuietButton", "ChipButton", "InlineMetaButton", "AccentButton", "DangerButton", "SegmentedButton", "ToggleChipButton", "EditorTextBox", "SurfaceCheckBox", "SurfaceSelectButton" })
+                {
+                    object style = styles.TryFindResource(name);
+                    if (style != null) dialog.Resources[name] = style;
+                }
+                object scrollStyle = styles.TryFindResource(typeof(ScrollBar));
+                if (scrollStyle != null) dialog.Resources[typeof(ScrollBar)] = scrollStyle;
+            }
+            var backdrop = validOwner && styles != null ? styles.FindName("DialogBackdrop") as Border : null;
             if (backdrop != null)
             {
                 bool dimmed = false;
@@ -201,7 +224,7 @@ namespace CollaborationChatPreview
         {
             Window dialog = NewWindow(owner, title, 476);
             var panel = Frame();
-            var layout = new StackPanel();
+            var layout = new DockPanel { LastChildFill = true };
             var header = new DockPanel { Background = Brushes.Transparent, Cursor = System.Windows.Input.Cursors.SizeAll };
             header.MouseLeftButtonDown += (sender, args) =>
             {
@@ -235,14 +258,8 @@ namespace CollaborationChatPreview
             caption.VerticalAlignment = VerticalAlignment.Center;
             caption.TextWrapping = TextWrapping.Wrap;
             header.Children.Add(caption);
+            DockPanel.SetDock(header, Dock.Top);
             layout.Children.Add(header);
-
-            var description = SurfaceMenus.Text(body, "MutedBrush", 12.8);
-            description.Margin = new Thickness(0, 11, 0, 0);
-            description.TextWrapping = TextWrapping.Wrap;
-            layout.Children.Add(description);
-            if (!string.IsNullOrWhiteSpace(detail))
-                layout.Children.Add(DetailExcerpt(detail));
 
             var controls = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 15, 0, 0) };
             var cancelButton = new Button { Content = cancel, IsCancel = true, Style = (Style)dialog.FindResource("QuietButton"), MinWidth = 64 };
@@ -256,7 +273,24 @@ namespace CollaborationChatPreview
             confirmButton.Click += (sender, args) => dialog.DialogResult = true;
             controls.Children.Add(cancelButton);
             controls.Children.Add(confirmButton);
+            DockPanel.SetDock(controls, Dock.Bottom);
             layout.Children.Add(controls);
+
+            var bodyStack = new StackPanel();
+            var description = SurfaceMenus.Text(body, "MutedBrush", 12.8);
+            description.Margin = new Thickness(0, 11, 0, 0);
+            description.TextWrapping = TextWrapping.Wrap;
+            bodyStack.Children.Add(description);
+            if (!string.IsNullOrWhiteSpace(detail))
+                bodyStack.Children.Add(DetailExcerpt(detail));
+
+            layout.Children.Add(new ScrollViewer
+            {
+                Content = bodyStack,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+            });
+
             panel.Child = layout;
             dialog.Content = panel;
             dialog.Loaded += (sender, args) => cancelButton.Focus();

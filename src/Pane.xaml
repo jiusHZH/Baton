@@ -176,10 +176,11 @@
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <TextBox x:Name="Composer" AutomationProperties.Name="写消息" Style="{DynamicResource EditorTextBox}" MinHeight="36" MaxHeight="116" Padding="9,7,4,7"
+                <TextBox x:Name="Composer" AutomationProperties.Name="写消息" Style="{DynamicResource EditorTextBox}" MinHeight="36" MaxHeight="116" Padding="9,8,4,8"
+                         FontSize="13" VerticalContentAlignment="Top"
                          BorderThickness="0" Background="Transparent" Foreground="{DynamicResource TextBrush}" CaretBrush="{DynamicResource TextBrush}"
                          AcceptsReturn="True" TextWrapping="Wrap" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto" />
-                <TextBlock x:Name="Placeholder" Text="写消息…" Foreground="{DynamicResource MutedBrush}" Margin="11,8,4,0" VerticalAlignment="Top" IsHitTestVisible="False" TextTrimming="CharacterEllipsis" />
+                <TextBlock x:Name="Placeholder" Text="写消息…" FontSize="13" Foreground="{DynamicResource MutedBrush}" Margin="11,8,4,8" VerticalAlignment="Top" IsHitTestVisible="False" TextTrimming="CharacterEllipsis" />
                 <TextBlock x:Name="CharCounter" Grid.Column="1" Visibility="Collapsed" FontFamily="Cascadia Code, Consolas" FontSize="10.5"
                            Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Bottom" Margin="4,0,4,8" />
                 <Button x:Name="SendButton" Grid.Column="2" Style="{DynamicResource AccentButton}" Content="发送" IsEnabled="False"

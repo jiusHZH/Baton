@@ -1,9 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
 
 namespace CollaborationChatPreview
 {
@@ -176,7 +180,7 @@ namespace CollaborationChatPreview
             var defaults = CreateDefault();
             if (MaxAutoPeers < 1) MaxAutoPeers = 1;
             if (MaxAutoPeers > 8) MaxAutoPeers = 8;
-            if (string.IsNullOrWhiteSpace(GlobalGuidance)) GlobalGuidance = defaults.GlobalGuidance;
+            if (GlobalGuidance == null) GlobalGuidance = defaults.GlobalGuidance;
             if (Roles == null) Roles = new List<AgentRolePreference>();
             else Roles.RemoveAll(role => role == null);
             foreach (AgentRolePreference fallback in defaults.Roles)
@@ -299,8 +303,11 @@ namespace CollaborationChatPreview
         [DataMember] public string Text;
         [DataMember] public DateTime CreatedAt;
         [DataMember(EmitDefaultValue = false)] public string Speaker;
+        [DataMember(EmitDefaultValue = false)] public string Kind;
         [DataMember(EmitDefaultValue = false)] public bool IsFinalReply;
         [DataMember(EmitDefaultValue = false)] public bool Acknowledged;
+        [DataMember(EmitDefaultValue = false)] public string TargetPaneId;
+        [DataMember(EmitDefaultValue = false)] public string DispatchId;
     }
 
     [DataContract]
@@ -316,19 +323,90 @@ namespace CollaborationChatPreview
     {
         private readonly string directory;
         private readonly string statePath;
+        private readonly string mutexName;
 
         public StateStore(string directory)
         {
             this.directory = directory;
             statePath = Path.Combine(directory, "history.json");
+            using (var sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(Path.GetFullPath(statePath).ToLowerInvariant()));
+                var sb = new StringBuilder("Local\\BatonState_");
+                for (int i = 0; i < 12; i++) sb.Append(hash[i].ToString("x2"));
+                mutexName = sb.ToString();
+            }
         }
 
         public ChatState Load()
         {
-            return Read(statePath) ?? Read(statePath + ".bak") ?? new ChatState
+            string warning;
+            bool blocked;
+            return Load(out warning, out blocked);
+        }
+
+        public ChatState Load(out string warning, out bool loadBlocked)
+        {
+            warning = null;
+            loadBlocked = false;
+
+            bool primaryIoBlocked;
+            bool primarySalvaged;
+            ChatState primary = Read(statePath, out primaryIoBlocked, out primarySalvaged);
+            if (primary != null)
+            {
+                if (primarySalvaged)
+                {
+                    QuarantineCorruptCopy(statePath);
+                    warning = "检测到 history.json 中存在部分损坏的对话记录，已跳过异常条目并保留损坏备份。";
+                }
+                return primary;
+            }
+
+            bool bakIoBlocked;
+            bool bakSalvaged;
+            string bakPath = statePath + ".bak";
+            ChatState backup = Read(bakPath, out bakIoBlocked, out bakSalvaged);
+            if (backup != null)
+            {
+                if (File.Exists(statePath)) QuarantineCorruptCopy(statePath);
+                warning = bakSalvaged
+                    ? "主历史文件无法读取，已从备份文件恢复可用对话并隔离损坏副本。"
+                    : "主历史文件无法读取，已从备份文件恢复。";
+                return backup;
+            }
+
+            bool existingFile = File.Exists(statePath) || File.Exists(bakPath);
+            if (primaryIoBlocked || bakIoBlocked || existingFile)
+            {
+                if (existingFile && !primaryIoBlocked && !bakIoBlocked)
+                {
+                    QuarantineCorruptCopy(statePath);
+                    warning = "历史文件已损坏且无法恢复，已保留损坏备份并重置为空状态。";
+                }
+                else if (primaryIoBlocked || bakIoBlocked)
+                {
+                    loadBlocked = true;
+                    warning = "无法读取本地历史文件（可能被占用或权限不足），本次运行不会覆盖磁盘文件。";
+                }
+            }
+
+            return new ChatState
             {
                 Orchestrator = OrchestratorPolicy.CreateDefault()
             };
+        }
+
+        private void QuarantineCorruptCopy(string sourcePath)
+        {
+            try
+            {
+                if (!File.Exists(sourcePath)) return;
+                string copyPath = Path.Combine(directory, "history.corrupt." + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".json");
+                File.Copy(sourcePath, copyPath, true);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
 
         private static bool NormalizePanes(Conversation conversation)
@@ -366,53 +444,118 @@ namespace CollaborationChatPreview
             return true;
         }
 
-        private static ChatState Read(string path)
+        private static ChatState Read(string path, out bool ioBlocked, out bool salvaged)
         {
+            ioBlocked = false;
+            salvaged = false;
             if (!File.Exists(path)) return null;
-            try
+
+            for (int attempt = 0; attempt < 3; attempt++)
             {
-                using (FileStream stream = File.OpenRead(path))
+                try
                 {
-                    var state = (ChatState)new DataContractJsonSerializer(typeof(ChatState)).ReadObject(stream);
-                    if (state == null || state.Conversations == null) return null;
-                    bool hadConversations = state.Conversations.Count != 0;
-                    state.Conversations.RemoveAll(conversation => conversation == null);
-                    if (hadConversations && state.Conversations.Count == 0) return null;
-                    var conversationIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    foreach (Conversation conversation in state.Conversations)
+                    using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                     {
-                        Guid id;
-                        if (!Guid.TryParseExact(conversation.Id, "N", out id) || id.ToString("N") != conversation.Id
-                            || !conversationIds.Add(conversation.Id)
-                            || !NormalizePanes(conversation)) return null;
+                        var state = (ChatState)new DataContractJsonSerializer(typeof(ChatState)).ReadObject(stream);
+                        if (state == null || state.Conversations == null) return null;
+                        int originalCount = state.Conversations.Count;
+                        state.Conversations.RemoveAll(conversation => conversation == null);
+                        if (state.Conversations.Count != originalCount) salvaged = true;
+
+                        var valid = new List<Conversation>(state.Conversations.Count);
+                        var conversationIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (Conversation conversation in state.Conversations)
+                        {
+                            Guid id;
+                            if (!Guid.TryParseExact(conversation.Id, "N", out id) || id.ToString("N") != conversation.Id
+                                || !conversationIds.Add(conversation.Id)
+                                || !NormalizePanes(conversation))
+                            {
+                                salvaged = true;
+                                continue;
+                            }
+                            valid.Add(conversation);
+                        }
+                        if (originalCount > 0 && valid.Count == 0) return null;
+                        state.Conversations = valid;
+                        if (state.Launchers != null) state.Launchers.RemoveAll(launcher => launcher == null);
+                        if (state.DiscoveredProjects != null) state.DiscoveredProjects.RemoveAll(project => project == null);
+                        if (state.Orchestrator == null) state.Orchestrator = OrchestratorPolicy.CreateDefault();
+                        else state.Orchestrator.EnsureNormalized();
+                        return state;
                     }
-                    if (state.Launchers != null) state.Launchers.RemoveAll(launcher => launcher == null);
-                    if (state.DiscoveredProjects != null) state.DiscoveredProjects.RemoveAll(project => project == null);
-                    if (state.Orchestrator == null) state.Orchestrator = OrchestratorPolicy.CreateDefault();
-                    else state.Orchestrator.EnsureNormalized();
-                    return state;
+                }
+                catch (FileNotFoundException) { return null; }
+                catch (DirectoryNotFoundException) { return null; }
+                catch (IOException)
+                {
+                    if (attempt < 2) { Thread.Sleep(60); continue; }
+                    ioBlocked = true;
+                    return null;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    ioBlocked = true;
+                    return null;
+                }
+                catch (SerializationException) { return null; }
+                catch (System.Xml.XmlException) { return null; }
+            }
+            return null;
+        }
+
+        public byte[] Serialize(ChatState state)
+        {
+            using (var ms = new MemoryStream())
+            {
+                new DataContractJsonSerializer(typeof(ChatState)).WriteObject(ms, state);
+                return ms.ToArray();
+            }
+        }
+
+        public void WriteAtomically(byte[] serialized)
+        {
+            Directory.CreateDirectory(directory);
+            string temporaryPath = statePath + "." + Process.GetCurrentProcess().Id + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            bool acquired = false;
+            using (var mutex = new Mutex(false, mutexName))
+            {
+                try
+                {
+                    try { acquired = mutex.WaitOne(5000); }
+                    catch (AbandonedMutexException) { acquired = true; }
+
+                    using (var stream = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        stream.Write(serialized, 0, serialized.Length);
+                        stream.Flush(true);
+                    }
+
+                    if (File.Exists(statePath))
+                        File.Replace(temporaryPath, statePath, statePath + ".bak", true);
+                    else
+                        File.Move(temporaryPath, statePath);
+                }
+                finally
+                {
+                    if (File.Exists(temporaryPath))
+                    {
+                        try { File.Delete(temporaryPath); }
+                        catch (IOException) { }
+                        catch (UnauthorizedAccessException) { }
+                    }
+                    if (acquired)
+                    {
+                        try { mutex.ReleaseMutex(); }
+                        catch (ApplicationException) { }
+                    }
                 }
             }
-            catch (IOException) { return null; }
-            catch (UnauthorizedAccessException) { return null; }
-            catch (SerializationException) { return null; }
-            catch (System.Xml.XmlException) { return null; }
         }
 
         public void Save(ChatState state)
         {
-            Directory.CreateDirectory(directory);
-            string temporaryPath = statePath + ".tmp";
-            using (var stream = new FileStream(temporaryPath, FileMode.Create, FileAccess.Write, FileShare.None))
-            {
-                new DataContractJsonSerializer(typeof(ChatState)).WriteObject(stream, state);
-                stream.Flush(true);
-            }
-
-            if (File.Exists(statePath))
-                File.Replace(temporaryPath, statePath, statePath + ".bak", true);
-            else
-                File.Move(temporaryPath, statePath);
+            WriteAtomically(Serialize(state));
         }
     }
 }

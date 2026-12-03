@@ -169,19 +169,24 @@ namespace CollaborationChatPreview
             copyBtn.SetResourceReference(FrameworkElement.StyleProperty, "InlineMetaButton");
             copyBtn.SetResourceReference(Control.ForegroundProperty, "MutedBrush");
             string capturedCode = codeText;
+            DispatcherTimer copyReset = null;
             copyBtn.Click += (s, e) =>
             {
-                try { Clipboard.SetText(capturedCode); } catch { }
+                if (!ChatClipboard.CopyText(capturedCode)) return;
                 copyBtn.Content = UiIcons.Label("check", "已复制", 11.5, "CompleteBrush");
                 copyBtn.SetResourceReference(Control.ForegroundProperty, "CompleteBrush");
-                var reset = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
-                reset.Tick += (s2, e2) =>
+                if (copyReset == null)
                 {
-                    reset.Stop();
-                    copyBtn.Content = UiIcons.Label("copy", "复制", 11.5, "MutedBrush");
-                    copyBtn.SetResourceReference(Control.ForegroundProperty, "MutedBrush");
-                };
-                reset.Start();
+                    copyReset = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
+                    copyReset.Tick += (s2, e2) =>
+                    {
+                        copyReset.Stop();
+                        copyBtn.Content = UiIcons.Label("copy", "复制", 11.5, "MutedBrush");
+                        copyBtn.SetResourceReference(Control.ForegroundProperty, "MutedBrush");
+                    };
+                }
+                copyReset.Stop();
+                copyReset.Start();
             };
             DockPanel.SetDock(copyBtn, Dock.Right);
             headerDock.Children.Add(copyBtn);
@@ -254,9 +259,10 @@ namespace CollaborationChatPreview
 
         private WpfBlock RenderTable(Md.Table source)
         {
-            var table = new Table { CellSpacing = 0, Margin = new Thickness(0, 2, 0, 9) };
+            var table = new Table { CellSpacing = 0, Margin = new Thickness(0) };
             int width = Math.Max(source.ColumnDefinitions.Count, source.OfType<Md.TableRow>().Select(row => row.Count).DefaultIfEmpty(0).Max());
-            for (int index = 0; index < width; index++) table.Columns.Add(new TableColumn { Width = new GridLength(1, GridUnitType.Star) });
+            for (int index = 0; index < width; index++)
+                table.Columns.Add(new TableColumn { Width = width > 4 ? new GridLength(130, GridUnitType.Pixel) : new GridLength(1, GridUnitType.Star) });
             var group = new TableRowGroup();
             table.RowGroups.Add(group);
             int rowIndex = 0;
@@ -264,6 +270,7 @@ namespace CollaborationChatPreview
             {
                 var row = new TableRow();
                 double topBorder = rowIndex == 0 ? 1 : 0;
+                int colIndex = 0;
                 foreach (Md.TableCell node in entry.OfType<Md.TableCell>())
                 {
                     var cell = new TableCell
@@ -272,18 +279,45 @@ namespace CollaborationChatPreview
                         BorderThickness = new Thickness(1, topBorder, 0, 1),
                         FontWeight = entry.IsHeader ? FontWeights.SemiBold : FontWeights.Normal
                     };
+                    if (colIndex < source.ColumnDefinitions.Count)
+                    {
+                        var align = source.ColumnDefinitions[colIndex].Alignment;
+                        if (align == Md.TableColumnAlign.Center) cell.TextAlignment = TextAlignment.Center;
+                        else if (align == Md.TableColumnAlign.Right) cell.TextAlignment = TextAlignment.Right;
+                    }
                     cell.SetResourceReference(TableCell.BorderBrushProperty, "LineBrush");
                     if (entry.IsHeader) cell.SetResourceReference(TextElement.BackgroundProperty, "MarkdownHeaderBrush");
                     else if (rowIndex % 2 == 0) cell.SetResourceReference(TextElement.BackgroundProperty, "ProgressBgBrush");
                     AddBlocks(node, cell.Blocks);
                     if (cell.Blocks.Count > 0) cell.Blocks.LastBlock.Margin = new Thickness(0);
                     row.Cells.Add(cell);
+                    colIndex++;
                 }
                 if (row.Cells.Count > 0) row.Cells[row.Cells.Count - 1].BorderThickness = new Thickness(1, topBorder, 1, 1);
                 group.Rows.Add(row);
                 rowIndex++;
             }
-            return table;
+            if (width <= 4)
+            {
+                table.Margin = new Thickness(0, 2, 0, 9);
+                return table;
+            }
+            var tableDoc = new FlowDocument(table) { PagePadding = new Thickness(0), PageWidth = width * 130.0 };
+            var tableView = new FlowDocumentScrollViewer
+            {
+                Document = tableDoc,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                IsToolBarVisible = false,
+                Padding = new Thickness(0)
+            };
+            var scroller = new ScrollViewer
+            {
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Content = tableView
+            };
+            return new BlockUIContainer(scroller) { Margin = new Thickness(0, 2, 0, 9) };
         }
 
         private WpfBlock RenderNarrowTable(Md.Table source)

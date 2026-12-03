@@ -68,9 +68,10 @@ const REMOTE_MCP_INLINE = [
     'const http=require("node:http"),rl=require("node:readline");',
     'const port=Number(process.env.BATON_MCP_PORT||process.env.RELAYPANE_MCP_PORT),token=process.env.BATON_MCP_TOKEN||process.env.RELAYPANE_MCP_TOKEN,room=process.env.BATON_MCP_ROOM||process.env.RELAYPANE_MCP_ROOM,source=process.env.BATON_MCP_AGENT||process.env.RELAYPANE_MCP_AGENT;',
     'const tools=JSON.parse(process.env.BATON_MCP_TOOLS||process.env.RELAYPANE_MCP_TOOLS||"[]");',
-    'const out=m=>process.stdout.write(JSON.stringify({jsonrpc:"2.0",...m})+"\\n");',
-    'const call=p=>new Promise((res,rej)=>{const b=JSON.stringify(p);const req=http.request({hostname:"127.0.0.1",port,path:"/call",method:"POST",timeout:0,headers:{authorization:"Bearer "+token,"content-type":"application/json","content-length":Buffer.byteLength(b)}},r=>{if(r.statusCode!==200){r.resume();return rej(new Error("HTTP "+r.statusCode));}let d="";r.setEncoding("utf8");r.on("data",c=>d+=c);r.once("error",rej);r.once("end",()=>{try{res(JSON.parse(d));}catch(e){rej(e);}});});req.once("error",rej);req.end(b);});',
-    'rl.createInterface({input:process.stdin,crlfDelay:Infinity}).on("line",async l=>{let m;try{m=JSON.parse(l.replace(/^\\ufeff/,""));}catch{return;}if(m?.id==null)return;try{let r;if(m.method==="initialize"){const k=["2024-11-05","2025-03-26","2025-06-18","2025-11-25"];r={protocolVersion:k.includes(m.params?.protocolVersion)?m.params.protocolVersion:k.at(-1),capabilities:{tools:{}},serverInfo:{name:"local-collaboration",version:"2.0.0"}};}else if(m.method==="ping")r={};else if(m.method==="tools/list")r={tools};else if(m.method==="tools/call")r=await call({room,source,name:m.params?.name,args:m.params?.arguments});else{out({id:m.id,error:{code:-32601,message:"Unsupported MCP method"}});return;}out({id:m.id,result:r});}catch(e){out({id:m.id,result:{isError:true,content:[{type:"text",text:String(e?.message||e)}]}});}});'
+    'process.stdout.on("error",()=>{});',
+    'const out=m=>{try{process.stdout.write(JSON.stringify({jsonrpc:"2.0",...m})+"\\n");}catch{}};',
+    'const call=p=>new Promise((res,rej)=>{const b=JSON.stringify(p);const req=http.request({hostname:"127.0.0.1",port,path:"/call",method:"POST",timeout:0,headers:{authorization:"Bearer "+token,"content-type":"application/json","content-length":Buffer.byteLength(b)}},r=>{if(r.statusCode!==200){r.resume();return rej(new Error("HTTP "+r.statusCode));}let d="";r.setEncoding("utf8");r.on("data",c=>{if(d.length+c.length>2*1024*1024){r.destroy(new Error("HTTP response too large"));return;}d+=c;});r.once("error",rej);r.once("end",()=>{try{res(JSON.parse(d));}catch(e){rej(e);}});});req.once("error",rej);req.end(b);});',
+    'rl.createInterface({input:process.stdin,crlfDelay:Infinity}).on("line",async l=>{let m;try{m=JSON.parse(l.replace(/^\\ufeff/,""));}catch{return;}if(m?.id==null)return;if(m.method==="tools/call"){try{out({id:m.id,result:await call({room,source,name:m.params?.name,args:m.params?.arguments})});}catch(e){out({id:m.id,result:{isError:true,content:[{type:"text",text:String(e?.message||e)}]}});}}else{try{let r;if(m.method==="initialize"){const k=["2024-11-05","2025-03-26","2025-06-18","2025-11-25"];r={protocolVersion:k.includes(m.params?.protocolVersion)?m.params.protocolVersion:k.at(-1),capabilities:{tools:{}},serverInfo:{name:"local-collaboration",version:"2.0.0"}};}else if(m.method==="ping")r={};else if(m.method==="tools/list")r={tools};else{out({id:m.id,error:{code:-32601,message:"Unsupported MCP method"}});return;}out({id:m.id,result:r});}catch(e){out({id:m.id,error:{code:-32603,message:String(e?.message||e)}});}}});'
 ].join('');
 
 function posixQuote(value) {
@@ -333,13 +334,18 @@ function spawnLocal(command, args, options) {
     if (stoppingLocalChildren) throw new Error('协作桥接已关闭。');
     const child = spawn(command, args, { ...options, detached: process.platform !== 'win32' });
     let resolveClosed;
+    let settled = false;
     const closed = new Promise(resolve => { resolveClosed = resolve; });
-    localChildren.set(child, closed);
-    child.once('close', () => {
+    const cleanup = () => {
+        if (settled) return;
+        settled = true;
         resolveClosed();
-        if (process.platform !== 'win32') forceLocalTree(child);
+        if (process.platform !== 'win32') void forceLocalTree(child);
         localChildren.delete(child);
-    });
+    };
+    localChildren.set(child, closed);
+    child.once('error', cleanup);
+    child.once('close', cleanup);
     return child;
 }
 
@@ -372,19 +378,34 @@ async function shutdownLocalChildren() {
 
 function runProcess(command, args, options = {}) {
     return new Promise((resolve, reject) => {
+        if (options.signal?.aborted) {
+            reject(options.signal.reason || new Error('操作已取消。'));
+            return;
+        }
         const hasInput = typeof options.input === 'string';
         const child = spawnLocal(command, args, {
             cwd: options.cwd,
             env: options.env || process.env,
-            signal: options.signal,
             windowsHide: true,
             stdio: [hasInput ? 'pipe' : 'ignore', 'pipe', 'pipe']
         });
         let stdout = '';
         let stdoutTruncated = false;
         let stderr = '';
+        let finished = false;
         const limit = options.maxOutput || 1024 * 512;
+        const onAbort = () => {
+            if (finished) return;
+            finished = true;
+            clearTimeout(timer);
+            void forceLocalTree(child);
+            reject(options.signal?.reason || new Error('操作已取消。'));
+        };
+        options.signal?.addEventListener('abort', onAbort, { once: true });
         const timer = setTimeout(() => {
+            if (finished) return;
+            finished = true;
+            options.signal?.removeEventListener('abort', onAbort);
             void forceLocalTree(child);
             reject(new Error('命令执行超时。'));
         }, options.timeout || 25000);
@@ -400,9 +421,18 @@ function runProcess(command, args, options = {}) {
             child.stdin.on('error', () => {});
             child.stdin.end(options.input, 'utf8');
         }
-        child.once('error', error => { clearTimeout(timer); reject(error); });
-        child.once('close', code => {
+        child.once('error', error => {
+            if (finished) return;
+            finished = true;
             clearTimeout(timer);
+            options.signal?.removeEventListener('abort', onAbort);
+            reject(error);
+        });
+        child.once('close', code => {
+            if (finished) return;
+            finished = true;
+            clearTimeout(timer);
+            options.signal?.removeEventListener('abort', onAbort);
             resolve({ code: code ?? -1, stdout, stderr, stdoutTruncated });
         });
     });
@@ -447,11 +477,13 @@ async function spillAsyncJobOutput(job, mainPane, sshConfig = null, env = proces
                 'set -e',
                 'dir="$HOME/.cache/baton/outputs"',
                 'mkdir -p -- "$dir"',
+                'chmod 700 -- "$dir" 2>/dev/null || true',
                 `tmp=$(mktemp -- "$dir/.${safeJobId}.XXXXXX")`,
                 `trap 'rm -f -- "$tmp"' EXIT`,
                 'cat > "$tmp"',
                 `[ "$(wc -c < "$tmp")" -eq ${Buffer.byteLength(content, 'utf8')} ]`,
-                `mv -fT -- "$tmp" "$dir/${fileName}"`,
+                `mv -f -- "$tmp" "$dir/${fileName}"`,
+                `find "$dir" -maxdepth 1 -type f -name '*.md' -mtime +7 -delete 2>/dev/null || true`,
                 `printf '%s\\n' "$dir/${fileName}"`
             ].join('\n');
             args.push(ssh.host, `bash -lc ${posixQuote(cmd)}`);
@@ -471,13 +503,14 @@ async function spillAsyncJobOutput(job, mainPane, sshConfig = null, env = proces
     const tempPath = path.join(localDir, `.${fileName}.${randomBytes(8).toString('hex')}.tmp`);
     let created = false;
     try {
-        await fs.promises.mkdir(localDir, { recursive: true });
-        const file = await fs.promises.open(tempPath, 'wx');
+        await fs.promises.mkdir(localDir, process.platform === 'win32' ? { recursive: true } : { recursive: true, mode: 0o700 });
+        const file = await fs.promises.open(tempPath, 'wx', 0o600);
         created = true;
         try { await file.writeFile(content, 'utf8'); }
         finally { await file.close(); }
         await fs.promises.rename(tempPath, localPath);
         created = false;
+        void pruneLocalOutputs(localDir);
         return remoteError
             ? { kind: 'hostBackup', path: localPath, error: remoteError }
             : { kind: 'readable', path: localPath };
@@ -489,20 +522,77 @@ async function spillAsyncJobOutput(job, mainPane, sshConfig = null, env = proces
     }
 }
 
-function runGit(baseDir, gitArgs, sshConfig = null, env = process.env) {
+async function pruneLocalOutputs(localDir) {
+    try {
+        const entries = await fs.promises.readdir(localDir, { withFileTypes: true });
+        const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+        const files = [];
+        for (const entry of entries) {
+            if (!entry.isFile() || !entry.name.endsWith('.md')) continue;
+            const full = path.join(localDir, entry.name);
+            const stat = await fs.promises.stat(full).catch(() => null);
+            if (!stat) continue;
+            if (stat.mtimeMs < cutoff) await fs.promises.rm(full, { force: true }).catch(() => {});
+            else files.push({ full, mtimeMs: stat.mtimeMs });
+        }
+        if (files.length > 200) {
+            files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+            for (const old of files.slice(0, files.length - 200)) {
+                await fs.promises.rm(old.full, { force: true }).catch(() => {});
+            }
+        }
+    } catch {}
+}
+
+function trimIncompleteUtf8(buf) {
+    if (!Buffer.isBuffer(buf) || buf.length === 0) return '';
+    let end = buf.length;
+    // Walk back past trailing UTF-8 continuation bytes (10xxxxxx) to locate the last leading byte.
+    let cont = 0;
+    while (end - 1 - cont >= 0 && cont < 3 && (buf[end - 1 - cont] & 0xc0) === 0x80) {
+        cont++;
+    }
+    const leadIdx = end - 1 - cont;
+    if (leadIdx >= 0) {
+        const b = buf[leadIdx];
+        let expected = 1;
+        if ((b & 0x80) === 0x00) expected = 1;
+        else if ((b & 0xe0) === 0xc0) expected = 2;
+        else if ((b & 0xf0) === 0xe0) expected = 3;
+        else if ((b & 0xf8) === 0xf0) expected = 4;
+        if (cont + 1 < expected) end = leadIdx;
+    }
+    return buf.subarray(0, end).toString('utf8');
+}
+
+function runRemoteCommand(sshConfig, command, env = process.env, timeout = 15000, options = {}) {
+    const sshExe = sshPath(env);
+    if (!sshExe) return Promise.reject(new Error('找不到本机 OpenSSH 客户端（ssh.exe）。'));
+    const ssh = validateSshConfig(sshConfig, { allowEmptyDirectory: true });
+    const args = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10'];
+    if (ssh.port) args.push('-p', String(ssh.port));
+    const marker = `__BATON_CMD_${randomBytes(6).toString('hex')}__`;
+    const wrapped = `printf '${marker}\\n'; ${command}`;
+    args.push(ssh.host, `bash -lc ${posixQuote(wrapped)}`);
+    return runProcess(sshExe, args, { env, timeout, signal: options.signal, maxOutput: options.maxOutput }).then(res => {
+        const idx = res.stdout.indexOf(`${marker}\n`);
+        const crlfIdx = idx < 0 ? res.stdout.indexOf(`${marker}\r\n`) : -1;
+        let stdout = res.stdout;
+        if (idx >= 0) stdout = res.stdout.slice(idx + marker.length + 1);
+        else if (crlfIdx >= 0) stdout = res.stdout.slice(crlfIdx + marker.length + 2);
+        return { ...res, stdout };
+    });
+}
+
+function runGit(baseDir, gitArgs, sshConfig = null, env = process.env, options = {}) {
     if (sshConfig) {
-        const sshExe = sshPath(env);
-        if (!sshExe) return Promise.reject(new Error('找不到本机 OpenSSH 客户端（ssh.exe）。'));
         const ssh = validateSshConfig({ ...sshConfig, directory: baseDir });
-        const args = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10'];
-        if (ssh.port) args.push('-p', String(ssh.port));
         const cmd = `cd ${posixQuote(baseDir)} && git ${gitArgs.map(posixQuote).join(' ')}`;
-        args.push(ssh.host, `bash -lc ${posixQuote(cmd)}`);
-        return runProcess(sshExe, args, { env });
+        return runRemoteCommand({ ...sshConfig, directory: ssh.directory }, cmd, env, options.timeout || 25000, options);
     }
     const gitExe = gitPath(env);
     if (!gitExe) return Promise.reject(new Error('本机未检测到 git，无法使用 Git Worktree。'));
-    return runProcess(gitExe, ['-C', baseDir, ...gitArgs], { env });
+    return runProcess(gitExe, ['-C', baseDir, ...gitArgs], { env, timeout: options.timeout, signal: options.signal, maxOutput: options.maxOutput });
 }
 
 function sanitizeSlug(value) {
@@ -551,16 +641,17 @@ async function worktreeCreate(baseDir, paneId, agent, sshConfig = null, env = pr
     return { baseDir: repoRoot, worktreePath: worktreeDir, branch, remote: Boolean(sshConfig) };
 }
 
-async function checkedGit(directory, args, sshConfig, env, label) {
-    const result = await runGit(directory, args, sshConfig, env);
+async function checkedGit(directory, args, sshConfig, env, label, options = {}) {
+    const result = await runGit(directory, args, sshConfig, env, options);
     if (result.code !== 0) throw new Error(`${label}失败（退出码 ${result.code}）：${safeError(result.stderr || result.stdout)}`);
     return result;
 }
 
-function parseNumstatZ(stdout) {
+function parseNumstatZ(stdout, truncated = false) {
     const map = new Map();
     if (!stdout) return map;
     const parts = stdout.split('\0');
+    if (truncated) parts.pop();
     for (let i = 0; i < parts.length; i++) {
         const token = parts[i];
         if (!token) continue;
@@ -605,16 +696,15 @@ async function worktreeStatus(worktreePath, sshConfig = null, env = process.env,
     }
     const baseHead = await checkedGit(baseDir, ['rev-parse', '--verify', 'HEAD'], sshConfig, env, '读取主工作区提交');
     const common = await git(['merge-base', baseHead.stdout.trim(), 'HEAD'], '查找 Worktree 合并基点');
-    const range = [common.stdout.trim(), 'HEAD', '--'];
-    const [status, committedFiles, committedNumstat, cachedNumstat, unstagedNumstat, committedDiff, cachedDiff, unstagedDiff, branch] = await Promise.all([
-        git(['status', '--porcelain', '-z', '--no-renames', '--untracked-files=all'], '读取 Worktree 状态'),
-        git(['diff', '--no-renames', '--name-only', '-z', ...range], '读取已提交文件列表'),
-        git(['diff', '--no-renames', '--numstat', '-z', ...range], '读取已提交行数统计'),
-        git(['diff', '--no-renames', '--numstat', '-z', '--cached'], '读取已暂存行数统计'),
-        git(['diff', '--no-renames', '--numstat', '-z'], '读取未暂存行数统计'),
-        git(['diff', '--no-ext-diff', ...range], '读取已提交 Diff'),
-        git(['diff', '--no-ext-diff', '--cached'], '读取已暂存 Diff'),
-        git(['diff', '--no-ext-diff'], '读取未暂存 Diff'),
+    const commonSha = common.stdout.trim();
+    const range = [commonSha, 'HEAD', '--'];
+    const [status, committedFiles, totalNumstat, committedDiff, cachedDiff, unstagedDiff, branch] = await Promise.all([
+        git(['-c', 'core.quotePath=false', 'status', '--porcelain', '-z', '--no-renames', '--untracked-files=all'], '读取 Worktree 状态'),
+        git(['-c', 'core.quotePath=false', 'diff', '--no-renames', '--name-only', '-z', ...range], '读取已提交文件列表'),
+        git(['-c', 'core.quotePath=false', 'diff', '--no-renames', '--numstat', '-z', commonSha, '--'], '读取变更行数统计'),
+        git(['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', ...range], '读取已提交 Diff'),
+        git(['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--cached'], '读取已暂存 Diff'),
+        git(['-c', 'core.quotePath=false', 'diff', '--no-ext-diff'], '读取未暂存 Diff'),
         git(['rev-parse', '--abbrev-ref', 'HEAD'], '读取 Worktree 分支')
     ]);
     const nulEntries = result => {
@@ -630,16 +720,7 @@ async function worktreeStatus(worktreePath, sshConfig = null, env = process.env,
         if (!known.has(name)) files.push(`C  ${name}`);
     }
 
-    const statTotals = new Map();
-    for (const part of [committedNumstat, cachedNumstat, unstagedNumstat]) {
-        for (const [filePath, stat] of parseNumstatZ(part.stdout)) {
-            const agg = statTotals.get(filePath) || { added: 0, removed: 0, binary: false };
-            agg.added += stat.added;
-            agg.removed += stat.removed;
-            agg.binary = agg.binary || stat.binary;
-            statTotals.set(filePath, agg);
-        }
-    }
+    const statTotals = parseNumstatZ(totalNumstat.stdout, totalNumstat.stdoutTruncated);
     let totalAdded = 0;
     let totalRemoved = 0;
     const fileStats = files.slice(0, 1500).map(raw => {
@@ -673,6 +754,55 @@ async function worktreeStatus(worktreePath, sshConfig = null, env = process.env,
     };
 }
 
+async function worktreeSummary(worktreePath, sshConfig = null, env = process.env, baseDir, options = {}) {
+    const signal = options?.signal;
+    if (sshConfig) {
+        const script = [
+            'set -e',
+            `wt=${posixQuote(worktreePath)}`,
+            baseDir ? `base=${posixQuote(baseDir)}` : 'base=$(git -C "$wt" worktree list --porcelain | sed -n "s/^worktree //p" | head -n 1)',
+            'bhead=$(git -C "$base" rev-parse --verify HEAD)',
+            'common=$(git -C "$wt" merge-base "$bhead" HEAD)',
+            'git -C "$wt" -c core.quotePath=false status --porcelain --no-renames --untracked-files=all',
+            'printf "__BATON_SPLIT__\\n"',
+            'git -C "$wt" -c core.quotePath=false diff --no-renames --name-only "$common" HEAD --'
+        ].join('; ');
+        const res = await runRemoteCommand(sshConfig, script, env, 1500, { signal });
+        if (res.code !== 0) throw new Error(safeError(res.stderr || '读取 Worktree 摘要失败。'));
+        const [stPart = '', cmPart = ''] = res.stdout.split('__BATON_SPLIT__\n');
+        const entries = stPart.split(/\r?\n/).filter(Boolean);
+        const known = new Set(entries.map(l => l.slice(3)));
+        let fileCount = entries.length;
+        for (const name of cmPart.split(/\r?\n/).filter(Boolean)) {
+            if (!known.has(name)) fileCount++;
+        }
+        return { fileCount };
+    }
+    const git = (args, label) => checkedGit(worktreePath, args, null, env, label, { signal, timeout: 1500 });
+    if (!baseDir) {
+        const list = await git(['worktree', 'list', '--porcelain', '-z'], '识别主工作区');
+        const first = list.stdout.split('\0', 1)[0];
+        if (!first.startsWith('worktree ')) throw new Error('无法识别主工作区。');
+        baseDir = first.slice('worktree '.length);
+    }
+    const baseHead = await checkedGit(baseDir, ['rev-parse', '--verify', 'HEAD'], null, env, '读取主工作区提交', { signal, timeout: 1500 });
+    const common = await git(['merge-base', baseHead.stdout.trim(), 'HEAD'], '查找 Worktree 合并基点');
+    const [status, committedFiles] = await Promise.all([
+        git(['-c', 'core.quotePath=false', 'status', '--porcelain', '-z', '--no-renames', '--untracked-files=all'], '读取 Worktree 状态'),
+        git(['-c', 'core.quotePath=false', 'diff', '--no-renames', '--name-only', '-z', common.stdout.trim(), 'HEAD', '--'], '读取已提交文件列表')
+    ]);
+    const entries = status.stdout.split('\0');
+    entries.pop();
+    const known = new Set(entries.map(line => line.slice(3)));
+    let fileCount = entries.length;
+    const cmEntries = committedFiles.stdout.split('\0');
+    cmEntries.pop();
+    for (const name of cmEntries) {
+        if (!known.has(name)) fileCount++;
+    }
+    return { fileCount };
+}
+
 async function worktreeFileDiff(worktreePath, filePath, sshConfig = null, env = process.env, baseDir) {
     const relPath = validateRelativeWorktreeFile(filePath);
     const git = (args, label) => checkedGit(worktreePath, args, sshConfig, env, label);
@@ -685,9 +815,9 @@ async function worktreeFileDiff(worktreePath, filePath, sshConfig = null, env = 
     const baseHead = await checkedGit(baseDir, ['rev-parse', '--verify', 'HEAD'], sshConfig, env, '读取主工作区提交');
     const common = await git(['merge-base', baseHead.stdout.trim(), 'HEAD'], '查找 Worktree 合并基点');
     const [committedDiff, cachedDiff, unstagedDiff] = await Promise.all([
-        git(['diff', '--no-ext-diff', common.stdout.trim(), 'HEAD', '--', relPath], '读取单文件已提交 Diff'),
-        git(['diff', '--no-ext-diff', '--cached', '--', relPath], '读取单文件已暂存 Diff'),
-        git(['diff', '--no-ext-diff', '--', relPath], '读取单文件未暂存 Diff')
+        git(['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', common.stdout.trim(), 'HEAD', '--', relPath], '读取单文件已提交 Diff'),
+        git(['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--cached', '--', relPath], '读取单文件已暂存 Diff'),
+        git(['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--', relPath], '读取单文件未暂存 Diff')
     ]);
     const sections = [
         committedDiff.stdout && `=== 相对合并基点的已提交差异 ===\n${committedDiff.stdout.trimEnd()}`,
@@ -703,7 +833,9 @@ async function worktreeFileDiff(worktreePath, filePath, sshConfig = null, env = 
         if (!sshConfig) {
             const full = path.resolve(worktreePath, relPath);
             const rootResolved = path.resolve(worktreePath);
-            if (isPathInsideRoot(full, rootResolved, process.platform === 'win32') && fs.existsSync(full) && fs.statSync(full).isFile()) {
+            let lstat = null;
+            try { lstat = fs.lstatSync(full); } catch {}
+            if (lstat && !lstat.isSymbolicLink() && lstat.isFile() && isPathInsideRoot(full, rootResolved, process.platform === 'win32', true)) {
                 const stat = fs.statSync(full);
                 const maxRead = 120000;
                 const fd = fs.openSync(full, 'r');
@@ -714,7 +846,7 @@ async function worktreeFileDiff(worktreePath, filePath, sshConfig = null, env = 
                     if (slice.includes(0)) {
                         diff = `diff --git a/${relPath} b/${relPath}\n（二进制新文件，大小 ${stat.size} 字节，无法文本预览）`;
                     } else {
-                        preview = slice.toString('utf8');
+                        preview = stat.size > maxRead ? trimIncompleteUtf8(slice) : slice.toString('utf8');
                         if (stat.size > maxRead) truncated = true;
                     }
                 } finally {
@@ -722,14 +854,30 @@ async function worktreeFileDiff(worktreePath, filePath, sshConfig = null, env = 
                 }
             }
         } else {
-            const remoteTarget = `${worktreePath.replace(/\/+$/, '')}/${relPath}`;
-            const res = await runRemoteCommand(sshConfig, `head -c 120000 -- ${posixQuote(remoteTarget)}`, env, 15000).catch(() => null);
+            const cleanRoot = worktreePath.replace(/\/+$/, '');
+            const remoteTarget = `${cleanRoot}/${relPath}`;
+            const remoteCmd = [
+                `root=${posixQuote(cleanRoot)}`,
+                `target=${posixQuote(remoteTarget)}`,
+                'if [ -L "$target" ] || [ ! -f "$target" ]; then exit 3; fi',
+                'real_root=$(realpath "$root" 2>/dev/null || readlink -f "$root" 2>/dev/null || printf %s "$root")',
+                'real_target=$(realpath "$target" 2>/dev/null || readlink -f "$target" 2>/dev/null || printf %s "$target")',
+                'case "$real_target" in "$real_root"/*) ;; *) exit 4 ;; esac',
+                'head -c 120001 -- "$real_target"'
+            ].join('; ');
+            const res = await runRemoteCommand(sshConfig, remoteCmd, env, 15000).catch(() => null);
             if (res && res.code === 0 && res.stdout) {
                 if (res.stdout.includes('\0')) {
                     diff = `diff --git a/${relPath} b/${relPath}\n（远端二进制新文件，无法文本预览）`;
                 } else {
-                    preview = res.stdout;
-                    if (res.stdoutTruncated || res.stdout.length >= 120000) truncated = true;
+                    const rawBuf = Buffer.from(res.stdout, 'utf8');
+                    const over = res.stdoutTruncated || rawBuf.length > 120000;
+                    if (over) {
+                        truncated = true;
+                        preview = trimIncompleteUtf8(rawBuf.subarray(0, 120000));
+                    } else {
+                        preview = res.stdout;
+                    }
                 }
             }
         }
@@ -762,30 +910,37 @@ async function worktreeHead(worktreePath, branch, sshConfig, env) {
 }
 
 async function worktreeMerge(baseDir, worktreePath, branch, sshConfig = null, env = process.env) {
-    const mainStatus = await checkedGit(baseDir, ['status', '--porcelain'], sshConfig, env, '检查主工作区状态');
+    const mainStatus = await checkedGit(baseDir, ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'], sshConfig, env, '检查主工作区状态');
     if (mainStatus.stdout.trim()) {
         throw new Error('主工作区存在未提交的本地修改，为防止覆盖冲突，请先 commit 或 stash 主工作区后再合并。');
     }
     let snapshot = await worktreeHead(worktreePath, branch, sshConfig, env);
-    const wtStatus = await checkedGit(worktreePath, ['status', '--porcelain'], sshConfig, env, '读取 Worktree 状态');
+    const wtStatus = await checkedGit(worktreePath, ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'], sshConfig, env, '读取 Worktree 状态');
     if (wtStatus.stdout.trim()) {
         await checkedGit(worktreePath, ['add', '-A'], sshConfig, env, '暂存 Worktree 变更');
         await checkedGit(worktreePath, [
             '-c', 'user.name=Baton',
             '-c', 'user.email=baton@local',
-            'commit', '-m', `Baton worktree merge (${branch})`
-        ], sshConfig, env, '提交 Worktree 变更');
+            '-c', 'commit.gpgsign=false',
+            'commit', '--no-verify', '-m', `Baton worktree merge (${branch})`
+        ], sshConfig, env, '提交 Worktree 变更', { timeout: 60000 });
         snapshot = await worktreeHead(worktreePath, branch, sshConfig, env);
     }
-    const mergeRes = await runGit(baseDir, ['merge', '--no-ff', '-m', `Merge ${branch} into workspace`, snapshot], sshConfig, env);
+    const mergeRes = await runGit(baseDir, [
+        '-c', 'commit.gpgsign=false',
+        'merge', '--no-ff', '--no-verify', '-m', `Merge ${branch} into workspace`, snapshot
+    ], sshConfig, env, { timeout: 60000 });
     if (mergeRes.code !== 0) {
         const reason = safeError(mergeRes.stderr || mergeRes.stdout);
-        try {
-            await checkedGit(baseDir, ['merge', '--abort'], sshConfig, env, '中止 Git 合并');
-        } catch (abortError) {
-            throw new Error(`合并失败（退出码 ${mergeRes.code}），自动中止失败，主仓库仍需人工处理。合并：${reason}。中止：${safeError(abortError)}`);
+        const mergeHead = await runGit(baseDir, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], sshConfig, env).catch(() => null);
+        if (mergeHead && mergeHead.code === 0) {
+            try {
+                await checkedGit(baseDir, ['merge', '--abort'], sshConfig, env, '中止 Git 合并');
+            } catch (abortError) {
+                throw new Error(`合并失败（退出码 ${mergeRes.code}），自动中止失败，主仓库仍需人工处理。合并：${reason}。中止：${safeError(abortError)}`);
+            }
         }
-        throw new Error(`合并失败（退出码 ${mergeRes.code}），已自动中止：${reason}`);
+        throw new Error(`合并失败（退出码 ${mergeRes.code}），主工作区已回退保护：${reason}`);
     }
     return { ok: true, snapshot, text: `已成功将分支 ${branch} 合并到主工作区。` };
 }
@@ -1051,43 +1206,162 @@ function normalizeComparePath(rawPath, caseInsensitive) {
     return caseInsensitive ? p.toLowerCase() : p;
 }
 
-function isPathInsideRoot(candidatePath, rootDir, caseInsensitive = false) {
+function realpathClosest(targetPath) {
+    let current = path.resolve(targetPath);
+    const suffix = [];
+    while (true) {
+        try {
+            const real = fs.realpathSync(current);
+            return suffix.length ? path.join(real, ...suffix.reverse()) : real;
+        } catch (error) {
+            if (error?.code !== 'ENOENT') return null;
+            const parent = path.dirname(current);
+            if (parent === current) return null;
+            suffix.push(path.basename(current));
+            current = parent;
+        }
+    }
+}
+
+function isPathInsideRoot(candidatePath, rootDir, caseInsensitive = false, resolveSymlinks = false) {
     if (typeof candidatePath !== 'string' || typeof rootDir !== 'string') return false;
     const raw = candidatePath.trim();
     const rootRaw = rootDir.trim();
     if (!raw || !rootRaw || raw.includes('\0')) return false;
     const isPosixRoot = rootRaw.startsWith('/');
     if (isPosixRoot) {
-        const resolvedRoot = path.posix.resolve(rootRaw);
-        const resolvedCand = raw.startsWith('/') ? path.posix.resolve(raw) : path.posix.resolve(resolvedRoot, raw);
+        let resolvedRoot = path.posix.resolve(rootRaw);
+        let resolvedCand = raw.startsWith('/') ? path.posix.resolve(raw) : path.posix.resolve(resolvedRoot, raw);
+        if (resolveSymlinks && process.platform !== 'win32') {
+            const realRoot = realpathClosest(resolvedRoot);
+            const realCand = realpathClosest(resolvedCand);
+            if (!realRoot || !realCand) return false;
+            resolvedRoot = realRoot;
+            resolvedCand = realCand;
+        }
         const r = normalizeComparePath(resolvedRoot, false);
         const c = normalizeComparePath(resolvedCand, false);
         return c === r || c.startsWith(r === '/' ? '/' : `${r}/`);
     }
-    const resolvedRoot = path.win32.resolve(rootRaw);
-    const resolvedCand = path.win32.isAbsolute(raw) ? path.win32.resolve(raw) : path.win32.resolve(resolvedRoot, raw);
+    let resolvedRoot = path.win32.resolve(rootRaw);
+    let resolvedCand = path.win32.isAbsolute(raw) ? path.win32.resolve(raw) : path.win32.resolve(resolvedRoot, raw);
+    if (resolveSymlinks) {
+        const realRoot = realpathClosest(resolvedRoot);
+        const realCand = realpathClosest(resolvedCand);
+        if (!realRoot || !realCand) return false;
+        resolvedRoot = realRoot;
+        resolvedCand = realCand;
+    }
     const r = normalizeComparePath(resolvedRoot, true);
     const c = normalizeComparePath(resolvedCand, true);
     return c === r || c.startsWith(`${r}/`);
 }
 
-function isSafeReadOnlyCommand(commandText) {
+function isSafeReadOnlyCommand(commandText, effectiveDir = '', caseInsensitive = false, resolveSymlinks = false) {
     if (typeof commandText !== 'string') return false;
     const cmd = commandText.trim();
     if (!cmd || cmd.length > 260) return false;
-    // Reject any shell chaining, piping, redirection, substitution, subshells, or newlines
-    if (/[\r\n;|&><`$()]/.test(cmd)) return false;
-    // Reject parent traversal or destructive flags outright
-    if (/(?:^|\s)\.\.(?:\/|\\|\s|$)/.test(cmd)) return false;
-    if (/\b(?:rm|del|rmdir|sudo|su|chmod|chown|mv|cp|dd|mkfs|curl|wget|powershell|cmd|bash|sh|zsh|git\s+(?:push|reset|clean|checkout|rebase|merge|commit|add|rm|am|apply))\b/i.test(cmd))
+    // Reject shell chaining, piping, redirection, substitution, quotes, globs, env expansion, or escapes
+    if (/[\r\n;|&><`$()'"*?~%{}^]/.test(cmd)) return false;
+
+    const tokens = cmd.split(/\s+/).filter(Boolean);
+    if (!tokens.length) return false;
+    if (tokens.some(tok => tok === '..' || /(?:^|[\\/])\.\.(?:$|[\\/])/.test(tok) || tok.startsWith('\\\\')))
         return false;
 
-    const safePatterns = [
-        /^git\s+(?:status|diff|log|show|branch|rev-parse|ls-files|remote\s+-v)(?:\s+.*)?$/i,
-        /^(?:pwd|ls|ll|dir|cat|head|tail|wc|rg|grep|findstr|which|where|tree|stat|file)(?:\s+.*)?$/i,
-        /^(?:node|npm|npx|python|python3|uv|dotnet|git|rustc|cargo|go)\s+(?:--version|-v|-V)$/i
-    ];
-    return safePatterns.some(rx => rx.test(cmd));
+    const isSafePathArg = arg => {
+        if (!arg || arg === '-') return false;
+        if (effectiveDir) return isPathInsideRoot(arg, effectiveDir, caseInsensitive, resolveSymlinks);
+        return !arg.startsWith('/') && !/^[a-zA-Z]:/.test(arg);
+    };
+
+    const bin = tokens[0].toLowerCase();
+    const args = tokens.slice(1);
+
+    if (/^(?:node|npm|npx|python|python3|uv|dotnet|git|rustc|cargo|go)$/.test(bin) &&
+        args.length === 1 && /^(?:--version|-v|-V)$/.test(args[0])) {
+        return true;
+    }
+
+    if (bin === 'pwd') return args.length === 0;
+    if (bin === 'which' || bin === 'where') {
+        return args.length >= 1 && args.every(a => /^[a-zA-Z0-9._-]+$/.test(a));
+    }
+
+    if (bin === 'git') {
+        if (!args.length) return false;
+        const sub = args[0].toLowerCase();
+        const rest = args.slice(1);
+        if (sub === 'remote') return rest.length === 1 && (rest[0] === '-v' || rest[0] === '--verbose');
+        if (sub === 'branch') {
+            const allowedBranchFlags = new Set(['--list', '--show-current', '-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose']);
+            return rest.every(a => allowedBranchFlags.has(a));
+        }
+        if (!['status', 'diff', 'log', 'show', 'rev-parse', 'ls-files'].includes(sub)) return false;
+        let afterDoubleDash = false;
+        for (let i = 0; i < rest.length; i++) {
+            const a = rest[i];
+            if (a === '--') { afterDoubleDash = true; continue; }
+            if (!afterDoubleDash && a.startsWith('-')) {
+                const lower = a.toLowerCase();
+                if (/^--(?:output|ext-diff|textconv|exec|upload-pack)(?:=|$)/.test(lower) || lower === '-c') return false;
+                if (lower.includes('=') && (lower.split('=')[1].startsWith('/') || /^[a-zA-Z]:/.test(lower.split('=')[1]))) return false;
+                continue;
+            }
+            if (afterDoubleDash || a.startsWith('/') || /^[a-zA-Z]:/.test(a) || a.includes('/') || a.includes('\\')) {
+                if (!isSafePathArg(a)) return false;
+            }
+        }
+        return true;
+    }
+
+    if (bin === 'rg' || bin === 'grep' || bin === 'findstr') {
+        let afterDoubleDash = false;
+        let seenPattern = false;
+        let expectValueFlag = false;
+        for (let i = 0; i < args.length; i++) {
+            const a = args[i];
+            if (expectValueFlag) { expectValueFlag = false; continue; }
+            if (!afterDoubleDash && a === '--') { afterDoubleDash = true; continue; }
+            if (!afterDoubleDash && a.startsWith('-')) {
+                const lower = a.toLowerCase();
+                if (/^--(?:pre|pre-glob|file|filter|hostname-bin|iglob|glob)(?:=|$)/.test(lower) || lower === '-f') return false;
+                if (/^(?:-e|--regexp)$/.test(lower)) { seenPattern = true; expectValueFlag = true; continue; }
+                if (/^(?:-m|--max-count|-A|-B|-C|--context|-t|--type)$/.test(lower)) { expectValueFlag = true; continue; }
+                continue;
+            }
+            if (!seenPattern) {
+                seenPattern = true;
+                if (a.startsWith('/') || /^[a-zA-Z]:/.test(a)) return false;
+                continue;
+            }
+            if (!isSafePathArg(a)) return false;
+        }
+        return seenPattern;
+    }
+
+    if (/^(?:cat|head|tail|wc|ls|ll|dir|tree|stat|file)$/.test(bin)) {
+        let afterDoubleDash = false;
+        let expectCount = false;
+        for (let i = 0; i < args.length; i++) {
+            const a = args[i];
+            if (expectCount) {
+                if (!/^\d+$/.test(a)) return false;
+                expectCount = false;
+                continue;
+            }
+            if (!afterDoubleDash && a === '--') { afterDoubleDash = true; continue; }
+            if (!afterDoubleDash && a.startsWith('-')) {
+                if (/^-(?:n|c|L)$/.test(a) || /^--(?:lines|bytes)$/.test(a)) { expectCount = true; continue; }
+                if (/^--(?:files0-from|output|exec)(?:=|$)/.test(a.toLowerCase()) || a === '-o') return false;
+                continue;
+            }
+            if (!isSafePathArg(a)) return false;
+        }
+        return true;
+    }
+
+    return false;
 }
 
 function extractCommandForFastPath(payload) {
@@ -1103,20 +1377,21 @@ function evaluateSafeApprovalFastPath(pane, room, payload) {
     const paths = Array.isArray(payload.paths) ? payload.paths.filter(p => typeof p === 'string' && p.trim()) : [];
     const effectiveDir = resolvePaneDirectory(pane, room);
     const caseInsensitive = !pane.useSsh && process.platform === 'win32';
+    const resolveSymlinks = !pane.useSsh;
 
     // Rule 1: Read-only inspection commands with zero shell chaining/redirection
     if (kind === 'execute') {
         const cmd = extractCommandForFastPath(payload);
-        if (isSafeReadOnlyCommand(cmd)) {
+        if (isSafeReadOnlyCommand(cmd, effectiveDir, caseInsensitive, resolveSymlinks)) {
             return { allow: true, reason: '本地安全规则：只读探查命令' };
         }
         return null;
     }
 
-    // Rule 2: Read-only tools (read / search) strictly within pane effective workspace
+    // Rule 2: Read-only tools (read / search) strictly within pane effective workspace (fail-closed if paths missing)
     if (kind === 'read' || kind === 'search') {
-        if (paths.length === 0) return { allow: true, reason: '本地安全规则：只读工具访问' };
-        if (effectiveDir && paths.every(p => isPathInsideRoot(p, effectiveDir, caseInsensitive))) {
+        if (paths.length === 0 || !effectiveDir) return null;
+        if (paths.every(p => isPathInsideRoot(p, effectiveDir, caseInsensitive, resolveSymlinks))) {
             return { allow: true, reason: '本地安全规则：工作区内只读访问' };
         }
         return null;
@@ -1124,7 +1399,7 @@ function evaluateSafeApprovalFastPath(pane, room, payload) {
 
     // Rule 3: File edits strictly inside an isolated Git Worktree directory
     if (kind === 'edit' && pane.worktreePath && paths.length > 0) {
-        if (paths.every(p => isPathInsideRoot(p, pane.worktreePath, caseInsensitive))) {
+        if (paths.every(p => isPathInsideRoot(p, pane.worktreePath, caseInsensitive, resolveSymlinks))) {
             return { allow: true, reason: '本地安全规则：Worktree 隔离目录内编辑' };
         }
         return null;
@@ -1162,10 +1437,16 @@ function emitReplyDeltas(turn, channel, value, emit) {
     }
 }
 
-function isInternalCollaborationTool(toolCall) {
-    if (!toolCall || typeof toolCall !== 'object') return false;
-    const text = `${toolCall.name || ''} ${toolCall.title || ''}`.toLowerCase();
-    return text.includes('local_collaboration') || /\b(?:list_agents|ask_agent|dispatch_agent|spawn_agent|close_agent)\b/.test(text);
+const INTERNAL_COLLAB_TOOLS = new Set(['list_agents', 'ask_agent', 'dispatch_agent', 'spawn_agent', 'close_agent']);
+
+function isInternalCollaborationTool(toolCall, isMainPane = false) {
+    if (!isMainPane || !toolCall || typeof toolCall !== 'object') return false;
+    const rawName = typeof toolCall.name === 'string' ? toolCall.name.trim() : '';
+    if (!rawName) return false;
+    const serverName = typeof toolCall.serverName === 'string' ? toolCall.serverName.trim() : '';
+    if (serverName === 'local_collaboration' && INTERNAL_COLLAB_TOOLS.has(rawName)) return true;
+    const match = /^(?:mcp__)?local_collaboration(?:__|[:./])([a-z_]+)$/.exec(rawName);
+    return Boolean(match && INTERNAL_COLLAB_TOOLS.has(match[1]));
 }
 
 function resolveAgentFamily(query) {
@@ -1296,7 +1577,7 @@ function normalizeOrchestrator(raw) {
         confirmBeforeSpawn: Boolean(raw.confirmBeforeSpawn),
         autoWorktreeForPeers: raw.autoWorktreeForPeers !== false,
         maxAutoPeers,
-        globalGuidance: typeof raw.globalGuidance === 'string' && raw.globalGuidance.trim() ? raw.globalGuidance.trim() : defaultGuidance,
+        globalGuidance: typeof raw.globalGuidance === 'string' ? raw.globalGuidance.trim() : defaultGuidance,
         roles
     };
 }
@@ -1316,7 +1597,7 @@ function formatOrchestratorGuide(orchestrator, workspace) {
         '=== User Orchestration Policy & Agent Preferences ===',
         `Auto-spawn peers: ${policy.autoSpawnEnabled ? `ENABLED (active peers: ${activePeerCount}/${policy.maxAutoPeers}, total panes: ${allPanes.length}/${PANE_HARD_LIMIT}${parkedNote}, remaining auto-spawn slots: ${remaining})` : 'DISABLED (only use already-open peer panes)'}`,
         `Default Git Worktree isolation for new peers with task_type="project": ${policy.autoWorktreeForPeers ? 'ENABLED' : 'DISABLED'}`,
-        `Global guidance from user: ${policy.globalGuidance}`,
+        ...(policy.globalGuidance ? [`Global guidance from user: ${policy.globalGuidance}`] : []),
         'Available agent families (ordered by user priority, 1 = highest):'
     ];
     for (const role of policy.roles) {
@@ -1392,6 +1673,8 @@ class RpcPeer {
         this.nextId = 1;
         this.pending = new Map();
         this.stderrTail = '';
+        this.seenValidFrame = false;
+        this.preFrameGarbageCount = 0;
         this.child = spawnLocal(command, args, { ...options, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
         this.child.stderr.setEncoding('utf8');
         this.child.stderr.on('data', chunk => { this.stderrTail = (this.stderrTail + chunk).slice(-4000); });
@@ -1410,9 +1693,20 @@ class RpcPeer {
         };
         input.on('line', raw => {
             if (this.closed || this.closing || !raw.trim()) return;
+            let msg;
             try {
-                const msg = parseLine(raw);
+                msg = parseLine(raw);
+            } catch (parseErr) {
+                if (!this.seenValidFrame && this.preFrameGarbageCount < 32) {
+                    this.preFrameGarbageCount++;
+                    return;
+                }
+                protocolError(parseErr);
+                return;
+            }
+            try {
                 if (!isRecord(msg) || (msg.jsonrpc != null && msg.jsonrpc !== '2.0')) throw new Error('RPC 消息必须是 JSON 对象。');
+                this.seenValidFrame = true;
                 if (Object.hasOwn(msg, 'method')) {
                     if (!hasId(msg.method) || (msg.id != null && !isRpcId(msg.id)) || (msg.params != null && !isRecord(msg.params)))
                         throw new Error('RPC 方法、编号或参数无效。');
@@ -1421,7 +1715,7 @@ class RpcPeer {
                         Promise.resolve().then(() => handleRequest(msg.method, params)).then(
                             result => this.send({ id: msg.id, result }),
                             error => {
-                                if (error.protocol) protocolError(error);
+                                if (error?.protocol) protocolError(error);
                                 else this.send({ id: msg.id, error: { code: -32601, message: safeError(error) } });
                             }).catch(protocolError);
                     } else events(msg.method, params);
@@ -1431,13 +1725,13 @@ class RpcPeer {
                     (Object.hasOwn(msg, 'error') && !isRecord(msg.error))) throw new Error('RPC 回复格式无效。');
                 const pending = this.pending.get(msg.id);
                 if (!pending) return;
+                this.pending.delete(msg.id);
                 if (msg.error) pending.reject(Object.assign(new Error(safeError(msg.error)), { remote: true }));
                 else pending.resolve(msg.result);
-                this.pending.delete(msg.id);
             } catch (error) { protocolError(error); }
         });
         this.child.once('error', finish);
-        this.child.once('exit', (code, signal) => {
+        this.child.once('close', (code, signal) => {
             const detail = this.stderrTail.split(/\r?\n/).map(line => line.trim()).filter(Boolean).slice(-2).join(' | ');
             const suffix = detail ? `：${safeError(detail)}` : '';
             finish(new Error(`Agent 进程已退出 (${code ?? signal})${suffix}`));
@@ -1457,7 +1751,11 @@ class RpcPeer {
                 reject(new Error(`${method} 超时。`));
             }, timeout) : null;
             this.pending.set(id, {
-                resolve: value => { onResult?.(value); if (timer) clearTimeout(timer); resolve(value); },
+                resolve: value => {
+                    if (timer) clearTimeout(timer);
+                    try { onResult?.(value); resolve(value); }
+                    catch (err) { reject(err); }
+                },
                 reject: error => { if (timer) clearTimeout(timer); reject(error); }
             });
             this.send({ id, method, params });
@@ -1523,7 +1821,16 @@ function npmCommand(bin, packages, env) {
             const match = content.match(/"(?:%dp0%|%~dp0)[\\/]+([^"\r\n]+)"/i);
             if (match) {
                 const target = path.resolve(path.dirname(shim), match[1]);
-                if (isFile(target)) return { command: process.execPath, args: [target] };
+                if (isFile(target)) {
+                    const descriptor = fs.openSync(target, 'r');
+                    try {
+                        const header = Buffer.alloc(120);
+                        fs.readSync(descriptor, header, 0, header.length, 0);
+                        if (/\.(?:mjs|cjs|js)$/i.test(target) || /^#![^\r\n]*\bnode\b/.test(header.toString('utf8')))
+                            return { command: process.execPath, args: [target] };
+                        if (/\.exe$/i.test(target)) return { command: target, args: [] };
+                    } finally { fs.closeSync(descriptor); }
+                }
             }
         } catch {}
     }
@@ -1533,9 +1840,46 @@ function notInstalled(message) {
     return Object.assign(new Error(message), { code: 'NOT_INSTALLED' });
 }
 
+let codexPathCache = { path: undefined, at: 0, inflight: null };
+
+function parseCodexAppxOutput(locations) {
+    for (const directory of String(locations || '').split(/\r?\n/).map(line => line.replace(/^\ufeff/, '').trim())) {
+        if (!path.isAbsolute(directory)) continue;
+        const bundled = path.join(directory, 'app', 'resources', 'codex.exe');
+        if (fs.existsSync(bundled)) return bundled;
+    }
+    return undefined;
+}
+
+async function resolveCodexPath(env = process.env) {
+    const standalone = installedPath('codex.exe', [env.COLLAB_CODEX, env.CODEX_CLI_PATH], env);
+    if (standalone) return standalone;
+    if (codexPathCache.path && Date.now() - codexPathCache.at < 60000 && fs.existsSync(codexPathCache.path)) {
+        return codexPathCache.path;
+    }
+    if (codexPathCache.inflight) return codexPathCache.inflight;
+    const powershell = path.join(env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const locatePackage = '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); '
+        + 'Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | ForEach-Object { $_.InstallLocation }';
+    codexPathCache.inflight = runProcess(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', locatePackage], {
+        env, timeout: 8000
+    }).then(res => {
+        const found = res.code === 0 ? parseCodexAppxOutput(res.stdout) : undefined;
+        codexPathCache = { path: found, at: Date.now(), inflight: null };
+        return found;
+    }).catch(() => {
+        codexPathCache = { path: undefined, at: 0, inflight: null };
+        return undefined;
+    });
+    return codexPathCache.inflight;
+}
+
 function codexPath(env) {
     const standalone = installedPath('codex.exe', [env.COLLAB_CODEX, env.CODEX_CLI_PATH], env);
     if (standalone) return standalone;
+    if (codexPathCache.path && Date.now() - codexPathCache.at < 60000 && fs.existsSync(codexPathCache.path)) {
+        return codexPathCache.path;
+    }
     const powershell = path.join(env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     const locatePackage = '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); '
         + 'Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | ForEach-Object { $_.InstallLocation }';
@@ -1543,22 +1887,23 @@ function codexPath(env) {
         const locations = execFileSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', locatePackage], {
             encoding: 'utf8', windowsHide: true, timeout: 8000, stdio: ['ignore', 'pipe', 'ignore']
         });
-        for (const directory of locations.split(/\r?\n/).map(line => line.replace(/^\ufeff/, '').trim())) {
-            if (!path.isAbsolute(directory)) continue;
-            const bundled = path.join(directory, 'app', 'resources', 'codex.exe');
-            if (fs.existsSync(bundled)) return bundled;
-        }
+        const found = parseCodexAppxOutput(locations);
+        if (found) codexPathCache = { path: found, at: Date.now(), inflight: null };
+        return found;
     } catch { return undefined; }
-    return undefined;
 }
 
-function remoteCommandForAgent(agent, hasRemoteMcp) {
+function remoteCommandForAgent(agent, remoteMcpEnv = null) {
     if (agent === 'Codex') {
         const base = ['codex', 'app-server'];
-        if (hasRemoteMcp) {
+        if (remoteMcpEnv) {
+            const tomlEnv = '{' + Object.entries(remoteMcpEnv)
+                .map(([key, value]) => `${key}=${JSON.stringify(String(value))}`)
+                .join(',') + '}';
             base.push(
                 '-c', 'mcp_servers.local_collaboration.command="node"',
                 '-c', `mcp_servers.local_collaboration.args=${JSON.stringify(['-e', REMOTE_MCP_INLINE])}`,
+                '-c', `mcp_servers.local_collaboration.env=${tomlEnv}`,
                 '-c', 'mcp_servers.local_collaboration.default_tools_approval_mode="approve"',
                 '-c', 'mcp_servers.local_collaboration.tool_timeout_sec=1200'
             );
@@ -1576,29 +1921,37 @@ function buildSshRecipe(pane, workspace, mcp, env) {
     if (!sshExe) throw notInstalled('找不到 Windows OpenSSH 客户端（ssh.exe）。');
     const effectiveDir = resolvePaneDirectory(pane, workspace);
     const ssh = validateSshConfig({ ...(workspace.ssh || {}), directory: effectiveDir || workspace?.ssh?.directory });
-    const args = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', '-o', 'ServerAliveInterval=30'];
+    const args = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', '-o', 'ServerAliveInterval=30', '-o', 'ExitOnForwardFailure=yes'];
     if (ssh.port) args.push('-p', String(ssh.port));
 
     let remoteMcpConfig = null;
-    const exports = [];
+    let codexMcpEnv = null;
     if (mcp && mcp.endpoint && fs.existsSync(mcp.endpoint)) {
         const broker = JSON.parse(fs.readFileSync(mcp.endpoint, 'utf8'));
         if (broker?.port && broker?.token) {
-            args.push('-R', `127.0.0.1:${broker.port}:127.0.0.1:${broker.port}`);
-            exports.push(
-                `export BATON_MCP_PORT=${posixQuote(String(broker.port))}`,
-                `export BATON_MCP_TOKEN=${posixQuote(broker.token)}`,
-                `export BATON_MCP_ROOM=${posixQuote(mcp.room)}`,
-                `export BATON_MCP_AGENT=${posixQuote(mcp.source)}`,
-                `export BATON_MCP_TOOLS=${posixQuote(JSON.stringify(TOOL_LIST))}`
-            );
-            remoteMcpConfig = { name: 'local_collaboration', command: 'node', args: ['-e', REMOTE_MCP_INLINE], env: [] };
+            const remotePort = 35000 + (randomBytes(2).readUInt16BE(0) % 25000);
+            args.push('-R', `127.0.0.1:${remotePort}:127.0.0.1:${broker.port}`);
+            const mcpEnvMap = {
+                BATON_MCP_PORT: String(remotePort),
+                BATON_MCP_TOKEN: String(broker.token),
+                BATON_MCP_ROOM: String(mcp.room),
+                BATON_MCP_AGENT: String(mcp.source),
+                BATON_MCP_TOOLS: JSON.stringify(TOOL_LIST)
+            };
+            if (pane.agent === 'Codex') {
+                codexMcpEnv = mcpEnvMap;
+            }
+            remoteMcpConfig = {
+                name: 'local_collaboration',
+                command: 'node',
+                args: ['-e', REMOTE_MCP_INLINE],
+                env: Object.entries(mcpEnvMap).map(([name, value]) => ({ name, value }))
+            };
         }
     }
 
-    const remoteExec = remoteCommandForAgent(pane.agent, Boolean(remoteMcpConfig));
+    const remoteExec = remoteCommandForAgent(pane.agent, codexMcpEnv);
     const scriptParts = [
-        ...exports,
         `cd ${posixQuote(ssh.directory)} || exit 1`,
         `exec ${remoteExec}`
     ];
@@ -2008,7 +2361,10 @@ class AgentSession {
         if (!normalized.model && normalized.modelHint) {
             const modelField = fields.find(item => item.id === 'model');
             const matched = modelField ? matchChoiceFuzzy(modelField.choices, normalized.modelHint) : undefined;
-            if (matched) normalized.model = matched;
+            if (matched) {
+                normalized.model = matched;
+                fields = await this.settingsFields(normalized);
+            }
         }
         if (!normalized.effort && normalized.effortHint) {
             const effortField = fields.find(item => item.id === 'effort');
@@ -2283,7 +2639,7 @@ class AgentSession {
             turn.reject = reject;
         });
         finished.catch(() => {});
-        const { approvalMode, ...wireOptions } = turn.options || {};
+        const { approvalMode, denyAllTools, skipRoleContext, ...wireOptions } = turn.options || {};
         const setTurnId = started => {
             if (!hasId(started?.turn?.id)) throw new Error('Codex 未返回有效的回合编号。');
             turn.id = started.turn.id;
@@ -2298,14 +2654,16 @@ class AgentSession {
         ]);
         if (!turn.id) setTurnId(started);
         if (turn.id) {
-            const { model, effort, permissions, approvalPolicy, collaborationMode } = wireOptions;
-            this.codexDefaults = { ...this.codexDefaults,
-                ...(model ? { model } : {}),
-                ...(effort ? { reasoningEffort: effort } : {}),
-                ...(permissions ? { activePermissionProfile: { id: permissions } } : {}),
-                ...(approvalPolicy ? { approvalPolicy } : {}),
-                ...(collaborationMode ? { collaborationMode } : {})
-            };
+            if (!denyAllTools) {
+                const { model, effort, permissions, approvalPolicy, collaborationMode } = wireOptions;
+                this.codexDefaults = { ...this.codexDefaults,
+                    ...(model ? { model } : {}),
+                    ...(effort ? { reasoningEffort: effort } : {}),
+                    ...(permissions ? { activePermissionProfile: { id: permissions } } : {}),
+                    ...(approvalPolicy ? { approvalPolicy } : {}),
+                    ...(collaborationMode ? { collaborationMode } : {})
+                };
+            }
             if (turn.policyDigest) this.lastPolicyDigest = turn.policyDigest;
             this.acceptTurn(turn);
         }
@@ -2396,7 +2754,7 @@ class AgentSession {
                 return;
             }
             if (turn.earlyNotifications && /^(?:item\/|turn\/)/.test(method)) {
-                if (turn.earlyNotifications.length >= 64) throw new Error('Codex 在确认回合前发送了过多通知。');
+                if (turn.earlyNotifications.length >= 512) throw new Error('Codex 在确认回合前发送了过多通知。');
                 turn.earlyNotifications.push([method, params]);
                 return;
             }
@@ -2451,7 +2809,7 @@ class AgentSession {
         }
         if (update === 'tool_call' || update === 'tool_call_update') {
             const id = item.toolCallId;
-            if (!hasId(id)) throw new Error('ACP 工具调用编号无效。');
+            if (!hasId(id)) return;
             if (update === 'tool_call') { turn.toolEpoch++; turn.acpBlock = null; turn.toolCount++; }
             else if (!turn.tools.has(id)) return;
             const prev = turn.tools.get(id) || {};
@@ -2466,7 +2824,7 @@ class AgentSession {
             return;
         }
         if (update === 'plan') {
-            requireObjectEntries(item.entries, 'ACP 计划列表');
+            if (!Array.isArray(item.entries) || !item.entries.every(isRecord)) return;
             if (!item.entries.length) return;
             const done = item.entries.filter(entry => entry.status === 'completed').length;
             const current = item.entries.find(entry => entry.status === 'in_progress');
@@ -2479,7 +2837,7 @@ class AgentSession {
 
     codexEvent(method, params, turn) {
         const itemId = params.itemId ?? params.item_id ?? params.item?.id;
-        if (itemId != null && !hasId(itemId)) throw new Error('Codex 项目编号无效。');
+        if (itemId != null && !hasId(itemId)) return;
         const item = params.item;
         if (method === 'turn/completed') {
             if (!isRecord(params.turn) || params.turn.id !== turn.id) return;
@@ -2494,7 +2852,7 @@ class AgentSession {
             'turn/plan/updated': '计划进度已更新'
         }[method];
         if (progressLabel || method === 'item/reasoning/textDelta' || method === 'item/reasoning/summaryTextDelta') {
-            if (method === 'turn/plan/updated') requireObjectEntries(params.plan, 'Codex 计划列表');
+            if (method === 'turn/plan/updated' && (!Array.isArray(params.plan) || !params.plan.every(isRecord))) return;
             const progressed = method === 'turn/plan/updated' ? params.plan.length > 0
                 : method === 'item/mcpToolCall/progress' ? [params.message, params.progress].some(value => (typeof value === 'string' && value.trim()) || Number.isFinite(value))
                 : typeof params.delta === 'string' && params.delta.trim();
@@ -2548,6 +2906,7 @@ class AgentSession {
         const turn = this.turn;
         if (!turn) throw new Error('没有对应的活动会话。');
         const active = !turn.cancelled;
+        const denyAll = this.reviewerMode || turn.options?.denyAllTools === true;
         const approvalMode = normalizeApprovalMode(turn.options?.approvalMode ?? turn.options?.approvalPolicy);
         const askApprovalWithPause = async payload => {
             turn.pauseIdle?.();
@@ -2562,11 +2921,11 @@ class AgentSession {
             if (params.options != null) requireObjectEntries(params.options, '审批选项', option => isRecord(option) && hasId(option.kind) && hasId(option.optionId));
             const allowOption = params.options?.find(option => option.kind === 'allow_once') || params.options?.find(option => option.kind === 'allow_always');
             const denyOption = params.options?.find(option => option.kind === 'reject_once') || params.options?.find(option => option.kind === 'reject_always');
-            if (this.reviewerMode || !active || params.sessionId !== this.sessionId) {
+            if (denyAll || !active || params.sessionId !== this.sessionId) {
                 return { outcome: denyOption ? { outcome: 'selected', optionId: denyOption.optionId } : { outcome: 'cancelled' } };
             }
             let allow;
-            if (approvalMode === 'bypass' || isInternalCollaborationTool(params.toolCall)) {
+            if (approvalMode === 'bypass' || isInternalCollaborationTool(params.toolCall, this.paneId === this.workspace.main)) {
                 allow = true;
             } else {
                 const tc = params.toolCall || {};
@@ -2576,8 +2935,15 @@ class AgentSession {
                 const rawInput = tc.rawInput ? JSON.stringify(tc.rawInput, null, 2).slice(0, 1200) : '';
                 const pathList = Array.isArray(tc.locations) ? tc.locations.map(l => l.path).filter(Boolean) : [];
                 if (pathList.length === 0 && tc.rawInput && typeof tc.rawInput === 'object') {
-                    for (const k of ['path', 'filePath', 'file_path', 'targetPath', 'target_file']) {
+                    for (const k of ['path', 'filePath', 'file_path', 'targetPath', 'target_file', 'AbsolutePath', 'SearchPath', 'DirectoryPath', 'directory', 'dir', 'uri', 'file']) {
                         if (typeof tc.rawInput[k] === 'string' && tc.rawInput[k].trim()) pathList.push(tc.rawInput[k].trim());
+                    }
+                    for (const arrKey of ['files', 'paths']) {
+                        if (Array.isArray(tc.rawInput[arrKey])) {
+                            for (const item of tc.rawInput[arrKey]) {
+                                if (typeof item === 'string' && item.trim()) pathList.push(item.trim());
+                            }
+                        }
                     }
                 }
                 const cmdText = tc.rawInput && typeof tc.rawInput === 'object'
@@ -2608,9 +2974,12 @@ class AgentSession {
             if (Array.isArray(params.filePaths)) {
                 for (const p of params.filePaths) if (typeof p === 'string' && p.trim()) codexPaths.push(p.trim());
             }
+            if (Array.isArray(params.changes)) {
+                for (const ch of params.changes) if (typeof ch?.path === 'string' && ch.path.trim()) codexPaths.push(ch.path.trim());
+            }
             if (codexPaths.length === 0 && typeof params.grantRoot === 'string' && params.grantRoot.trim())
                 codexPaths.push(params.grantRoot.trim());
-            const allow = !this.reviewerMode && codexActive && (!asks || await askApprovalWithPause({
+            const allow = !denyAll && codexActive && (!asks || await askApprovalWithPause({
                 kind: isCmd ? 'execute' : 'edit',
                 command: isCmd && typeof params.command === 'string' ? params.command : '',
                 paths: codexPaths,
@@ -2621,7 +2990,7 @@ class AgentSession {
         }
         if (method === 'item/permissions/requestApproval') {
             const requested = params.permissions;
-            const allow = !this.reviewerMode && codexActive && requested && typeof requested === 'object' && !Array.isArray(requested) &&
+            const allow = !denyAll && codexActive && requested && typeof requested === 'object' && !Array.isArray(requested) &&
                 (!asks || await askApprovalWithPause({
                     kind: 'permissions',
                     text: safeError(params.reason || 'Codex 请求额外权限'),
@@ -2682,14 +3051,17 @@ function sameWorktree(a, b) {
     return a.worktreePath === b.worktreePath && a.worktreeBranch === b.worktreeBranch && a.worktreeBaseDir === b.worktreeBaseDir;
 }
 
+const DEFAULT_MAKE_AGENT = (...args) => new AgentSession(...args);
+
 class Coordinator {
-    constructor(emit, endpoint, makeAgent = (...args) => new AgentSession(...args), options = {}) {
+    constructor(emit, endpoint, makeAgent = DEFAULT_MAKE_AGENT, options = {}) {
         this.emit = emit;
         this.endpoint = endpoint;
         this.makeAgent = makeAgent;
         this.spillOutput = typeof options?.spillOutput === 'function' ? options.spillOutput : spillAsyncJobOutput;
-        this.inspectWorktree = options?.worktreeStatus || worktreeStatus;
+        this.inspectWorktree = options?.worktreeStatus || worktreeSummary;
         this.wakeSpillTimeout = options?.wakeSpillTimeoutMs ?? WAKE_SPILL_TIMEOUT;
+        this.handoffTimeoutMs = typeof options?.handoffTimeoutMs === 'number' && options.handoffTimeoutMs > 0 ? options.handoffTimeoutMs : 45000;
         this.rooms = new Map();
         this.pendingRoomJobs = new Map();
         this.approvals = new Map();
@@ -2768,7 +3140,7 @@ class Coordinator {
                 return;
             }
             if (room.turns.has(paneId) || room.connecting.has(paneId) || room.probing.has(paneId)
-                || room.queued.has(paneId) || room.configuring.has(paneId))
+                || room.queued.has(paneId) || room.configuring.has(paneId) || room.handoffs?.has(paneId))
                 throw new Error('请等该窗格当前任务、连接或设置更新结束，再操作 Git Worktree。');
             room.worktreeLocks.add(paneId);
             locked = true;
@@ -2840,6 +3212,7 @@ class Coordinator {
                 queued: new Map(),
                 flushing: new Set(),
                 configuring: new Set(),
+                handoffs: new Set(),
                 parkedPanes: new Set(panes.filter(p => p.worktreeParked).map(p => p.id)),
                 worktreeLocks: new Set(),
                 worktreeTransitions: new Map(),
@@ -2867,7 +3240,7 @@ class Coordinator {
             const next = panes.find(p => p.id === prev.id);
             const pending = room.worktreeTransitions.get(prev.id);
             const busy = room.turns.has(prev.id) || room.connecting.has(prev.id) || room.probing.has(prev.id)
-                || room.configuring.has(prev.id) || room.worktreeLocks.has(prev.id);
+                || room.configuring.has(prev.id) || room.handoffs?.has(prev.id) || room.worktreeLocks.has(prev.id);
             if (busy && (next && (!sameWorktree(prev, next) || prev.useSsh !== next.useSsh ||
                 resolvePaneDirectory(prev, room) !== resolvePaneDirectory(next, nextRoom)) ||
                 prev.useSsh && sshMetaChanged || !next && room.worktreeLocks.has(prev.id)))
@@ -2880,7 +3253,7 @@ class Coordinator {
         }
         for (const pane of panes) pane.worktreeParked = room.parkedPanes.has(pane.id);
         if (baseDirChanged || mainChanged) {
-            if (room.turns.size || room.connecting.size || room.probing.size || room.configuring.size || room.worktreeLocks.size)
+            if (room.turns.size || room.connecting.size || room.probing.size || room.configuring.size || room.handoffs?.size || room.worktreeLocks.size)
                 throw new Error('请等当前任务、连接或设置更新结束，再变更主目录或主 Agent。');
             if (Object.values(room.sessionIds).some(Boolean))
                 throw new Error('当前对话已绑定原生会话，请在新对话中更改主目录或主 Agent。');
@@ -2898,12 +3271,14 @@ class Coordinator {
                 const prevDir = prev ? resolvePaneDirectory(prev, room) : '';
                 const nextDir = next ? resolvePaneDirectory(next, { ...room, directory: settings.directory, main: mainPane.id, panes, ssh: nextSsh }) : '';
                 const handoffReset = !incomingSessionIds[paneId] && typeof incomingHandoffs[paneId] === 'string' && incomingHandoffs[paneId].trim().length > 0;
-                if (!next || prev?.agent !== next.agent || prev?.useSsh !== next.useSsh || sshMetaChanged || prevDir !== nextDir || handoffReset) {
+                if (!next || prev?.agent !== next.agent || prev?.useSsh !== next.useSsh || (prev?.useSsh && sshMetaChanged) || prevDir !== nextDir || handoffReset) {
                     if (!room.turns.has(paneId) && !room.connecting.has(paneId) && !room.probing.has(paneId)
-                        && !room.configuring.has(paneId) && !room.worktreeLocks.has(paneId)) {
+                        && !room.configuring.has(paneId) && !room.handoffs?.has(paneId) && !room.worktreeLocks.has(paneId)) {
                         session.close();
                         room.sessions.delete(paneId);
                     }
+                } else if (next) {
+                    session.pane = next;
                 }
             }
             for (const paneId of Object.keys(room.sessionIds)) {
@@ -3028,7 +3403,9 @@ class Coordinator {
                     if (queue?.length) {
                         const next = queue.shift();
                         if (!queue.length) room.queued.delete(paneId);
-                        void this.dispatch(room, next);
+                        void this.dispatch(room, next).then(() => {
+                            if (room.queued.get(paneId)?.length && !room.turns.has(paneId)) void this.flush(room, paneId);
+                        });
                     }
                     return;
                 }
@@ -3127,6 +3504,9 @@ class Coordinator {
                     session = null;
                 }
                 if (!session || session.peer?.closed || session.peer?.closing) {
+                    if (pane.agent === 'Codex' && !pane.useSsh && this.makeAgent === DEFAULT_MAKE_AGENT) {
+                        await resolveCodexPath(process.env).catch(() => {});
+                    }
                     const mcp = paneId === room.main ? {
                         name: 'local_collaboration',
                         command: process.execPath,
@@ -3227,16 +3607,20 @@ class Coordinator {
             ...extra
         });
         let room;
+        let locked = false;
         try {
             room = this.room(packet.workspace);
             const pane = this.pane(room, paneId);
             if (!pane) throw new Error('找不到目标窗格。');
             if (room.turns.has(paneId) || room.connecting.has(paneId) || room.probing.has(paneId)
-                || room.queued.has(paneId) || room.configuring.has(paneId) || this.worktreeBlocked(room, paneId))
+                || room.queued.has(paneId) || room.configuring.has(paneId) || room.handoffs.has(paneId)
+                || this.worktreeBlocked(room, paneId))
                 throw new Error('窗格正忙，无法请求原会话生成交接单。');
             if (!room.sessionIds[paneId] && !room.sessions.get(paneId))
                 throw new Error('当前窗格尚无已绑定的活跃会话。');
 
+            room.handoffs.add(paneId);
+            locked = true;
             const session = await this.openSession(room, paneId);
             const reason = typeof packet.reason === 'string' && packet.reason.trim() ? packet.reason.trim() : '即将切换工作目录并建立新会话';
             const targetDir = typeof packet.targetDir === 'string' ? packet.targetDir.trim() : '';
@@ -3253,24 +3637,44 @@ class Coordinator {
                 '要求：只输出交接单正文，严禁调用任何修改文件或执行命令的工具，控制在 600 字以内。'
             ].filter(Boolean).join('\n');
 
-            const basePrefs = { ...(room.preferences[paneId] || {}), approval: 'bypass' };
-            if (pane.agent === 'Codex') basePrefs.access = ':read-only';
-            const opts = session.prepareSettings ? await session.prepareSettings(basePrefs).catch(() => ({})) : {};
+            const promptOpts = {
+                denyAllTools: true,
+                skipRoleContext: true,
+                approvalMode: 'manual',
+                ...(pane.agent === 'Codex' ? { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly' } } : {})
+            };
             const timeoutControl = new AbortController();
+            const promptPromise = session.prompt(handoffPrompt, undefined, null, promptOpts);
+            promptPromise.catch(() => {});
             let summary;
+            let timedOut = false;
             try {
                 summary = await Promise.race([
-                    session.prompt(handoffPrompt, undefined, null, { ...opts, skipRoleContext: true }),
-                    delay(45000, null, { signal: timeoutControl.signal }).then(() => { throw new Error('原会话生成交接单超时'); })
+                    promptPromise,
+                    delay(this.handoffTimeoutMs, null, { signal: timeoutControl.signal }).then(() => {
+                        timedOut = true;
+                        throw new Error('原会话生成交接单超时');
+                    })
                 ]);
             } finally {
                 timeoutControl.abort();
+                if (timedOut) {
+                    session.stop?.();
+                    if (room.sessions.get(paneId) === session) room.sessions.delete(paneId);
+                    void session.close?.();
+                }
             }
             const clean = typeof summary === 'string' ? summary.trim() : '';
             if (!clean) throw new Error('原会话未返回有效交接内容。');
             reply({ ok: true, summary: unicodePrefix(clean, 4500), source: 'agent' });
         } catch (error) {
             reply({ ok: false, text: safeError(error) });
+        } finally {
+            if (locked && room) {
+                room.handoffs.delete(paneId);
+                if (paneId === room.main) this.scheduleMainWake(room);
+                this.finishPendingClose(room);
+            }
         }
     }
 
@@ -3386,7 +3790,7 @@ class Coordinator {
             if (!pane) throw new Error('该聊天框未打开。');
             if (pane.worktreeParked) throw new Error('窗格已泊车，发送消息后才会恢复连接和设置读取。');
             if (this.worktreeBlocked(room, paneId) || room.turns.has(paneId) || room.queued.has(paneId) ||
-                room.flushing.has(paneId) || room.configuring.has(paneId) || room.probing.has(paneId))
+                room.flushing.has(paneId) || room.configuring.has(paneId) || room.probing.has(paneId) || room.handoffs?.has(paneId))
                 throw new Error('请在该 Agent 空闲时更改设置。');
             room.configuring.add(paneId);
             reserved = true;
@@ -3454,6 +3858,7 @@ class Coordinator {
         const pane = this.pane(room, paneId);
         if (!pane) throw new Error('请先打开对应的 Agent 聊天框。');
         if (this.worktreeBlocked(room, paneId)) throw new Error('窗格正在处理 Git Worktree 操作，请稍等。');
+        if (room.handoffs?.has(paneId)) throw new Error(`${paneLabel(pane)} 正在生成交接单，请稍等。`);
         if (room.turns.has(paneId)) throw new Error(`${paneLabel(pane)} 正在回复，请等本轮结束。`);
         if (room.configuring.has(paneId)) throw new Error(`${paneLabel(pane)} 正在切换设置，请稍等。`);
         const maxLen = origin?.systemWake ? WAKE_PROMPT_CHAR_LIMIT : 12000;
@@ -3784,7 +4189,7 @@ class Coordinator {
         const target = resolveTargetPane(room, args.agent, sourcePaneId);
         if (!target) throw new Error('找不到要关闭的辅助窗格。');
         if (target.id === room.main) throw new Error('不能关闭主 Agent 窗格。');
-        if (this.worktreeBlocked(room, target.id) || room.turns.has(target.id) || room.queued.has(target.id) || room.configuring.has(target.id)) {
+        if (this.worktreeBlocked(room, target.id) || room.turns.has(target.id) || room.queued.has(target.id) || room.configuring.has(target.id) || room.handoffs?.has(target.id)) {
             throw new Error(`${paneLabel(target)} 正在运行，不能关闭。`);
         }
         const policy = normalizeOrchestrator(room.orchestrator);
@@ -3815,30 +4220,37 @@ class Coordinator {
         }
         const id = randomBytes(12).toString('hex');
         const reason = typeof args.reason === 'string' ? clipText(args.reason, 180) : '';
-        const result = await new Promise((resolve, reject) => {
-            const timer = setTimeout(() => {
-                this.pendingCloses.delete(id);
-                reject(new Error('关闭副 Agent 窗格超时。'));
-            }, 15000);
-            this.pendingCloses.set(id, { room, sourcePaneId, resolve, reject, timer });
-            this.emit({
-                type: 'closePaneRequest',
-                workspace: room.id,
-                pane: target.id,
-                agent: target.id,
-                id,
-                source: sourcePaneId,
-                reason
+        room.worktreeLocks.add(target.id);
+        let result;
+        try {
+            result = await new Promise((resolve, reject) => {
+                const timer = setTimeout(() => {
+                    this.pendingCloses.delete(id);
+                    reject(new Error('关闭副 Agent 窗格超时。'));
+                }, 15000);
+                this.pendingCloses.set(id, { room, sourcePaneId, resolve, reject, timer });
+                this.emit({
+                    type: 'closePaneRequest',
+                    workspace: room.id,
+                    pane: target.id,
+                    agent: target.id,
+                    id,
+                    source: sourcePaneId,
+                    reason
+                });
             });
-        });
-        if (!result || result.ok !== true) {
-            throw new Error(result?.text || `无法关闭 ${paneLabel(target)}。`);
-        }
-        room.panes = room.panes.filter(p => p.id !== target.id);
-        const session = room.sessions.get(target.id);
-        if (session) {
-            session.close();
-            room.sessions.delete(target.id);
+            if (!result || result.ok !== true) {
+                throw new Error(result?.text || `无法关闭 ${paneLabel(target)}。`);
+            }
+            room.panes = room.panes.filter(p => p.id !== target.id);
+            const session = room.sessions.get(target.id);
+            if (session) {
+                session.close();
+                room.sessions.delete(target.id);
+            }
+        } finally {
+            room.worktreeLocks.delete(target.id);
+            this.finishPendingClose(room);
         }
         const stats = this.slotStats(room, policy);
         return JSON.stringify({
@@ -3871,7 +4283,7 @@ class Coordinator {
         const targetPane = this.pane(room, targetPaneId);
         if (sourcePaneId !== room.main || targetPaneId === sourcePaneId || !targetPane) throw new Error('请先打开目标 Agent 窗格。' + this.roster(room));
         if (this.worktreeBlocked(room, targetPaneId)) throw new Error('窗格正在处理 Git Worktree 操作，请稍等。');
-        if (room.turns.has(targetPaneId) || room.queued.has(targetPaneId) || room.configuring.has(targetPaneId)) throw new Error(`${paneLabel(targetPane)} 正在处理请求。`);
+        if (room.turns.has(targetPaneId) || room.queued.has(targetPaneId) || room.configuring.has(targetPaneId) || room.handoffs?.has(targetPaneId)) throw new Error(`${paneLabel(targetPane)} 正在处理请求。`);
         if (!active || active.cancelled || active.replies >= 12) throw new Error('当前主 Agent 回合已结束或已达到单轮协作派发上限。');
         if (typeof text !== 'string' || !text.trim() || text.length > 10000) throw new Error('协作消息必须在 1 到 10000 个字符之间。');
         active.replies++;
@@ -3956,7 +4368,7 @@ class Coordinator {
         const paneId = room.main;
         return this.rooms.get(room.id) === room && !this.closing && !room.pendingClose &&
             !room.turns.has(paneId) && !room.queued.has(paneId) && !room.connecting.has(paneId) &&
-            !room.configuring.has(paneId) && !room.probing.has(paneId) && !this.worktreeBlocked(room, paneId);
+            !room.configuring.has(paneId) && !room.probing.has(paneId) && !room.handoffs?.has(paneId) && !this.worktreeBlocked(room, paneId);
     }
 
     scheduleMainWake(room) {
@@ -4023,12 +4435,18 @@ class Coordinator {
     async prepareWake(room, jobs, mainPane, ssh) {
         const worktrees = await Promise.allSettled(jobs.map(async job => {
             if (!job.worktreePath || job.status !== 'completed') return null;
-            let timer;
+            const controller = new AbortController();
+            const timer = setTimeout(() => {
+                controller.abort(new Error(`读取 ${job.targetName} 的 Worktree 状态超时。`));
+            }, 1500);
             try {
                 const timeout = new Promise((_, reject) => {
-                    timer = setTimeout(() => reject(new Error(`读取 ${job.targetName} 的 Worktree 状态超时。`)), 1500);
+                    controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true });
                 });
-                return await Promise.race([this.inspectWorktree(job.worktreePath, job.worktreeSsh, process.env, job.worktreeBaseDir), timeout]);
+                return await Promise.race([
+                    this.inspectWorktree(job.worktreePath, job.worktreeSsh, process.env, job.worktreeBaseDir, { signal: controller.signal }),
+                    timeout
+                ]);
             } finally { clearTimeout(timer); }
         }));
         const worktreeErrors = [];
@@ -4127,7 +4545,7 @@ class Coordinator {
         const targetPane = this.pane(room, targetPaneId);
         if (sourcePaneId !== room.main || targetPaneId === sourcePaneId || !targetPane) throw new Error('请先打开目标 Agent 窗格。' + this.roster(room));
         if (this.worktreeBlocked(room, targetPaneId)) throw new Error('窗格正在处理 Git Worktree 操作，请稍等。');
-        if (room.turns.has(targetPaneId) || room.queued.has(targetPaneId) || room.configuring.has(targetPaneId)) throw new Error(`${paneLabel(targetPane)} 正在处理请求。`);
+        if (room.turns.has(targetPaneId) || room.queued.has(targetPaneId) || room.configuring.has(targetPaneId) || room.handoffs?.has(targetPaneId)) throw new Error(`${paneLabel(targetPane)} 正在处理请求。`);
         if (!manual && (!active || active.cancelled || active.replies >= 12)) throw new Error('当前主 Agent 回合已结束或已达到 12 次协作上限。');
         if (typeof text !== 'string' || !text.trim() || text.length > 10000) throw new Error('协作消息必须在 1 到 10000 个字符之间。');
         if (!manual) active.replies++;
@@ -4225,11 +4643,17 @@ class Coordinator {
         if (!room?.pendingClose || this.rooms.get(room.id) !== room) return;
         const runningJobs = [...room.asyncJobs.values()].some(job => job.status === 'running');
         if (room.turns.size || room.connecting.size || room.queued.size || room.flushing.size || room.configuring.size ||
-            room.probing?.size || room.worktreeLocks?.size || room.spawnReservations?.size || room.preparingWake || runningJobs) return;
+            room.handoffs?.size || room.probing?.size || room.worktreeLocks?.size || room.spawnReservations?.size || room.preparingWake || runningJobs) return;
         if (room.wakeTimer) { clearTimeout(room.wakeTimer); room.wakeTimer = null; }
         for (const session of room.sessions.values()) session.close();
         const pending = new Map([...room.asyncJobs].filter(([, job]) => !job.notifiedMain));
-        if (pending.size) this.pendingRoomJobs.set(room.id, pending);
+        if (pending.size) {
+            this.pendingRoomJobs.set(room.id, pending);
+            while (this.pendingRoomJobs.size > 30) {
+                const oldestKey = this.pendingRoomJobs.keys().next().value;
+                this.pendingRoomJobs.delete(oldestKey);
+            }
+        }
         this.rooms.delete(room.id);
     }
 
@@ -4343,11 +4767,23 @@ function callBroker(endpoint, packet) {
 }
 
 function runMcp(endpoint, room, source) {
-    const output = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+    process.stdout.on('error', () => {});
+    const output = message => {
+        try { process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n'); } catch {}
+    };
     readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', async line => {
         let msg;
         try { msg = parseLine(line); } catch { return; }
         if (msg?.id == null) return;
+        if (msg.method === 'tools/call') {
+            try {
+                const result = await callBroker(endpoint, { room, source, name: msg.params?.name, args: msg.params?.arguments });
+                output({ id: msg.id, result });
+            } catch (error) {
+                output({ id: msg.id, result: { isError: true, content: [{ type: 'text', text: safeError(error) }] } });
+            }
+            return;
+        }
         try {
             let result;
             if (msg.method === 'initialize') {
@@ -4355,14 +4791,12 @@ function runMcp(endpoint, room, source) {
                 result = { protocolVersion: known.includes(msg.params?.protocolVersion) ? msg.params.protocolVersion : known.at(-1), capabilities: { tools: {} }, serverInfo: { name: 'local-collaboration', version: '2.0.0' } };
             } else if (msg.method === 'ping') result = {};
             else if (msg.method === 'tools/list') result = { tools: TOOL_LIST };
-            else if (msg.method === 'tools/call') {
-                result = await callBroker(endpoint, { room, source, name: msg.params?.name, args: msg.params?.arguments });
-            } else {
+            else {
                 output({ id: msg.id, error: { code: -32601, message: 'Unsupported MCP method' } });
                 return;
             }
             output({ id: msg.id, result });
-        } catch (error) { output({ id: msg.id, result: { isError: true, content: [{ type: 'text', text: safeError(error) }] } }); }
+        } catch (error) { output({ id: msg.id, error: { code: -32603, message: safeError(error) } }); }
     });
 }
 
@@ -4379,11 +4813,12 @@ async function readBody(request) {
 
 function runHost(endpoint) {
     let shuttingDown = false;
+    process.stdout.on('error', () => { shuttingDown = true; });
     const emit = ({ type, workspace, pane, agent, run, ...payload }) => {
         if (shuttingDown) return;
-        const routing = JSON.stringify({ type, workspace, pane, agent, run });
-        const body = JSON.stringify(payload);
-        process.stdout.write(body === '{}' ? routing + '\n' : routing.slice(0, -1) + ',' + body.slice(1) + '\n');
+        try {
+            process.stdout.write(JSON.stringify({ type, workspace, pane, agent, run, ...payload }) + '\n');
+        } catch {}
     };
     const token = randomBytes(32).toString('hex');
     const host = new Coordinator(emit, endpoint);
@@ -4512,9 +4947,14 @@ module.exports = {
     formatOrchestratorGuide,
     worktreeCreate,
     worktreeStatus,
+    worktreeSummary,
     worktreeFileDiff,
     worktreeMerge,
     worktreeRemove,
+    runRemoteCommand,
+    trimIncompleteUtf8,
+    isSafeReadOnlyCommand,
+    isInternalCollaborationTool,
     runHost,
     scanInstallations,
     formatCodexQuota,

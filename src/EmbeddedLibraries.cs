@@ -7,7 +7,7 @@ namespace CollaborationChatPreview
 {
     internal static class EmbeddedLibraries
     {
-        private static readonly Dictionary<string, Assembly> loaded = new Dictionary<string, Assembly>(StringComparer.Ordinal);
+        private static readonly Dictionary<string, Assembly> loaded = new Dictionary<string, Assembly>(StringComparer.OrdinalIgnoreCase);
         private static bool initialized;
 
         public static void Initialize()
@@ -22,7 +22,16 @@ namespace CollaborationChatPreview
 
         private static Assembly Resolve(object sender, ResolveEventArgs args)
         {
-            string name = new AssemblyName(args.Name).Name;
+            if (args == null || string.IsNullOrEmpty(args.Name)) return null;
+            string name;
+            try
+            {
+                name = new AssemblyName(args.Name).Name;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
             switch (name)
             {
                 case "Markdig":
@@ -35,19 +44,29 @@ namespace CollaborationChatPreview
                     return null;
             }
 
+            Assembly existing;
             lock (loaded)
             {
-                Assembly assembly;
-                if (loaded.TryGetValue(name, out assembly)) return assembly;
-                using (Stream resource = typeof(EmbeddedLibraries).Assembly.GetManifestResourceStream("Markdown." + name + ".dll"))
+                if (loaded.TryGetValue(name, out existing)) return existing;
+            }
+
+            byte[] raw;
+            using (Stream resource = typeof(EmbeddedLibraries).Assembly.GetManifestResourceStream("Markdown." + name + ".dll"))
+            {
+                if (resource == null) return null;
                 using (var bytes = new MemoryStream())
                 {
-                    if (resource == null) return null;
                     resource.CopyTo(bytes);
-                    assembly = Assembly.Load(bytes.ToArray());
-                    loaded.Add(name, assembly);
-                    return assembly;
+                    raw = bytes.ToArray();
                 }
+            }
+
+            Assembly newlyLoaded = Assembly.Load(raw);
+            lock (loaded)
+            {
+                if (loaded.TryGetValue(name, out existing)) return existing;
+                loaded[name] = newlyLoaded;
+                return newlyLoaded;
             }
         }
     }

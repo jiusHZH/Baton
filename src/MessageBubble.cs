@@ -12,7 +12,7 @@ namespace CollaborationChatPreview
 {
     internal sealed class MessageBubble : StackPanel
     {
-        private enum BubbleKind { Standard, SystemEvent, Progress }
+        private enum BubbleKind { Standard, SystemEvent, Progress, DispatchCard }
 
         private readonly ChatMessage message;
         private readonly bool mainPane;
@@ -31,12 +31,25 @@ namespace CollaborationChatPreview
         private bool narrow;
         private bool configured;
         private bool progressCollapsed;
+        private bool renderDirty;
+        private DispatcherTimer copyResetTimer;
+        private DispatcherTimer flashResetTimer;
 
-        public MessageBubble(ChatMessage message, bool mainPane, Func<bool> onRead)
+        public ChatMessage Message { get { return message; } }
+
+        public MessageBubble(ChatMessage message, bool mainPane, Func<bool> onRead, Action<ChatMessage> onDispatchClick = null)
         {
             this.message = message;
             this.mainPane = mainPane;
-            kind = Classify(message);
+            kind = Classify(message, mainPane);
+
+            if (kind == BubbleKind.DispatchCard)
+            {
+                HorizontalAlignment = HorizontalAlignment.Right;
+                bubble = BuildDispatchCard(message, onDispatchClick);
+                Children.Add(bubble);
+                return;
+            }
 
             if (kind == BubbleKind.SystemEvent)
             {
@@ -217,15 +230,163 @@ namespace CollaborationChatPreview
             UpdateHighlight();
         }
 
-        private static BubbleKind Classify(ChatMessage msg)
+        private static BubbleKind Classify(ChatMessage msg, bool isMainPane)
         {
-            if (msg == null || msg.FromUser) return BubbleKind.Standard;
+            if (msg == null) return BubbleKind.Standard;
+            if (isMainPane && (!string.IsNullOrEmpty(msg.TargetPaneId) ||
+                (msg.FromUser && msg.Speaker != null && msg.Speaker.IndexOf(" → ", StringComparison.Ordinal) > 0)))
+                return BubbleKind.DispatchCard;
+            if (msg.FromUser) return BubbleKind.Standard;
+            if (!string.IsNullOrEmpty(msg.Kind))
+            {
+                if (msg.Kind == "system") return BubbleKind.SystemEvent;
+                if (msg.Kind == "progress") return BubbleKind.Progress;
+                if (msg.Kind == "assistant" || msg.Kind == "user") return BubbleKind.Standard;
+            }
             string sp = msg.Speaker ?? "";
             if (sp == "协作工具" || sp == "协作工具 · 自动唤醒" || sp == "连接状态" || sp == "审批记录" || sp == "主 Agent 审批" || sp == "安全规则")
                 return BubbleKind.SystemEvent;
             if (sp.EndsWith(" · 进展", StringComparison.Ordinal))
                 return BubbleKind.Progress;
             return BubbleKind.Standard;
+        }
+
+        private static string ExtractDispatchTargetName(ChatMessage msg)
+        {
+            if (msg != null && !string.IsNullOrWhiteSpace(msg.Speaker))
+            {
+                int arrow = msg.Speaker.IndexOf(" → ", StringComparison.Ordinal);
+                if (arrow >= 0 && arrow + 3 < msg.Speaker.Length)
+                    return msg.Speaker.Substring(arrow + 3).Trim();
+            }
+            return !string.IsNullOrWhiteSpace(msg == null ? null : msg.TargetPaneId) ? msg.TargetPaneId : "副 Agent";
+        }
+
+        private static Border BuildDispatchCard(ChatMessage msg, Action<ChatMessage> onDispatchClick)
+        {
+            string targetName = ExtractDispatchTargetName(msg);
+            string preview = (msg.Text ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
+            if (preview.Length > 220) preview = preview.Substring(0, 219) + "…";
+
+            var card = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 7, 9, 7),
+                Cursor = Cursors.Hand,
+                ToolTip = string.IsNullOrEmpty(preview)
+                    ? "点击定位并在 " + targetName + " 窗格中高亮查看"
+                    : "点击定位并在 " + targetName + " 窗格中高亮查看：\n\n" + preview
+            };
+            card.SetResourceReference(Border.BackgroundProperty, "ActivePillBgBrush");
+            card.SetResourceReference(Border.BorderBrushProperty, "ActivePillBorderBrush");
+
+            var dock = new DockPanel { LastChildFill = true };
+
+            var iconBadge = new Border
+            {
+                Width = 24,
+                Height = 24,
+                CornerRadius = new CornerRadius(7),
+                Margin = new Thickness(0, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            iconBadge.SetResourceReference(Border.BackgroundProperty, "PanelBrush");
+            iconBadge.Child = UiIcons.Icon("send", 12.5, "TransferBrush", 1.85);
+            DockPanel.SetDock(iconBadge, Dock.Left);
+            dock.Children.Add(iconBadge);
+
+            var rightStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0) };
+            var time = new TextBlock
+            {
+                Text = msg.CreatedAt.ToLocalTime().ToString("HH:mm"),
+                FontSize = 10.5,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 4, 0),
+                Opacity = 0.8
+            };
+            time.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+            rightStack.Children.Add(time);
+            rightStack.Children.Add(UiIcons.Icon("chevron-right", 12.5, "TransferBrush", 1.9));
+            DockPanel.SetDock(rightStack, Dock.Right);
+            dock.Children.Add(rightStack);
+
+            var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            var headline = new TextBlock
+            {
+                Text = "向 " + targetName + " 发送了一条消息",
+                FontSize = 12.2,
+                FontWeight = FontWeights.SemiBold,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            headline.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+            textStack.Children.Add(headline);
+
+            if (!string.IsNullOrEmpty(preview))
+            {
+                string shortPreview = preview.Length > 42 ? preview.Substring(0, 41) + "…" : preview;
+                var sub = new TextBlock
+                {
+                    Text = shortPreview,
+                    FontSize = 10.8,
+                    Margin = new Thickness(0, 2, 0, 0),
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    Opacity = 0.82
+                };
+                sub.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+                textStack.Children.Add(sub);
+            }
+            dock.Children.Add(textStack);
+            card.Child = dock;
+
+            card.MouseEnter += (s, e) => card.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
+            card.MouseLeave += (s, e) => card.SetResourceReference(Border.BorderBrushProperty, "ActivePillBorderBrush");
+            card.MouseLeftButtonUp += (s, e) =>
+            {
+                e.Handled = true;
+                if (onDispatchClick != null) onDispatchClick(msg);
+            };
+            return card;
+        }
+
+        public void FlashHighlight()
+        {
+            if (bubble == null) return;
+            if (flashResetTimer != null) flashResetTimer.Stop();
+
+            bubble.BorderThickness = new Thickness(2);
+            bubble.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
+            var pulse = new System.Windows.Media.Animation.DoubleAnimation(0.55, 1.0, new Duration(TimeSpan.FromMilliseconds(260)))
+            {
+                AutoReverse = true,
+                RepeatBehavior = new System.Windows.Media.Animation.RepeatBehavior(3)
+            };
+            bubble.BeginAnimation(UIElement.OpacityProperty, pulse);
+
+            flashResetTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1850) };
+            flashResetTimer.Tick += (s, e) =>
+            {
+                flashResetTimer.Stop();
+                bubble.BeginAnimation(UIElement.OpacityProperty, null);
+                bubble.Opacity = 1.0;
+                if (kind == BubbleKind.Standard) UpdateHighlight();
+                else if (kind == BubbleKind.Progress)
+                {
+                    bubble.BorderThickness = new Thickness(2.5, 1, 1, 1);
+                    bubble.SetResourceReference(Border.BorderBrushProperty, "ProgressBorderBrush");
+                }
+                else if (kind == BubbleKind.DispatchCard)
+                {
+                    bubble.BorderThickness = new Thickness(1);
+                    bubble.SetResourceReference(Border.BorderBrushProperty, "ActivePillBorderBrush");
+                }
+                else
+                {
+                    bubble.BorderThickness = new Thickness(1);
+                    bubble.SetResourceReference(Border.BorderBrushProperty, "EventBorderBrush");
+                }
+            };
+            flashResetTimer.Start();
         }
 
         private static bool IsInsideButton(DependencyObject source)
@@ -318,15 +479,19 @@ namespace CollaborationChatPreview
             btn.SetResourceReference(Button.StyleProperty, "QuietButton");
             btn.Click += (sender, args) =>
             {
-                ChatClipboard.CopyMessage(message.Text, presentation);
+                if (!ChatClipboard.CopyMessage(message.Text, presentation)) return;
                 btn.Content = UiIcons.Icon("check", 11.5, "CompleteBrush", 2.0);
-                var reset = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
-                reset.Tick += (s2, e2) =>
+                if (copyResetTimer == null)
                 {
-                    reset.Stop();
-                    btn.Content = UiIcons.Icon("copy", 11.5, "MutedBrush", 1.8);
-                };
-                reset.Start();
+                    copyResetTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
+                    copyResetTimer.Tick += (s2, e2) =>
+                    {
+                        copyResetTimer.Stop();
+                        btn.Content = UiIcons.Icon("copy", 11.5, "MutedBrush", 1.8);
+                    };
+                }
+                copyResetTimer.Stop();
+                copyResetTimer.Start();
             };
             return btn;
         }
@@ -338,6 +503,7 @@ namespace CollaborationChatPreview
             progressBodyHost.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
             progressChevron.Content = UiIcons.Icon(collapsed ? "chevron-right" : "chevron-down", 12, "MutedBrush", 1.9);
             UpdateProgressSummary();
+            if (!collapsed && renderDirty) Render(true);
         }
 
         private void UpdateProgressSummary()
@@ -389,6 +555,14 @@ namespace CollaborationChatPreview
 
         public void Configure(double availableWidth, bool compactMode)
         {
+            if (kind == BubbleKind.DispatchCard)
+            {
+                compact = compactMode;
+                configured = true;
+                MaxWidth = Math.Min(420, Math.Max(180, availableWidth * 0.88));
+                Margin = new Thickness(0, 0, 0, compact ? 6 : 11);
+                return;
+            }
             if (kind == BubbleKind.SystemEvent)
             {
                 compact = compactMode;
@@ -429,14 +603,21 @@ namespace CollaborationChatPreview
             FitDocument();
         }
 
-        public void Render(bool force = false)
+        public void Render(bool force = false, bool streamingPlain = false)
         {
-            if (kind == BubbleKind.SystemEvent) return;
+            if (kind == BubbleKind.SystemEvent || kind == BubbleKind.DispatchCard) return;
             string source = message.Text ?? "";
-            if (!force && shownText == source) return;
+            if (kind == BubbleKind.Progress && progressCollapsed)
+            {
+                renderDirty = true;
+                UpdateProgressSummary();
+                return;
+            }
+            if (!force && !renderDirty && shownText == source) return;
+            renderDirty = false;
             shownText = source;
             bool highlighted = kind == BubbleKind.Standard && message.IsFinalReply && !message.Acknowledged;
-            FlowDocument document = new MarkdownFlow(compact, narrow).Render(source);
+            FlowDocument document = streamingPlain ? null : new MarkdownFlow(compact, narrow).Render(source);
             if (document == null)
             {
                 var plain = presentation as TextBox;
@@ -552,6 +733,9 @@ namespace CollaborationChatPreview
             }
             else if (finalAccentBar != null)
             {
+                var oldParent = VisualTreeHelper.GetParent(finalAccentBar) as Panel;
+                if (oldParent != null) oldParent.Children.Remove(finalAccentBar);
+                if (contentPad != null) contentPad.Child = null;
                 var dock = new DockPanel { LastChildFill = true };
                 DockPanel.SetDock(finalAccentBar, Dock.Left);
                 dock.Children.Add(finalAccentBar);

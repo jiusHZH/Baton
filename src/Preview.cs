@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -34,6 +35,7 @@ namespace CollaborationChatPreview
                     return;
                 }
 
+                EmbeddedLibraries.Initialize();
                 AppContext.SetSwitch("Switch.System.Windows.DoNotScaleForDpiChanges", false);
                 string localData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
                 string dataDir = Path.Combine(localData, "Baton");
@@ -65,6 +67,13 @@ namespace CollaborationChatPreview
 
         private readonly StateStore store;
         private readonly ChatState state;
+        private readonly bool stateLoadBlocked;
+        private readonly string stateLoadWarning;
+        private readonly DispatcherTimer persistTimer;
+        private readonly object persistQueueLock = new object();
+        private Task persistQueue = Task.FromResult(0);
+        private bool persistDirty;
+        private bool stateWarnedBlocked;
         private readonly Grid view;
         private readonly Grid stageHost;
         private readonly TextBlock status;
@@ -91,7 +100,9 @@ namespace CollaborationChatPreview
         private readonly StackPanel toastHost;
         private int transitionToken;
         private bool compactTopBar;
+        private bool topBarDensityInitialized;
         private bool globalDotPulsing;
+        private DispatcherTimer historySearchDebounce;
         private NodeCanvasWorkspace nodeCanvas;
         private bool showArchivedHistory;
         private readonly Dictionary<ChatPane, PaneView> views = new Dictionary<ChatPane, PaneView>();
@@ -105,7 +116,13 @@ namespace CollaborationChatPreview
         {
             EmbeddedLibraries.Initialize();
             this.store = store;
-            state = store.Load();
+            state = store.Load(out stateLoadWarning, out stateLoadBlocked);
+            persistTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
+            persistTimer.Tick += (sender, args) =>
+            {
+                persistTimer.Stop();
+                if (persistDirty) Persist(true);
+            };
             Title = "Baton";
             FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
             FontSize = 13;
@@ -150,11 +167,18 @@ namespace CollaborationChatPreview
             if (historySearchBox != null)
             {
                 SurfaceMenus.AddEditorMenu(historySearchBox);
+                historySearchDebounce = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(180) };
+                historySearchDebounce.Tick += (sender, args) =>
+                {
+                    historySearchDebounce.Stop();
+                    RenderHistory();
+                };
                 historySearchBox.TextChanged += (sender, args) =>
                 {
                     if (historySearchPlaceholder != null)
                         historySearchPlaceholder.Visibility = string.IsNullOrEmpty(historySearchBox.Text) ? Visibility.Visible : Visibility.Collapsed;
-                    RenderHistory();
+                    historySearchDebounce.Stop();
+                    historySearchDebounce.Start();
                 };
             }
             transitionOverlay = Element<Grid>("TransitionOverlay");
@@ -186,13 +210,31 @@ namespace CollaborationChatPreview
             SizeChanged += (sender, args) => UpdateTopBarDensity(args.NewSize.Width);
             PreviewKeyDown += HandleWindowKey;
             PreviewKeyUp += HandleWindowKeyUp;
+            LocationChanged += (sender, args) => CloseAllMentionPopups();
+            StateChanged += (sender, args) => CloseAllMentionPopups();
+            Deactivated += (sender, args) =>
+            {
+                CloseAllMentionPopups();
+                if (nodeCanvas != null) nodeCanvas.CancelActiveInteractions();
+            };
             SourceInitialized += (sender, args) => SetCaptionTheme();
             SystemEvents.UserPreferenceChanged += FollowSystemTheme;
             Closed += (sender, args) => SystemEvents.UserPreferenceChanged -= FollowSystemTheme;
-            Loaded += (sender, args) => { UpdateTopBarDensity(ActualWidth); RenderLayout(); FocusActivePane(); };
+            Loaded += (sender, args) =>
+            {
+                UpdateTopBarDensity(ActualWidth);
+                RenderLayout();
+                FocusActivePane();
+                if (!string.IsNullOrWhiteSpace(stateLoadWarning))
+                {
+                    SetStatus(stateLoadWarning);
+                    ShowToast(stateLoadWarning, stateLoadBlocked ? "error" : "warn");
+                }
+            };
 
             InitializeLive();
             InitializeLaunchers();
+            NativeAgentPrograms.PreloadCodexAsync();
             UpdateTopBarDensity(Width);
             ApplyTheme();
             var initial = state.ActiveConversationId == null
@@ -245,15 +287,41 @@ namespace CollaborationChatPreview
             return candidate;
         }
 
+        private bool CanSwitchWorkspace(out string reason)
+        {
+            if (liveTurns.Count != 0 || pendingFollowups.Count != 0) { reason = "请求正在进行，可先在聊天框里停止。"; return false; }
+            if (worktreeMutations.Count != 0 || handoffPendingPanes.Count != 0) { reason = "请等待 Git Worktree 或交接单操作结束。"; return false; }
+            if (connectionRun != null) { reason = "连接检测正在进行，请稍等。"; return false; }
+            if (pendingAgentSettings.Count != 0) { reason = "正在读取或更改 Agent 设置，请稍等。"; return false; }
+            reason = null;
+            return true;
+        }
+
+        private bool CanClosePane(ChatPane pane, out string reason)
+        {
+            if (pane == null || pane.IsMain || pane.IsClosed) { reason = "该窗格不可关闭。"; return false; }
+            if (worktreeMutations.Contains(pane.Id) || handoffPendingPanes.Contains(pane.Id)) { reason = "请等待此窗格的 Git Worktree 或交接单操作结束。"; return false; }
+            if (connectionRun != null) { reason = "连接检测正在进行，请稍等。"; return false; }
+            if (pendingAgentSettings.ContainsKey(pane.Id)) { reason = "正在更改这个窗格的设置，请稍等。"; return false; }
+            reason = null;
+            return true;
+        }
+
+        private void CloseAllMentionPopups()
+        {
+            foreach (PaneView pane in views.Values) pane.CloseMentionPopup();
+        }
+
         private void OpenWorkspace(Conversation saved)
         {
-            if (liveTurns.Count != 0 || pendingFollowups.Count != 0) { SetStatus("请求正在进行，可先在聊天框里停止。"); return; }
-            if (worktreeMutations.Count != 0) { SetStatus("请等待 Git Worktree 操作结束。"); return; }
-            if (connectionRun != null) { SetStatus("连接检测正在进行，请稍等。"); return; }
-            if (pendingAgentSettings.Count != 0) { SetStatus("正在读取或更改 Agent 设置，请稍等。"); return; }
+            string busyReason;
+            if (!CanSwitchWorkspace(out busyReason)) { SetStatus(busyReason); return; }
             if (workspace != null && bridge.IsRunning) BridgeNotify(new { type = "closeWorkspace", workspace = workspace.Id });
+            workspaceEpoch++;
             focusedPane = null;
             recoveryInputs.Clear();
+            if (nodeCanvas != null) nodeCanvas.Reset();
+            foreach (PaneView oldView in views.Values) oldView.Dispose();
             stageHost.Children.Clear();
             views.Clear();
             workspace = saved ?? new Conversation
@@ -346,7 +414,7 @@ namespace CollaborationChatPreview
             if (nodeCanvas != null) return;
             nodeCanvas = new NodeCanvasWorkspace(
                 this,
-                () => RememberWorkspace(),
+                () => PersistViewportOnly(),
                 pane => SetActivePaneFocus(pane.Data),
                 peer =>
                 {
@@ -465,6 +533,17 @@ namespace CollaborationChatPreview
         private void UpdateTopBarDensity(double windowWidth)
         {
             bool nextCompact = windowWidth > 0 && windowWidth < 1120;
+            if (conversationTitleButton != null)
+            {
+                double nextMax = windowWidth < 1020 ? 130 : 210;
+                if (Math.Abs(conversationTitleButton.MaxWidth - nextMax) > 0.5)
+                {
+                    conversationTitleButton.MaxWidth = nextMax;
+                    UpdateConversationTitle();
+                }
+            }
+            if (topBarDensityInitialized && compactTopBar == nextCompact) return;
+            topBarDensityInitialized = true;
             compactTopBar = nextCompact;
             historyButton.Content = nextCompact ? UiIcons.Icon("history", 14) : UiIcons.Label("history", "历史", 13.5);
             newButton.Content = nextCompact ? UiIcons.Icon("plus", 14) : UiIcons.Label("plus", "新对话", 13.5);
@@ -472,11 +551,6 @@ namespace CollaborationChatPreview
             if (refreshBtn != null)
                 refreshBtn.Content = nextCompact ? UiIcons.Icon("refresh", 13.5) : UiIcons.Label("refresh", "刷新", 13);
             addButton.Content = UiIcons.Label("plus", nextCompact ? "添加" : "添加窗格", 13);
-            if (conversationTitleButton != null)
-            {
-                conversationTitleButton.MaxWidth = windowWidth < 1020 ? 130 : 210;
-                UpdateConversationTitle();
-            }
             UpdateThemeButtonVisual();
             UpdateLayoutModeButton();
             UpdatePolicyButton();
@@ -535,7 +609,7 @@ namespace CollaborationChatPreview
 
         private PaneView CreatePane(ChatPane data)
         {
-            var pane = new PaneView(data, SendLive, StopLive, Persist);
+            var pane = new PaneView(data, SendLive, StopLive, () => Persist());
             if (data.IsMain)
             {
                 PopulateWelcomeChoices(pane);
@@ -551,10 +625,49 @@ namespace CollaborationChatPreview
             pane.QuotaButton.Click += (sender, args) => RefreshTelemetry(pane.PaneId);
             pane.OnRenameRequested = RenamePane;
             if (data.IsMain)
+            {
                 pane.MentionCandidatesProvider = BuildMentionCandidates;
+                pane.OnDispatchMessageClicked = HandleDispatchMessageClicked;
+            }
             pane.Composer.GotKeyboardFocus += (sender, args) => SetActivePaneFocus(data);
             pane.Container.PreviewMouseDown += (sender, args) => SetActivePaneFocus(data);
             return pane;
+        }
+
+        private void HandleDispatchMessageClicked(ChatMessage msg)
+        {
+            if (msg == null) return;
+            PaneView targetView = null;
+            if (!string.IsNullOrWhiteSpace(msg.TargetPaneId))
+                targetView = FindPaneById(msg.TargetPaneId);
+            if (targetView == null && !string.IsNullOrWhiteSpace(msg.Speaker))
+            {
+                int arrow = msg.Speaker.IndexOf(" → ", StringComparison.Ordinal);
+                if (arrow >= 0 && arrow + 3 < msg.Speaker.Length)
+                {
+                    string targetTitle = msg.Speaker.Substring(arrow + 3).Trim();
+                    ChatPane matched = visiblePanes.FirstOrDefault(p => !p.IsMain && string.Equals(PaneView.PaneTitle(p), targetTitle, StringComparison.OrdinalIgnoreCase));
+                    if (matched != null) targetView = FindPaneById(matched.Id);
+                }
+            }
+            if (targetView == null)
+            {
+                ShowToast("对应的副 Agent 窗格当前已关闭，可在右上角「添加窗格」中恢复。", "info");
+                return;
+            }
+            if (focusedPane != null && focusedPane != targetView.Data)
+            {
+                focusedPane = null;
+                foreach (var pair in views) pair.Value.SetExpanded(false);
+                RenderLayout();
+            }
+            SetActivePaneFocus(targetView.Data);
+            if (IsCanvasMode() && nodeCanvas != null)
+                nodeCanvas.FocusPeerNodeAndFly(targetView);
+            bool found = targetView.FocusAndHighlightMessage(msg.DispatchId, msg.Text);
+            SetStatus(found
+                ? "已在 " + targetView.Name + " 中高亮定位该条派发消息"
+                : "已聚焦到 " + targetView.Name + " 窗格");
         }
 
         private void PopulateWelcomeChoices(PaneView pane)
@@ -629,9 +742,11 @@ namespace CollaborationChatPreview
             nameText.TextTrimming = TextTrimming.CharacterEllipsis;
             titleStack.Children.Add(nameText);
 
+            AgentCatalog.Entry agentMeta = AgentCatalog.Get(agent);
+            string agentFullName = agentMeta != null ? agentMeta.FullName : "";
             string modelHint = role != null && !string.IsNullOrWhiteSpace(role.DefaultModel)
                 ? role.DefaultModel
-                : AgentCatalog.Get(agent).FullName;
+                : agentFullName;
             var modelText = SurfaceMenus.Text(modelHint, "MutedBrush", 10.8);
             modelText.TextTrimming = TextTrimming.CharacterEllipsis;
             modelText.Margin = new Thickness(0, 1, 0, 0);
@@ -642,7 +757,7 @@ namespace CollaborationChatPreview
 
             string desc = role != null && !string.IsNullOrWhiteSpace(role.Description)
                 ? role.Description.Trim()
-                : AgentCatalog.Get(agent).FullName;
+                : agentFullName;
             if (desc.Length > 42) desc = desc.Substring(0, 41) + "…";
             var descText = SurfaceMenus.Text(desc, "MutedBrush", 11);
             descText.TextTrimming = TextTrimming.CharacterEllipsis;
@@ -800,7 +915,7 @@ namespace CollaborationChatPreview
 
         private void RestoreClosedPane(ChatPane pane)
         {
-            if (visiblePanes.Count >= PaneLimit || !pane.IsClosed) return;
+            if (pane == null || workspace == null || !workspace.Panes.Contains(pane) || visiblePanes.Count >= PaneLimit || !pane.IsClosed) return;
             pane.IsClosed = false;
             RecordRosterChange(pane, true);
             UpdatePanes();
@@ -810,10 +925,8 @@ namespace CollaborationChatPreview
 
         private void ClosePane(ChatPane pane)
         {
-            if (pane.IsMain) return;
-            if (worktreeMutations.Contains(pane.Id)) { SetStatus("请等待此窗格的 Git Worktree 操作结束。"); return; }
-            if (connectionRun != null) { SetStatus("连接检测正在进行，请稍等。"); return; }
-            if (pendingAgentSettings.ContainsKey(pane.Id)) { SetStatus("正在更改这个窗格的设置，请稍等。"); return; }
+            string busyReason;
+            if (!CanClosePane(pane, out busyReason)) { if (!string.IsNullOrEmpty(busyReason)) SetStatus(busyReason); return; }
             string title = PaneView.PaneTitle(pane);
             if (pane.HasWorktree)
             {
@@ -829,8 +942,19 @@ namespace CollaborationChatPreview
                     : "确认关闭窗格「" + title + "」吗？关闭后可随时在右上角「添加窗格」中恢复。";
                 if (!SurfaceDialog.Confirm(this, "关闭窗格？", body, null, "确认关闭", "取消")) return;
             }
+            if (!CanClosePane(pane, out busyReason) || workspace == null || !workspace.Panes.Contains(pane))
+            {
+                if (!string.IsNullOrEmpty(busyReason)) SetStatus(busyReason);
+                return;
+            }
             if (liveTurns.ContainsKey(pane.Id) || pendingFollowups.Contains(pane.Id)) StopLive(FindPaneById(pane.Id));
             pane.IsClosed = true;
+            PaneView closedView;
+            if (views.TryGetValue(pane, out closedView))
+            {
+                closedView.Dispose();
+                views.Remove(pane);
+            }
             recoveryInputs.Remove(pane.Id);
             if (focusedPane == pane) focusedPane = null;
             RecordRosterChange(pane, false);
@@ -852,17 +976,15 @@ namespace CollaborationChatPreview
         {
             PaneView pane;
             if (activePane == null || !views.TryGetValue(activePane, out pane)) return;
-            if (pane.Data.Agent == AgentKind.None) ((Button)pane.AgentChoices.Children[0]).Focus();
+            if (pane.Data.Agent == AgentKind.None)
+            {
+                if (pane.AgentChoices.Children.Count > 0) ((Button)pane.AgentChoices.Children[0]).Focus();
+            }
             else pane.Composer.Focus();
         }
 
         private void HandleWindowKey(object sender, KeyEventArgs args)
         {
-            if (IsCanvasMode() && nodeCanvas != null && focusedPane == null)
-            {
-                nodeCanvas.HandleKeyDown(args);
-                if (args.Handled) return;
-            }
             if (args.Key == Key.Escape)
             {
                 if (focusedPane != null)
@@ -876,8 +998,20 @@ namespace CollaborationChatPreview
                 return;
             }
 
+            if (historyLayer.IsVisible)
+            {
+                if (Keyboard.Modifiers == ModifierKeys.Control && args.Key == Key.H) { CloseHistory(); args.Handled = true; }
+                return;
+            }
+
+            if (IsCanvasMode() && nodeCanvas != null && focusedPane == null)
+            {
+                nodeCanvas.HandleKeyDown(args);
+                if (args.Handled) return;
+            }
+
             ModifierKeys modifiers = Keyboard.Modifiers;
-            if (args.Key == Key.Tab && (modifiers == ModifierKeys.Control || modifiers == (ModifierKeys.Control | ModifierKeys.Shift)) && visiblePanes.Count > 1)
+            if (focusedPane == null && args.Key == Key.Tab && (modifiers == ModifierKeys.Control || modifiers == (ModifierKeys.Control | ModifierKeys.Shift)) && visiblePanes.Count > 1)
             {
                 int step = modifiers == ModifierKeys.Control ? 1 : -1;
                 int index = visiblePanes.IndexOf(activePane);
@@ -891,8 +1025,7 @@ namespace CollaborationChatPreview
             }
             else if (modifiers == ModifierKeys.Control && args.Key == Key.H)
             {
-                if (historyLayer.IsVisible) CloseHistory();
-                else ShowHistory();
+                ShowHistory();
                 args.Handled = true;
             }
         }
@@ -902,10 +1035,14 @@ namespace CollaborationChatPreview
             if (pane.Data.IsMain && pane.Data.Messages.Count(message => message.FromUser) == 1 &&
                 (string.IsNullOrWhiteSpace(workspace.Title) || workspace.Title == "新对话" || workspace.Title.EndsWith(" 对话", StringComparison.Ordinal)))
             {
-                string text = pane.Data.Messages.First(message => message.FromUser).Text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[0];
-                var title = new StringInfo(text.Trim());
-                workspace.Title = title.LengthInTextElements > 28 ? title.SubstringByTextElements(0, 28) + "…" : title.String;
-                UpdateConversationTitle();
+                string raw = pane.Data.Messages.First(message => message.FromUser).Text ?? "";
+                string text = raw.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+                if (!string.IsNullOrWhiteSpace(text))
+                {
+                    var title = new StringInfo(text.Trim());
+                    workspace.Title = title.LengthInTextElements > 28 ? title.SubstringByTextElements(0, 28) + "…" : title.String;
+                    UpdateConversationTitle();
+                }
             }
             RememberWorkspace();
         }
@@ -919,6 +1056,16 @@ namespace CollaborationChatPreview
                 if (!state.Conversations.Contains(workspace)) state.Conversations.Add(workspace);
             }
             Persist();
+        }
+
+        private void PersistViewportOnly()
+        {
+            if (MainPane.Agent != AgentKind.None)
+            {
+                state.ActiveConversationId = workspace.Id;
+                if (!state.Conversations.Contains(workspace)) state.Conversations.Add(workspace);
+            }
+            Persist(false);
         }
 
         private void ShowHistory()
@@ -1096,7 +1243,7 @@ namespace CollaborationChatPreview
             if (string.IsNullOrWhiteSpace(renamed)) return;
             string previous = item.Title;
             item.Title = renamed.Trim();
-            if (!Persist()) item.Title = previous;
+            if (!Persist(true)) item.Title = previous;
             else SetStatus("对话已重命名为：" + item.Title);
             if (item == workspace) UpdateConversationTitle();
             RenderHistory();
@@ -1106,16 +1253,17 @@ namespace CollaborationChatPreview
         {
             DateTime? previous = item.ArchivedAt;
             item.ArchivedAt = item.ArchivedAt.HasValue ? (DateTime?)null : DateTime.UtcNow;
-            if (!Persist()) item.ArchivedAt = previous;
+            if (!Persist(true)) item.ArchivedAt = previous;
             else SetStatus(item.ArchivedAt.HasValue ? "对话已归档" : "对话已恢复到最近记录");
             RenderHistory();
         }
 
         private void AskDeleteHistory(Conversation item)
         {
-            if (item == workspace && (liveTurns.Count > 0 || connectionRun != null))
+            string busyReason;
+            if (item == workspace && !CanSwitchWorkspace(out busyReason))
             {
-                SetStatus("请等当前请求或连接检测结束，再删除对话。");
+                SetStatus(busyReason);
                 return;
             }
             if (SurfaceDialog.Confirm(this, "删除这条记录？", "只删除协作聊天中的历史记录。各 Agent 自己的原生会话会保留。", item.Title,
@@ -1124,10 +1272,11 @@ namespace CollaborationChatPreview
 
         private void DeleteHistory(Conversation item)
         {
+            string busyReason;
             int position = state.Conversations.IndexOf(item);
-            if (position < 0 || (item == workspace && (liveTurns.Count > 0 || connectionRun != null))) return;
+            if (position < 0 || (item == workspace && !CanSwitchWorkspace(out busyReason))) return;
             state.Conversations.RemoveAt(position);
-            if (!Persist()) state.Conversations.Insert(position, item);
+            if (!Persist(true)) state.Conversations.Insert(position, item);
             else
             {
                 if (item == workspace) OpenWorkspace(null);
@@ -1142,16 +1291,102 @@ namespace CollaborationChatPreview
             if (IsLoaded) FocusActivePane();
         }
 
-        private bool Persist()
+        private bool Persist(bool immediate = false)
+        {
+            if (stateLoadBlocked)
+            {
+                if (!stateWarnedBlocked)
+                {
+                    stateWarnedBlocked = true;
+                    status.Text = "历史未保存（只读保护）";
+                    ShowToast("启动时读取 history.json 失败，为防覆盖已有记录已暂停写入磁盘。", "error");
+                }
+                return false;
+            }
+
+            if (!immediate)
+            {
+                persistDirty = true;
+                persistTimer.Stop();
+                persistTimer.Start();
+                return true;
+            }
+
+            persistDirty = false;
+            persistTimer.Stop();
+            try
+            {
+                byte[] snapshot = store.Serialize(state);
+                lock (persistQueueLock)
+                {
+                    persistQueue = persistQueue.ContinueWith(_ => WriteSnapshotSafely(snapshot),
+                        CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+                }
+                return true;
+            }
+            catch (Exception error)
+            {
+                if (error is IOException || error is UnauthorizedAccessException || error is System.Runtime.Serialization.SerializationException)
+                {
+                    status.Text = "历史未保存";
+                    status.ToolTip = error.Message;
+                    ShowToast("本地历史未能保存：" + error.Message, "error");
+                    return false;
+                }
+                throw;
+            }
+        }
+
+        private void FlushPersistenceSync()
+        {
+            if (stateLoadBlocked) return;
+            persistTimer.Stop();
+            Task pending;
+            if (persistDirty)
+            {
+                persistDirty = false;
+                try
+                {
+                    byte[] snapshot = store.Serialize(state);
+                    lock (persistQueueLock)
+                    {
+                        persistQueue = persistQueue.ContinueWith(_ => WriteSnapshotSafely(snapshot),
+                            CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+                        pending = persistQueue;
+                    }
+                    pending.Wait(4000);
+                }
+                catch { }
+            }
+            else
+            {
+                lock (persistQueueLock) pending = persistQueue;
+                try { pending.Wait(4000); } catch { }
+            }
+        }
+
+        private void WriteSnapshotSafely(byte[] snapshot)
         {
             try
             {
-                store.Save(state);
-                return true;
+                store.WriteAtomically(snapshot);
             }
-            catch (IOException) { status.Text = "历史未保存"; status.ToolTip = "下次更改时会重试。"; ShowToast("本地历史未能保存，下次更改时将自动重试。", "error"); }
-            catch (UnauthorizedAccessException) { status.Text = "历史未保存"; status.ToolTip = "没有权限写入本地历史。"; ShowToast("没有权限写入本地历史文件，请检查目录权限。", "error"); }
-            return false;
+            catch (Exception error)
+            {
+                if (error is IOException || error is UnauthorizedAccessException)
+                {
+                    if (!Dispatcher.HasShutdownStarted)
+                    {
+                        Dispatcher.BeginInvoke(new Action(delegate
+                        {
+                            status.Text = "历史未保存";
+                            status.ToolTip = error.Message;
+                            ShowToast("本地历史未能保存：" + error.Message, "error");
+                        }));
+                    }
+                    return;
+                }
+            }
         }
 
         internal void ShowToast(string message, string level = "info")
@@ -1267,6 +1502,7 @@ namespace CollaborationChatPreview
             }
             else menu.VerticalOffset = 5;
             target.ContextMenu = menu;
+            menu.Closed += (sender, args) => { if (target.ContextMenu == menu) target.ContextMenu = null; };
             SurfaceMenus.Apply(menu, target);
             return menu;
         }
@@ -1414,7 +1650,14 @@ namespace CollaborationChatPreview
             string renamed = SurfaceDialog.PromptText(this, "重命名窗格",
                 "自定义便于识别的窗格名称（例如：Antigravity 审阅、Codex 后端）：", pane.Name, "保存", "取消");
             if (string.IsNullOrWhiteSpace(renamed)) return;
-            pane.Data.DisplayName = renamed.Trim();
+            string clean = renamed.Trim();
+            if (workspace.Panes.Any(p => p != pane.Data && !p.IsClosed && string.Equals(PaneView.PaneTitle(p), clean, StringComparison.OrdinalIgnoreCase)))
+            {
+                SetStatus("已有同名窗格「" + clean + "」，请使用其他名称。");
+                ShowToast("已有同名窗格「" + clean + "」，请换一个名称以避免 @派发歧义。", "warn");
+                return;
+            }
+            pane.Data.DisplayName = clean;
             pane.Refresh();
             RememberWorkspace();
             SyncVisibleAgents();
@@ -1429,12 +1672,14 @@ namespace CollaborationChatPreview
             int targetPeerIdx = peerIdx + delta;
             if (peerIdx < 0 || targetPeerIdx < 0 || targetPeerIdx >= visiblePeers.Count) return;
             ChatPane neighbor = visiblePeers[targetPeerIdx];
-            int index = workspace.Panes.IndexOf(pane);
-            int target = workspace.Panes.IndexOf(neighbor);
-            if (index < 0 || target < 0) return;
+            long expectedEpoch = workspaceEpoch;
 
             RunWithTransitionOverlay("正在调整窗格位置…", () =>
             {
+                if (workspaceEpoch != expectedEpoch || workspace == null) return;
+                int index = workspace.Panes.IndexOf(pane);
+                int target = workspace.Panes.IndexOf(neighbor);
+                if (index < 0 || target < 0) return;
                 workspace.Panes[index] = neighbor;
                 workspace.Panes[target] = pane;
                 RememberWorkspace();

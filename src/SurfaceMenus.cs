@@ -22,11 +22,14 @@ namespace CollaborationChatPreview
 
         public static void Apply(ContextMenu menu, FrameworkElement anchor)
         {
+            if (menu == null || anchor == null) return;
             var surface = anchor.TryFindResource("SurfaceMenu") as Style;
             if (surface == null) return;
             menu.Style = surface;
-            menu.Resources[typeof(MenuItem)] = anchor.TryFindResource("SurfaceMenuItem");
-            menu.Resources[typeof(Separator)] = anchor.TryFindResource("SurfaceSeparator");
+            object itemStyle = anchor.TryFindResource("SurfaceMenuItem");
+            if (itemStyle != null) menu.Resources[typeof(MenuItem)] = itemStyle;
+            object sepStyle = anchor.TryFindResource("SurfaceSeparator");
+            if (sepStyle != null) menu.Resources[typeof(Separator)] = sepStyle;
             var scrollStyle = anchor.TryFindResource(typeof(ScrollBar)) as Style;
             if (scrollStyle != null) menu.Resources[typeof(ScrollBar)] = scrollStyle;
             foreach (string brush in Palette)
@@ -284,45 +287,95 @@ namespace CollaborationChatPreview
             badge.Child = img;
         }
 
+        private static ImageSource LoadFileBitmap(string filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath)) return null;
+            try
+            {
+                byte[] bytes = File.ReadAllBytes(filePath);
+                using (var ms = new MemoryStream(bytes))
+                {
+                    var bmp = new BitmapImage();
+                    bmp.BeginInit();
+                    bmp.CacheOption = BitmapCacheOption.OnLoad;
+                    bmp.StreamSource = ms;
+                    bmp.EndInit();
+                    bmp.Freeze();
+                    return bmp;
+                }
+            }
+            catch { return null; }
+        }
+
         private static async void SetNativeIcon(Border badge, AgentKind agent, double size)
         {
-            Task<ImageSource> load;
-            if (!IconSources.TryGetValue(agent, out load))
+            try
             {
-                load = Task.Run<ImageSource>(() =>
+                Task<ImageSource> load;
+                lock (IconSources)
                 {
-                    try
+                    if (IconSources.TryGetValue(agent, out load) && load.IsCompleted && (load.IsFaulted || load.IsCanceled || load.Result == null))
                     {
-                        string path = NativeAgentPrograms.IconProgramPath(agent);
-                        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path) || !path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return null;
-                        using (var icon = System.Drawing.Icon.ExtractAssociatedIcon(path))
+                        IconSources.Remove(agent);
+                        load = null;
+                    }
+                    if (load == null)
+                    {
+                        load = Task.Run<ImageSource>(() =>
                         {
-                            if (icon == null) return null;
-                            var source = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(icon.Handle, Int32Rect.Empty,
-                                BitmapSizeOptions.FromEmptyOptions());
-                            source.Freeze();
-                            return source;
+                            try
+                            {
+                                string path = NativeAgentPrograms.IconProgramPath(agent);
+                                if (!string.IsNullOrWhiteSpace(path) && File.Exists(path) && path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    using (var icon = System.Drawing.Icon.ExtractAssociatedIcon(path))
+                                    {
+                                        if (icon != null)
+                                        {
+                                            var source = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(icon.Handle, Int32Rect.Empty,
+                                                BitmapSizeOptions.FromEmptyOptions());
+                                            source.Freeze();
+                                            return source;
+                                        }
+                                    }
+                                }
+                            }
+                            catch { }
+                            return LoadFileBitmap(NativeAgentPrograms.IconAssetPath(agent));
+                        });
+                        IconSources[agent] = load;
+                    }
+                }
+                if (load.IsCompleted && !load.IsFaulted && !load.IsCanceled && load.Result != null)
+                {
+                    ApplyNativeImage(badge, load.Result, size);
+                    return;
+                }
+                ImageSource image = await load.ConfigureAwait(false);
+                if (image == null)
+                {
+                    lock (IconSyncCleanLock)
+                    {
+                        lock (IconSources)
+                        {
+                            Task<ImageSource> current;
+                            if (IconSources.TryGetValue(agent, out current) && current == load) IconSources.Remove(agent);
                         }
                     }
-                    catch (Exception error)
-                    {
-                        if (!(error is IOException || error is UnauthorizedAccessException || error is ArgumentException ||
-                            error is System.ComponentModel.Win32Exception || error is System.Runtime.InteropServices.ExternalException ||
-                            error is InvalidOperationException || error is NotSupportedException)) throw;
-                        return null;
-                    }
+                    return;
+                }
+                if (badge.Dispatcher.HasShutdownStarted || badge.Dispatcher.HasShutdownFinished) return;
+                await badge.Dispatcher.InvokeAsync(() =>
+                {
+                    if (!badge.Dispatcher.HasShutdownStarted) ApplyNativeImage(badge, image, size);
                 });
-                IconSources.Add(agent, load);
             }
-            if (load.IsCompleted && !load.IsFaulted && !load.IsCanceled && load.Result != null)
-            {
-                ApplyNativeImage(badge, load.Result, size);
-                return;
-            }
-            ImageSource image = await load.ConfigureAwait(false);
-            if (image == null || badge.Dispatcher.HasShutdownStarted) return;
-            await badge.Dispatcher.InvokeAsync(() => ApplyNativeImage(badge, image, size));
+            catch (OperationCanceledException) { }
+            catch (ObjectDisposedException) { }
+            catch { }
         }
+
+        private static readonly object IconSyncCleanLock = new object();
 
         public static FrameworkElement AgentRow(AgentKind agent, string trailing = null, bool available = true)
         {

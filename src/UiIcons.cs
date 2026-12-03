@@ -57,7 +57,8 @@ namespace CollaborationChatPreview
             { "clock", "M 12,3.5 A 8.5,8.5 0 1 0 12,20.5 A 8.5,8.5 0 1 0 12,3.5 Z M 12,7.5 L 12,12 L 15.5,14" },
             { "users", "M 9,11 A 3.2,3.2 0 1 0 9,4.6 A 3.2,3.2 0 1 0 9,11 Z M 3.5,19.5 C 3.5,16.4 6,14.5 9,14.5 C 12,14.5 14.5,16.4 14.5,19.5 M 16,10.5 A 2.5,2.5 0 1 0 16,5.5 M 16.5,14.8 C 18.8,15.1 20.5,16.8 20.5,19.5" },
             { "sparkles", "M 12,3 L 13.7,8.3 L 19,10 L 13.7,11.7 L 12,17 L 10.3,11.7 L 5,10 L 10.3,8.3 Z M 18.5,15.5 L 19.3,17.7 L 21.5,18.5 L 19.3,19.3 L 18.5,21.5 L 17.7,19.3 L 15.5,18.5 L 17.7,17.7 Z" },
-            { "edit", "M 15.5,4.5 L 19.5,8.5 L 9,19 L 4.5,19.5 L 5,15 Z" }
+            { "edit", "M 15.5,4.5 L 19.5,8.5 L 9,19 L 4.5,19.5 L 5,15 Z" },
+            { "mail", "M 3.5,6.5 C 3.5,5.7 4.2,5 5,5 L 19,5 C 19.8,5 20.5,5.7 20.5,6.5 L 20.5,17.5 C 20.5,18.3 19.8,19 19,19 L 5,19 C 4.2,19 3.5,18.3 3.5,17.5 Z M 4,6.5 L 12,12.5 L 20,6.5" }
         };
 
         public static FrameworkElement Icon(string name, double size = 14, string brushKey = null, double strokeThickness = 1.8)
@@ -100,29 +101,31 @@ namespace CollaborationChatPreview
 
         public static FrameworkElement Label(string iconName, string text, double iconSize = 13.5, string iconBrushKey = null, bool showChevron = false)
         {
-            var stack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var dock = new DockPanel { LastChildFill = true, VerticalAlignment = VerticalAlignment.Center };
             if (!string.IsNullOrEmpty(iconName))
             {
                 FrameworkElement icon = Icon(iconName, iconSize, iconBrushKey);
                 icon.Margin = new Thickness(0, 0, string.IsNullOrEmpty(text) ? 0 : 6, 0);
-                stack.Children.Add(icon);
+                DockPanel.SetDock(icon, Dock.Left);
+                dock.Children.Add(icon);
+            }
+            if (showChevron)
+            {
+                FrameworkElement chev = Chevron();
+                chev.Margin = new Thickness(5, 1, 0, 0);
+                DockPanel.SetDock(chev, Dock.Right);
+                dock.Children.Add(chev);
             }
             if (!string.IsNullOrEmpty(text))
             {
-                stack.Children.Add(new TextBlock
+                dock.Children.Add(new TextBlock
                 {
                     Text = text,
                     VerticalAlignment = VerticalAlignment.Center,
                     TextTrimming = TextTrimming.CharacterEllipsis
                 });
             }
-            if (showChevron)
-            {
-                FrameworkElement chev = Chevron();
-                chev.Margin = new Thickness(5, 1, 0, 0);
-                stack.Children.Add(chev);
-            }
-            return stack;
+            return dock;
         }
 
         public static Path Chevron(string brushKey = "MutedBrush")
