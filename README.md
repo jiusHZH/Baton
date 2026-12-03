@@ -27,7 +27,7 @@
 
 ### 3. 同种 Harness 并发多开 + Git Worktree 文件隔离
 - **自由并发**：主副 Agent 可以使用同一类 Harness。每个工作区最多 9 个窗格（1 主 + 8 副）。
-- **Git Worktree 隔离与按需单文件 Diff 审阅**：可在 `.baton-worktrees/` 为副窗格创建独立分支和目录。审阅采用左右双栏 Master-Detail 视图，基于 `git diff --numstat` 展示每文件精确 `+N / -M`，点击左侧任意文件按需拉取该文件完整 Diff，避免 lockfile 或大文件截断业务代码；合并及清理期间同窗格暂缓派发。
+- **Git Worktree 隔离与按需单文件 Diff 审阅**：主窗格使用当前工作区。启用自动隔离后，为代码任务新拉起的副窗格默认在 `.baton-worktrees/` 使用独立分支和目录。审阅采用左右双栏 Master-Detail 视图，基于 `git diff --numstat` 展示每文件精确 `+N / -M`，点击左侧文件可按需拉取单文件 Diff。合并及清理期间，同窗格暂缓派发。
 - **双轨上下文交接与 Worktree 泊车**：主动切入 Worktree 且原会话存活时，先请原 Agent 借热缓存亲笔生成结构化《交接单》；主控收起带 Worktree 的空闲副窗格时，Baton 关闭 CLI 并释放活跃槽位，保留窗格供审阅。原会话恢复失败时，用户可在确认后在原 Worktree 中新建会话，自动将完整对话无损归档为本地文件并将路径与核心摘要交给新会话承接。
 
 ### 4. Windows + WSL2 / SSH 混合协作

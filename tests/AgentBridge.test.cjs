@@ -1403,6 +1403,68 @@ if (process.argv[2] === 'wire') {
         }
     });
 
+    test('peer creation defaults to a Worktree for project tasks according to policy', async () => {
+        const cases = [
+            [{ task_type: 'project' }, true, true],
+            [{ task_type: 'chat' }, true, false],
+            [{}, true, false],
+            [{ task_type: 'project' }, false, false],
+            [{ task_type: 'project', use_worktree: false }, true, false],
+            [{ use_worktree: true }, false, true]
+        ];
+        for (const [args, autoWorktreeForPeers, expected] of cases) {
+            const ws = {
+                id: '89000000000000000000000000000000', main: 'main', directory: os.tmpdir(),
+                orchestrator: { autoWorktreeForPeers },
+                panes: [{ id: 'main', agent: 'Antigravity', isMain: true }]
+            };
+            let request;
+            const coordinator = new Coordinator(event => {
+                if (event.type !== 'spawnRequest') return;
+                request = event;
+                coordinator.spawnResult({ id: event.id, ok: true, pane: { id: 'peer', agent: 'Codex' } });
+            }, 'fixture');
+            try {
+                coordinator.room(ws).turns.set('main', { id: 'turn' });
+                await coordinator.tool(ws.id, 'main', 'spawn_agent', { agent: 'Codex', reason: 'fixture', ...args });
+                assert.equal(request.useWorktree, expected, JSON.stringify({ args, autoWorktreeForPeers }));
+                assert.equal(request.requireConfirm, false);
+            } finally { coordinator.close(); }
+        }
+    });
+
+    test('Worktree requests reject creating a main pane Worktree and allow reviewing an existing one', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-main-worktree-'));
+        const repo = path.join(dir, 'repo');
+        const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: 'pipe' });
+        const events = [];
+        const coordinator = new Coordinator(event => events.push(event), 'fixture');
+        const ws = {
+            id: '8a000000000000000000000000000000', main: 'main', directory: repo,
+            panes: [{ id: 'main', agent: 'Codex', isMain: true }]
+        };
+        try {
+            fs.mkdirSync(repo);
+            git('init');
+            git('-c', 'user.name=Baton Tests', '-c', 'user.email=test@example.test', 'commit', '--allow-empty', '-m', 'initial');
+            const initialWorktrees = git('worktree', 'list', '--porcelain');
+            await coordinator.worktree({ id: 'create', workspace: ws.id, settings: ws, pane: 'main', action: 'create', baseDir: repo });
+            const rejected = events.find(event => event.run === 'create');
+            assert.equal(rejected.ok, false);
+            assert.match(rejected.text, /主窗格/);
+            assert.equal(git('worktree', 'list', '--porcelain'), initialWorktrees);
+
+            const { worktreePath, branch } = await worktreeCreate(repo, 'legacy-main', 'Codex');
+            Object.assign(ws.panes[0], { worktreePath, worktreeBranch: branch, worktreeBaseDir: repo });
+            coordinator.room(ws);
+            await coordinator.worktree({ id: 'review', workspace: ws.id, pane: 'main', action: 'status', baseDir: repo, worktreePath, branch });
+            assert.equal(events.find(event => event.run === 'review').ok, true);
+        } finally {
+            coordinator.close();
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
     test('Worktree merge and cleanup exclude runs and preserve metadata after Git failure', async () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-wt-lock-'));
         const repo = path.join(dir, 'repo');

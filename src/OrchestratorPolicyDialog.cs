@@ -214,7 +214,7 @@ namespace CollaborationChatPreview
             Grid.SetRow(confirmSpawnCheck, 0); Grid.SetColumn(confirmSpawnCheck, 1);
             switchGrid.Children.Add(confirmSpawnCheck);
 
-            autoWorktreeCheck = StyledCheckBox("代码任务自动建 Git Worktree 隔离");
+            autoWorktreeCheck = StyledCheckBox("副 Agent 代码任务自动建 Git Worktree");
             autoWorktreeCheck.Margin = new Thickness(0, 7, 8, 0);
             Grid.SetRow(autoWorktreeCheck, 1); Grid.SetColumn(autoWorktreeCheck, 0);
             switchGrid.Children.Add(autoWorktreeCheck);

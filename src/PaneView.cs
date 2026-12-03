@@ -754,6 +754,7 @@ namespace CollaborationChatPreview
 
         public void RefreshWorktreeCaption()
         {
+            WorktreeButton.Visibility = Data.HasWorktree || !Data.IsMain ? Visibility.Visible : Visibility.Collapsed;
             if (Data.HasWorktree)
             {
                 string shortBranch = Data.WorktreeBranch.StartsWith("baton/", StringComparison.Ordinal)

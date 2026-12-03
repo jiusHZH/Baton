@@ -1315,7 +1315,7 @@ function formatOrchestratorGuide(orchestrator, workspace) {
     const lines = [
         '=== User Orchestration Policy & Agent Preferences ===',
         `Auto-spawn peers: ${policy.autoSpawnEnabled ? `ENABLED (active peers: ${activePeerCount}/${policy.maxAutoPeers}, total panes: ${allPanes.length}/${PANE_HARD_LIMIT}${parkedNote}, remaining auto-spawn slots: ${remaining})` : 'DISABLED (only use already-open peer panes)'}`,
-        `Default Git Worktree isolation for coding peers: ${policy.autoWorktreeForPeers ? 'RECOMMENDED (set use_worktree=true when spawning coding peers in a git repo)' : 'Optional'}`,
+        `Default Git Worktree isolation for new peers with task_type="project": ${policy.autoWorktreeForPeers ? 'ENABLED' : 'DISABLED'}`,
         `Global guidance from user: ${policy.globalGuidance}`,
         'Available agent families (ordered by user priority, 1 = highest):'
     ];
@@ -1371,6 +1371,7 @@ function roleInstructions(pane, mainPane, workspace) {
         '- Context & routing: decide autonomously whether to handle work yourself or delegate based on capability fit, parallelism, quota, and slot budget. Reuse an existing idle pane for follow-ups or revisions on the same thread; spawn a fresh pane when context isolation matters (e.g., independent review, blind verification, adversarial critique). Set task_type ("chat" or "project") and workspace_hint flexibly as needed—including hybrid tasks that combine discussion with a workspace reference.',
         FILE_HANDOFF,
         'Hard rules:',
+        '- Keep your own session in its assigned workspace. Have Baton create Git Worktrees for peer panes only.',
         '- Respect any "DO NOT auto-spawn" policy strictly unless the user explicitly names that agent.',
         '- Never pass credentials, secrets, or private reasoning between agents.',
         '- Distinguish reported peer work from verified results, and never claim work or reviews that did not happen.',
@@ -2747,6 +2748,7 @@ class Coordinator {
             }
             const pane = room && this.pane(room, paneId);
             if (!pane) throw new Error('找不到对应的 Worktree 窗格。');
+            if (action === 'create' && paneId === room.main) throw new Error('主窗格只使用当前工作区。Git Worktree 隔离仅可为副窗格创建。');
             if (reservation?.room === room) room.spawnReservations.set(packet.spawnRequestId, paneId);
             if (!['status', 'fileDiff', 'create', 'merge', 'mergeClean', 'cleanupMerged', 'remove'].includes(action))
                 throw new Error('未知 Worktree 操作。');
@@ -3678,7 +3680,9 @@ class Coordinator {
             ? clipText(args.role, 36)
             : '';
         const runtime = args.runtime === 'ssh' || args.runtime === 'local' ? args.runtime : 'inherit';
-        const useWorktree = typeof args.use_worktree === 'boolean' ? args.use_worktree : false;
+        const useWorktree = typeof args.use_worktree === 'boolean'
+            ? args.use_worktree
+            : policy.autoWorktreeForPeers && args.task_type === 'project';
         const modelHint = typeof args.model_hint === 'string' && args.model_hint.trim()
             ? args.model_hint.trim()
             : (rolePolicy?.defaultModel || '');
@@ -4264,7 +4268,8 @@ const TOOL_LIST = [
                 role: { type: 'string', description: 'Short pane header title, e.g. "Codex · 后端架构" or "CodeBuddy · 批量改造"' },
                 reason: { type: 'string', description: 'Brief reason for choosing this agent family and its scoped responsibility' },
                 runtime: { type: 'string', enum: ['inherit', 'local', 'ssh'], description: 'Runtime environment (default inherit)' },
-                use_worktree: { type: 'boolean', description: 'Create an isolated Git Worktree branch for code-editing tasks' },
+                task_type: { type: 'string', enum: ['chat', 'project'], description: 'Use "project" for code changes and "chat" for discussion or read-only review. New project peers get an isolated Git Worktree when enabled by the user policy.' },
+                use_worktree: { type: 'boolean', description: 'Explicitly override the Git Worktree default for this new peer' },
                 model_hint: { type: 'string', description: 'Optional model override (defaults to user preference for this family)' },
                 effort_hint: { type: 'string', description: 'Optional reasoning effort override (low/medium/high/xhigh; defaults to user preference)' }
             },

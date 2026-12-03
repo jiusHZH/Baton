@@ -405,6 +405,7 @@ namespace CollaborationChatPreview
                 OpenWorktreeDiff(pane);
                 return;
             }
+            if (pane.Data.IsMain) return;
             string baseDir = EffectiveDirectoryForPane(pane.Data);
             if (string.IsNullOrWhiteSpace(baseDir))
             {
@@ -415,7 +416,6 @@ namespace CollaborationChatPreview
             string body = hadSession
                 ? "将在仓库同级的 .baton-worktrees 目录切出独立分支，彻底避免多个并发 Agent 修改同一文件时发生冲突。\n\n"
                     + "检测到此窗格已绑定原生会话：切入隔离目录前会先请原会话利用热缓存亲笔生成结构化《交接单》（失败时自动将完整历史无损落盘兜底），随后在新目录无缝续聊。"
-                    + (pane.Data.IsMain ? "\n提示：若主控仅负责指挥与审阅，也可以留在主仓库，只对副窗格启用隔离。" : "")
                 : "将在仓库同级的 .baton-worktrees 目录切出独立分支，彻底避免多个并发 Agent 修改同一个文件时发生冲突。";
             if (!SurfaceDialog.Confirm(this, "为 " + pane.Name + " 创建独立 Git Worktree？",
                 body,
@@ -743,7 +743,8 @@ namespace CollaborationChatPreview
                 }
                 menu.Items.Add(new Separator());
             }
-            AddMenuItem(menu, pane.Data.HasWorktree ? "打开 Worktree Diff 审阅面板…" : "创建独立 Git Worktree 隔离…", () => HandleWorktreeButton(pane));
+            if (pane.Data.HasWorktree || !pane.Data.IsMain)
+                AddMenuItem(menu, pane.Data.HasWorktree ? "打开 Worktree Diff 审阅面板…" : "创建独立 Git Worktree 隔离…", () => HandleWorktreeButton(pane));
             AddMenuItem(menu, "配置 / 测试 SSH & WSL…", OpenSshConfigDialog);
             menu.IsOpen = true;
         }
