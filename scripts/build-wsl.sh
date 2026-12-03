@@ -18,23 +18,35 @@ fi
 
 mkdir -p "$(dirname "$OUT_LINUX")" "$ROOT_DIR/bin/markdown"
 
-MARKDOWN_DLLS=(
-    "Markdig.dll"
-    "System.Memory.dll"
-    "System.Buffers.dll"
-    "System.Numerics.Vectors.dll"
-    "System.Runtime.CompilerServices.Unsafe.dll"
+MARKDOWN_PACKAGES=(
+    "Markdig.dll|markdig.1.6.0.nupkg|5a41668881b286aa531ad37b5c9d4c88bf68da5df1cec9f128f4fce08e510bb2"
+    "System.Memory.dll|system.memory.4.6.3.nupkg|26078aeb758c9ae985e8bf851f973026061da6a5eb4837204d0c2d2204c72955"
+    "System.Buffers.dll|system.buffers.4.6.1.nupkg|b00451e91d016fbec091ad1e361f3a7015e1d91d4047f7e48a74455b2a673d79"
+    "System.Numerics.Vectors.dll|system.numerics.vectors.4.6.1.nupkg|2bc500a86dcb02f2032d6d877f9e2d6e9e4a79080e57239b4198679d4031f2c7"
+    "System.Runtime.CompilerServices.Unsafe.dll|system.runtime.compilerservices.unsafe.6.1.2.nupkg|5f6a7f53af3465f92beb6da873ebe0e496206c313313b98badee4355a6b25937"
 )
 
-MISSING_DLL=0
-for dll in "${MARKDOWN_DLLS[@]}"; do
-    if [[ ! -f "$ROOT_DIR/bin/markdown/$dll" ]]; then
-        MISSING_DLL=1
+MARKDOWN_DLLS=()
+MISSING_OR_CORRUPT=0
+for spec in "${MARKDOWN_PACKAGES[@]}"; do
+    IFS='|' read -r dll pkg expected_sha <<<"$spec"
+    MARKDOWN_DLLS+=("$dll")
+    pkg_path="$ROOT_DIR/bin/markdown/$pkg"
+    if [[ ! -f "$ROOT_DIR/bin/markdown/$dll" || ! -f "$pkg_path" ]]; then
+        MISSING_OR_CORRUPT=1
         break
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual_sha="$(sha256sum "$pkg_path" | awk '{print $1}')"
+        if [[ "$actual_sha" != "$expected_sha" ]]; then
+            rm -f "$pkg_path" "$ROOT_DIR/bin/markdown/$dll"
+            MISSING_OR_CORRUPT=1
+            break
+        fi
     fi
 done
 
-if [[ "$MISSING_DLL" -eq 1 ]]; then
+if [[ "$MISSING_OR_CORRUPT" -eq 1 ]]; then
     echo "Restoring Markdig markdown assemblies..."
     PS_EXE="/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
     RESTORE_WIN="$(wslpath -w "$ROOT_DIR/scripts/RestoreMarkdown.ps1")"
@@ -43,15 +55,22 @@ if [[ "$MISSING_DLL" -eq 1 ]]; then
         -File "$RESTORE_WIN" -Cache "$CACHE_WIN" < /dev/null >/dev/null
 fi
 
+SOURCES_FILE="$ROOT_DIR/scripts/build-sources.txt"
+if [[ ! -f "$SOURCES_FILE" ]]; then
+    echo "Error: build-sources.txt not found at $SOURCES_FILE" >&2
+    exit 1
+fi
+
 ROOT_WIN="$(wslpath -w "$ROOT_DIR")"
 OUT_WIN="$(wslpath -w "$OUT_LINUX")"
 FW_WIN='C:\Windows\Microsoft.NET\Framework64\v4.0.30319'
 WPF_WIN="$FW_WIN\\WPF"
 
-RSP_LINUX="$ROOT_DIR/bin/.baton-csc.rsp"
+RSP_LINUX="$(mktemp "$ROOT_DIR/bin/.baton-csc.XXXXXX.rsp")"
 trap 'rm -f "$RSP_LINUX"' EXIT
 
 {
+    printf '\xef\xbb\xbf'
     printf '%s\n' '/nologo'
     printf '%s\n' '/target:winexe'
     printf '%s\n' '/platform:anycpu'
@@ -80,38 +99,11 @@ trap 'rm -f "$RSP_LINUX"' EXIT
         printf '/resource:"%s\\bin\\markdown\\%s",Markdown.%s\n' "$ROOT_WIN" "$dll" "$dll"
     done
 
-    CS_FILES=(
-        "src/Preview.cs"
-        "src/PaneView.cs"
-        "src/SplitWorkspace.cs"
-        "src/NodeEdgeLayer.cs"
-        "src/NodeCanvasWorkspace.cs"
-        "src/LiveBridge.cs"
-        "src/ChatLive.cs"
-        "src/AgentSettings.cs"
-        "src/AgentCatalog.cs"
-        "src/AgentInventory.cs"
-        "src/EmbeddedLibraries.cs"
-        "src/MarkdownFlow.cs"
-        "src/MessageBubble.cs"
-        "src/ChatClipboard.cs"
-        "src/UiIcons.cs"
-        "src/NativeFolderPicker.cs"
-        "src/SurfaceMenus.cs"
-        "src/SurfaceDialog.cs"
-        "src/SshConfigDiscovery.cs"
-        "src/SshConfigDialog.cs"
-        "src/OrchestratorPolicyDialog.cs"
-        "src/WorktreeDiffDialog.cs"
-        "src/NativeAgentPrograms.cs"
-        "src/AgentLauncher.cs"
-        "src/LaunchPathEditor.cs"
-        "src/StateStore.cs"
-        "src/AssemblyInfo.cs"
-    )
-    for cs in "${CS_FILES[@]}"; do
+    while IFS= read -r cs || [[ -n "$cs" ]]; do
+        cs="${cs//$'\r'/}"
+        [[ -z "${cs// /}" || "$cs" =~ ^[[:space:]]*# ]] && continue
         printf '"%s\\%s"\n' "$ROOT_WIN" "${cs//\//\\}"
-    done
+    done < "$SOURCES_FILE"
 } > "$RSP_LINUX"
 
 RSP_WIN="$(wslpath -w "$RSP_LINUX")"

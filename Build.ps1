@@ -10,9 +10,14 @@ if ([string]::IsNullOrWhiteSpace($OutputPath)) {
 $framework = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319'
 $compiler = Join-Path $framework 'csc.exe'
 $wpf = Join-Path $framework 'WPF'
-$output = [System.IO.Path]::GetFullPath($OutputPath)
+$output = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath))
 [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($output)) | Out-Null
 $markdownAssemblies = @(& (Join-Path $PSScriptRoot 'scripts/RestoreMarkdown.ps1') -Cache (Join-Path $PSScriptRoot 'bin/markdown'))
+
+$sourceFiles = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'scripts/build-sources.txt') |
+    ForEach-Object { $_.Trim() } |
+    Where-Object { $_ -and -not $_.StartsWith('#') } |
+    ForEach-Object { Join-Path $PSScriptRoot $_ }
 
 $arguments = @(
     '/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/codepage:65001',
@@ -32,35 +37,8 @@ $arguments = @(
     ("/resource:" + (Join-Path $PSScriptRoot 'src/Preview.xaml') + ',Preview.xaml'),
     ("/resource:" + (Join-Path $PSScriptRoot 'src/Pane.xaml') + ',Pane.xaml'),
     ("/resource:" + (Join-Path $PSScriptRoot 'src/AgentBridge.cjs') + ',AgentBridge.cjs'),
-    ("/resource:" + (Join-Path $PSScriptRoot 'docs/MarkdownNotices.txt') + ',Markdown.Notices.txt'),
-    (Join-Path $PSScriptRoot 'src/Preview.cs'),
-    (Join-Path $PSScriptRoot 'src/PaneView.cs'),
-    (Join-Path $PSScriptRoot 'src/SplitWorkspace.cs'),
-    (Join-Path $PSScriptRoot 'src/NodeEdgeLayer.cs'),
-    (Join-Path $PSScriptRoot 'src/NodeCanvasWorkspace.cs'),
-    (Join-Path $PSScriptRoot 'src/LiveBridge.cs'),
-    (Join-Path $PSScriptRoot 'src/ChatLive.cs'),
-    (Join-Path $PSScriptRoot 'src/AgentSettings.cs'),
-    (Join-Path $PSScriptRoot 'src/AgentCatalog.cs'),
-    (Join-Path $PSScriptRoot 'src/AgentInventory.cs'),
-    (Join-Path $PSScriptRoot 'src/EmbeddedLibraries.cs'),
-    (Join-Path $PSScriptRoot 'src/MarkdownFlow.cs'),
-    (Join-Path $PSScriptRoot 'src/MessageBubble.cs'),
-    (Join-Path $PSScriptRoot 'src/ChatClipboard.cs'),
-    (Join-Path $PSScriptRoot 'src/UiIcons.cs'),
-    (Join-Path $PSScriptRoot 'src/NativeFolderPicker.cs'),
-    (Join-Path $PSScriptRoot 'src/SurfaceMenus.cs'),
-    (Join-Path $PSScriptRoot 'src/SurfaceDialog.cs'),
-    (Join-Path $PSScriptRoot 'src/SshConfigDiscovery.cs'),
-    (Join-Path $PSScriptRoot 'src/SshConfigDialog.cs'),
-    (Join-Path $PSScriptRoot 'src/OrchestratorPolicyDialog.cs'),
-    (Join-Path $PSScriptRoot 'src/WorktreeDiffDialog.cs'),
-    (Join-Path $PSScriptRoot 'src/NativeAgentPrograms.cs'),
-    (Join-Path $PSScriptRoot 'src/AgentLauncher.cs'),
-    (Join-Path $PSScriptRoot 'src/LaunchPathEditor.cs'),
-    (Join-Path $PSScriptRoot 'src/StateStore.cs')
-    (Join-Path $PSScriptRoot 'src/AssemblyInfo.cs')
-)
+    ("/resource:" + (Join-Path $PSScriptRoot 'docs/MarkdownNotices.txt') + ',Markdown.Notices.txt')
+) + $sourceFiles
 foreach ($assembly in $markdownAssemblies) {
     $arguments += "/reference:$assembly"
     $arguments += "/resource:$assembly,Markdown.$([IO.Path]::GetFileName($assembly))"

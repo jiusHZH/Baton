@@ -4,22 +4,34 @@ param([string]$OutputPath)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-if (!$OutputPath) { $OutputPath = Join-Path $root 'bin/Baton-1.0-Windows.zip' }
-$destination = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath))
-if (Test-Path -LiteralPath $destination) { throw 'Choose a ZIP output path that does not already exist.' }
-[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination)) | Out-Null
+$destination = $null
+if ($OutputPath) {
+    $destination = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath))
+    if (Test-Path -LiteralPath $destination) { throw 'Choose a ZIP output path that does not already exist.' }
+}
 
 $built = Join-Path $root 'bin/Baton.exe'
-& (Join-Path $root 'Build.ps1') -OutputPath $built | Out-Null
-$binary = Get-Item -LiteralPath $built
-if ($binary.VersionInfo.ProductName -ne 'Baton' -or $binary.VersionInfo.ProductVersion -ne '1.0') {
-    throw 'Expected the Baton 1.0 executable.'
+$binary = $null
+foreach ($item in @(& (Join-Path $root 'Build.ps1') -OutputPath $built)) {
+    if ($item -is [System.IO.FileInfo]) { $binary = $item }
+    elseif ($null -ne $item) { Write-Host $item }
 }
+if ($null -eq $binary) { $binary = Get-Item -LiteralPath $built }
+$productVersion = $binary.VersionInfo.ProductVersion
+if ($binary.VersionInfo.ProductName -ne 'Baton' -or [string]::IsNullOrWhiteSpace($productVersion)) {
+    throw 'Expected a valid Baton executable.'
+}
+if (!$destination) {
+    $destination = [IO.Path]::GetFullPath((Join-Path $root "bin/Baton-$productVersion-Windows.zip"))
+    if (Test-Path -LiteralPath $destination) { throw 'Choose a ZIP output path that does not already exist.' }
+}
+[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination)) | Out-Null
 
 $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
 $stage = [IO.Path]::GetFullPath((Join-Path $tempRoot ('baton-package-' + [Guid]::NewGuid().ToString('N'))))
 if ([IO.Path]::GetDirectoryName($stage) -ne $tempRoot) { throw 'Invalid package staging path.' }
-$wrapper = Join-Path $stage 'Baton-1.0'
+$wrapperName = "Baton-$productVersion"
+$wrapper = Join-Path $stage $wrapperName
 $zip = Join-Path $stage 'package.zip'
 [IO.Directory]::CreateDirectory($wrapper) | Out-Null
 try {
@@ -29,7 +41,7 @@ try {
     [IO.Compression.ZipFile]::CreateFromDirectory($wrapper, $zip, [IO.Compression.CompressionLevel]::Optimal, $true)
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
-        $expected = @('Baton-1.0/Baton.exe','Baton-1.0/LICENSE','Baton-1.0/MarkdownNotices.txt') | Sort-Object
+        $expected = @("$wrapperName/Baton.exe","$wrapperName/LICENSE","$wrapperName/MarkdownNotices.txt") | Sort-Object
         $entries = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\','/') } | Sort-Object)
         if (Compare-Object $expected $entries) { throw 'Unexpected package contents.' }
     } finally { $archive.Dispose() }

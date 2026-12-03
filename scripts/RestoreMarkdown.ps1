@@ -1,6 +1,7 @@
 param([Parameter(Mandatory = $true)][string]$Cache)
 
 $ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.IO.Directory]::CreateDirectory($Cache) | Out-Null
 
@@ -27,11 +28,15 @@ foreach ($package in $packages) {
     $name, $version, $sha256 = $package
     $id = $name.ToLowerInvariant()
     $archive = Join-Path $Cache "$id.$version.nupkg"
-    if (!(Test-Path -LiteralPath $archive)) {
-        $download = "$archive.download"
-        Invoke-WebRequest -UseBasicParsing -TimeoutSec 45 -Uri "https://api.nuget.org/v3-flatcontainer/$id/$version/$id.$version.nupkg" -OutFile $download
-        if ((Get-Sha256Hex $download) -ne $sha256) { throw "Unexpected archive checksum for $name" }
-        Move-Item -LiteralPath $download -Destination $archive
+    if (!(Test-Path -LiteralPath $archive) -or ((Get-Sha256Hex $archive) -ne $sha256)) {
+        $download = "$archive.download.$([Guid]::NewGuid().ToString('N'))"
+        try {
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 45 -Uri "https://api.nuget.org/v3-flatcontainer/$id/$version/$id.$version.nupkg" -OutFile $download
+            if ((Get-Sha256Hex $download) -ne $sha256) { throw "Unexpected archive checksum for $name" }
+            Move-Item -LiteralPath $download -Destination $archive -Force
+        } finally {
+            if (Test-Path -LiteralPath $download) { Remove-Item -LiteralPath $download -Force -ErrorAction SilentlyContinue }
+        }
     }
     if ((Get-Sha256Hex $archive) -ne $sha256) { throw "Unexpected archived checksum for $name" }
 
@@ -40,7 +45,13 @@ foreach ($package in $packages) {
         $dll = Join-Path $Cache "$name.dll"
         $entry = $zip.GetEntry("lib/net462/$name.dll")
         if ($null -eq $entry) { throw "Missing .NET Framework assembly for $name" }
-        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dll, $true)
+        $dllTmp = "$dll.tmp.$([Guid]::NewGuid().ToString('N'))"
+        try {
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dllTmp, $true)
+            Move-Item -LiteralPath $dllTmp -Destination $dll -Force
+        } finally {
+            if (Test-Path -LiteralPath $dllTmp) { Remove-Item -LiteralPath $dllTmp -Force -ErrorAction SilentlyContinue }
+        }
         $dll
     } finally { $zip.Dispose() }
 }

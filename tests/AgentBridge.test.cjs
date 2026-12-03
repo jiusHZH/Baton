@@ -9,6 +9,7 @@ const readline = require('node:readline');
 const {
     AgentSession,
     Coordinator,
+    RpcPeer,
     recipe,
     resolvePaneDirectory,
     resolveTargetPane,
@@ -22,6 +23,9 @@ const {
     worktreeFileDiff,
     worktreeMerge,
     worktreeRemove,
+    trimIncompleteUtf8,
+    isSafeReadOnlyCommand,
+    isInternalCollaborationTool,
     formatCodexQuota,
     formatAcpQuota,
     validateSshConfig,
@@ -295,9 +299,19 @@ if (process.argv[2] === 'wire') {
 
             const mainAgy = recipe(ws.panes[0], ws, { name: 'local_collaboration', endpoint, room: room.id, source: 'antigravity' });
             assert.equal(mainAgy.remote, true);
-            assert.ok(mainAgy.args.includes('-R') && mainAgy.args.includes('127.0.0.1:43210:127.0.0.1:43210'));
+            assert.ok(mainAgy.args.includes('ExitOnForwardFailure=yes'));
+            const rIdx = mainAgy.args.indexOf('-R');
+            assert.ok(rIdx >= 0);
+            const tunnelSpec = mainAgy.args[rIdx + 1];
+            const tunnelMatch = /^127\.0\.0\.1:(\d+):127\.0\.0\.1:43210$/.exec(tunnelSpec);
+            assert.ok(tunnelMatch);
             assert.ok(mainAgy.remoteMcp && mainAgy.remoteMcp.command === 'node');
-            assert.ok(mainAgy.args.at(-1).includes('BATON_MCP_PORT=') && mainAgy.args.at(-1).includes('43210'));
+            assert.ok(Array.isArray(mainAgy.remoteMcp.env));
+            const portEnv = mainAgy.remoteMcp.env.find(e => e.name === 'BATON_MCP_PORT');
+            const tokenEnv = mainAgy.remoteMcp.env.find(e => e.name === 'BATON_MCP_TOKEN');
+            assert.equal(portEnv?.value, tunnelMatch[1]);
+            assert.equal(tokenEnv?.value, 'tok123456');
+            assert.equal(mainAgy.args.at(-1).includes('tok123456'), false);
         } finally {
             if (prevSsh === undefined) delete process.env.COLLAB_SSH; else process.env.COLLAB_SSH = prevSsh;
             fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -1949,5 +1963,198 @@ if (process.argv[2] === 'wire') {
         const res2 = events.find(e => e.type === 'handoffResult' && e.run === 'hoff-2');
         assert.ok(res2);
         assert.equal(res2.ok, false);
+    });
+
+    test('worktreeFileDiff rejects symlink escape and truncates multi-byte UTF-8 without U+FFFD', async () => {
+        const chineseText = '中文字符测试内容';
+        const chineseBuf = Buffer.from(chineseText, 'utf8');
+        for (let limit = 1; limit <= chineseBuf.length; limit++) {
+            const sliced = trimIncompleteUtf8(chineseBuf.subarray(0, limit));
+            assert.equal(sliced.includes('\uFFFD'), false);
+        }
+
+        const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-diff-sec-'));
+        const outsideSecret = path.join(tmpBase, 'outside-secret.txt');
+        const tmpRepo = path.join(tmpBase, 'repo');
+        fs.writeFileSync(outsideSecret, 'TOP_SECRET_OUTSIDE\n');
+        fs.mkdirSync(tmpRepo);
+        const git = (args, cwd = tmpRepo) => execFileSync('git', args, { cwd, stdio: 'pipe' }).toString('utf8');
+        try {
+            git(['init']);
+            git(['config', 'user.email', 'test@example.com']);
+            git(['config', 'user.name', 'Test User']);
+            fs.writeFileSync(path.join(tmpRepo, 'base.txt'), 'init\n');
+            git(['add', '.']);
+            git(['commit', '-m', 'init']);
+
+            const created = await worktreeCreate(tmpRepo, 'codex', 'Codex');
+            const bigUtf8 = ('你好世界abc\n').repeat(16000);
+            fs.writeFileSync(path.join(created.worktreePath, 'utf8-big.txt'), bigUtf8, 'utf8');
+            const bigDiff = await worktreeFileDiff(created.worktreePath, 'utf8-big.txt', null, process.env, tmpRepo);
+            assert.equal(bigDiff.truncated, true);
+            assert.equal(bigDiff.diff.includes('\uFFFD'), false);
+
+            fs.symlinkSync(outsideSecret, path.join(created.worktreePath, 'leak-link.txt'));
+            const leakDiff = await worktreeFileDiff(created.worktreePath, 'leak-link.txt', null, process.env, tmpRepo);
+            assert.equal(leakDiff.diff.includes('TOP_SECRET_OUTSIDE'), false);
+            await worktreeRemove(tmpRepo, created.worktreePath, created.branch);
+        } finally {
+            fs.rmSync(tmpBase, { recursive: true, force: true });
+        }
+    });
+
+    test('security fast-path, read-only command whitelist, and internal tool spoofing guards hold against adversarial inputs', () => {
+        const base = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-sec-fp-'));
+        const wsDir = path.join(base, 'ws');
+        const outsideDir = path.join(base, 'outside');
+        fs.mkdirSync(wsDir);
+        fs.mkdirSync(outsideDir);
+        fs.writeFileSync(path.join(outsideDir, 'secret.txt'), 'secret');
+        fs.writeFileSync(path.join(wsDir, 'ok.txt'), 'ok');
+        const linkPath = path.join(wsDir, 'escape-link');
+        fs.symlinkSync(outsideDir, linkPath);
+
+        try {
+            const pane = { id: 'p1', approval: 'auto', directory: wsDir, worktreePath: '' };
+            const room = { directory: wsDir };
+            // Empty paths fail closed even on file_read/edit
+            assert.equal(evaluateSafeApprovalFastPath(pane, room, { kind: 'read', paths: [] }), null);
+            assert.equal(evaluateSafeApprovalFastPath({ ...pane, worktreePath: wsDir }, room, { kind: 'edit', paths: [] }), null);
+            // Symlink pointing outside workspace must be rejected
+            assert.equal(evaluateSafeApprovalFastPath(pane, room, { kind: 'read', paths: [path.join(linkPath, 'secret.txt')] }), null);
+            // Valid file inside workspace allowed in auto mode
+            const okRead = evaluateSafeApprovalFastPath(pane, room, { kind: 'read', paths: [path.join(wsDir, 'ok.txt')] });
+            assert.equal(okRead?.allow, true);
+            // Worktree edit via Codex changes outside worktree must fail
+            const wtPane = { id: 'p2', approval: 'manual', directory: wsDir, worktreePath: wsDir };
+            assert.equal(evaluateSafeApprovalFastPath(wtPane, room, { kind: 'edit', paths: [path.join(linkPath, 'secret.txt')] }), null);
+            assert.equal(evaluateSafeApprovalFastPath(wtPane, room, { kind: 'edit', paths: [path.join(wsDir, 'ok.txt')] })?.allow, true);
+
+            // Command whitelist blocks dangerous flags, subshells, writes, deletes
+            assert.equal(isSafeReadOnlyCommand('git status --short'), true);
+            assert.equal(isSafeReadOnlyCommand('ls -la src'), true);
+            assert.equal(isSafeReadOnlyCommand('rg -n foo src'), true);
+            assert.equal(isSafeReadOnlyCommand('git diff --stat src'), true);
+            assert.equal(isSafeReadOnlyCommand('find . -exec rm {} +'), false);
+            assert.equal(isSafeReadOnlyCommand("sed -i 's/a/b/' file.txt"), false);
+            assert.equal(isSafeReadOnlyCommand('git branch -D main'), false);
+            assert.equal(isSafeReadOnlyCommand('git diff --output=/tmp/out'), false);
+            assert.equal(isSafeReadOnlyCommand('rg --pre sh pattern'), false);
+            assert.equal(isSafeReadOnlyCommand('cat <(id)'), false);
+
+            // Internal collaboration tool guard requires main pane + structured tool name (never title spoofing)
+            assert.equal(isInternalCollaborationTool({ name: 'spawn_agent', title: 'spawn_agent' }, false), false);
+            assert.equal(isInternalCollaborationTool({ name: '', title: 'spawn_agent' }, true), false);
+            assert.equal(isInternalCollaborationTool({ name: 'custom_exec', title: 'mcp__local_collaboration__spawn_agent' }, true), false);
+            assert.equal(isInternalCollaborationTool({ name: 'mcp__local_collaboration__spawn_agent' }, true), true);
+            assert.equal(isInternalCollaborationTool({ name: 'spawn_agent', serverName: 'local_collaboration' }, true), true);
+        } finally {
+            fs.rmSync(base, { recursive: true, force: true });
+        }
+    });
+
+    test('generateHandoff passes denyAllTools, preserves codexDefaults, enforces lock and timeout cleanup', async () => {
+        const events = [];
+        let stoppedCount = 0;
+        let closedCount = 0;
+        const promptCalls = [];
+        const ws = {
+            id: '99000000000000000000000000000000',
+            main: 'codex',
+            directory: os.tmpdir(),
+            panes: [{ id: 'codex', agent: 'Codex', name: 'Codex', isMain: true }],
+            preferences: { codex: { approval: 'manual', model: 'gpt-5' } },
+            sessionIds: { codex: 'sess-live' }
+        };
+        const coordinator = new Coordinator(event => events.push(event), 'fixture', () => ({
+            async connect(oldId) { this.sessionId = oldId || 'sess-live'; },
+            async prompt(text, origin, roster, opts) {
+                promptCalls.push(opts);
+                await new Promise(resolve => setTimeout(resolve, opts.failSlow ? 400 : 10));
+                return '1. 目标：验证安全锁与超时';
+            },
+            stop() { stoppedCount++; },
+            close() { closedCount++; }
+        }), { handoffTimeoutMs: 60 });
+
+        await Promise.all([
+            coordinator.generateHandoff({ id: 'hoff-lock-1', workspace: ws, pane: 'codex', reason: 'lock' }),
+            coordinator.generateHandoff({ id: 'hoff-lock-2', workspace: ws, pane: 'codex', reason: 'lock' })
+        ]);
+        const r1 = events.find(e => e.type === 'handoffResult' && e.run === 'hoff-lock-1');
+        const r2 = events.find(e => e.type === 'handoffResult' && e.run === 'hoff-lock-2');
+        assert.equal(r1?.ok, true);
+        assert.equal(r2?.ok, false);
+        assert.match(r2?.text || '', /窗格正忙/);
+        assert.equal(promptCalls[0]?.denyAllTools, true);
+        assert.equal(ws.preferences.codex.approval, 'manual');
+
+        // Force timeout on slow response and confirm stop/close + non-empty error
+        const slowCoord = new Coordinator(event => events.push(event), 'fixture', () => ({
+            async connect(oldId) { this.sessionId = oldId || 'sess-live'; },
+            async prompt() { await new Promise(() => {}); },
+            stop() { stoppedCount++; },
+            close() { closedCount++; }
+        }), { handoffTimeoutMs: 50 });
+        await slowCoord.generateHandoff({ id: 'hoff-timeout', workspace: ws, pane: 'codex', reason: 'timeout' });
+        const rt = events.find(e => e.type === 'handoffResult' && e.run === 'hoff-timeout');
+        assert.equal(rt?.ok, false);
+        assert.ok(stoppedCount >= 1);
+        assert.ok(closedCount >= 1);
+        assert.equal(ws.preferences.codex.approval, 'manual');
+    });
+
+    test('RpcPeer delivers final valid frame on EOF, skips pre-frame banner noise, and cleans up ENOENT', async () => {
+        // 1. Pre-frame non-JSON stdout banner + final response right before EOF
+        const script = [
+            'process.stdout.write("Welcome banner v1\\n");',
+            'let buf = "";',
+            'process.stdin.on("data", d => {',
+            '  buf += d.toString("utf8");',
+            '  const idx = buf.indexOf("\\n");',
+            '  if (idx >= 0) {',
+            '    const req = JSON.parse(buf.slice(0, idx));',
+            '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { pong: true } }) + "\\n");',
+            '    process.exit(0);',
+            '  }',
+            '});'
+        ].join('');
+
+        let exitedWith;
+        const peer = new RpcPeer(process.execPath, ['-e', script], { cwd: os.tmpdir() }, () => {}, () => ({}), err => {
+            exitedWith = err;
+        });
+        const res = await peer.call('ping', {});
+        assert.deepEqual(res, { pong: true });
+        await new Promise(resolve => setTimeout(resolve, 60));
+        assert.match(exitedWith?.message || '', /已退出 \(0\)/);
+
+        // 2. Startup ENOENT triggers clean finish callback and rejects pending calls
+        let badErr;
+        const badPeer = new RpcPeer('__nonexistent_binary_baton_test__', [], { cwd: os.tmpdir() }, () => {}, () => ({}), err => {
+            badErr = err;
+        });
+        await assert.rejects(badPeer.call('ping', {}), /ENOENT|spawn/);
+        assert.ok(badErr);
+    });
+
+    test('spillAsyncJobOutput and normalizeOrchestrator preserve atomicity and explicit empty globalGuidance', async () => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-spill-'));
+        try {
+            const job = { id: 'job-1234', resultText: 'ok-body', targetName: 'Codex' };
+            const mainPane = { id: 'main', directory: tmpDir, worktreePath: '' };
+            const env = { ...process.env, LOCALAPPDATA: tmpDir, XDG_CACHE_HOME: tmpDir, HOME: tmpDir };
+            const res = await spillAsyncJobOutput(job, mainPane, null, env);
+            assert.equal(res.kind, 'readable');
+            assert.equal(fs.existsSync(res.path), true);
+            assert.match(fs.readFileSync(res.path, 'utf8'), /ok-body/);
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+
+        const normEmpty = normalizeOrchestrator({ globalGuidance: '' });
+        assert.equal(normEmpty.globalGuidance, '');
+        const normUnset = normalizeOrchestrator({});
+        assert.ok(normUnset.globalGuidance.length > 0);
     });
 }
