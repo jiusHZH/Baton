@@ -191,12 +191,12 @@ namespace CollaborationChatPreview
         {
             this.onSave = onSave;
             OrchestratorPolicy initial = current == null ? OrchestratorPolicy.CreateDefault() : current.Clone();
-            window = SurfaceDialog.NewWindow(owner, "主控编排与兵种偏好策略", 790, 680);
+            window = SurfaceDialog.NewWindow(owner, "模型策略", 790, 680);
             Border frame = SurfaceDialog.Frame();
             var content = new DockPanel { LastChildFill = true };
 
-            FrameworkElement header = SurfaceDialog.Header(window, "主控编排与兵种偏好策略",
-                "主 Agent 会直接读取下方编写的兵种定位、优先级与默认模型偏好，按需自主拉起副 Agent（spawn_agent）并合理分工。");
+            FrameworkElement header = SurfaceDialog.Header(window, "模型策略",
+                "主 Agent 会根据下方的模型定位、调度优先级与默认模型偏好，按需拉起副 Agent 并分工。");
             DockPanel.SetDock(header, Dock.Top);
             content.Children.Add(header);
 
@@ -256,7 +256,7 @@ namespace CollaborationChatPreview
             switchGrid.Children.Add(maxPeersRow);
             globalStack.Children.Add(switchGrid);
 
-            var guideLabel = SmallCaption("全局调度原则（主 Agent 每次都会遵循）");
+            var guideLabel = SmallCaption("全局调度原则");
             guideLabel.Margin = new Thickness(0, 9, 0, 4);
             globalStack.Children.Add(guideLabel);
             globalGuidanceBox = MultilineBox("全局调度原则", 50, 72);
@@ -275,7 +275,7 @@ namespace CollaborationChatPreview
             var navCard = Card();
             navCard.Padding = new Thickness(7, 8, 7, 8);
             var navDock = new DockPanel { LastChildFill = true };
-            var navTitle = SurfaceMenus.Text("选择兵种进行配置", "MutedBrush", 11, true);
+            var navTitle = SurfaceMenus.Text("选择模型进行配置", "MutedBrush", 11, true);
             navTitle.Margin = new Thickness(6, 0, 6, 7);
             DockPanel.SetDock(navTitle, Dock.Top);
             navDock.Children.Add(navTitle);
@@ -434,7 +434,7 @@ namespace CollaborationChatPreview
             var allowCheck = StyledCheckBox("允许主动拉起");
             allowCheck.IsChecked = draft.AllowAutoSpawn;
             allowCheck.VerticalAlignment = VerticalAlignment.Center;
-            allowCheck.ToolTip = "取消勾选后，主 Agent 禁止主动拉起此兵种，除非你在对话中明确点名要求它";
+            allowCheck.ToolTip = "取消勾选后，只有在你明确点名时，主 Agent 才会按此模型配置拉起副 Agent";
             allowCheck.Checked += (s, e) => { draft.AllowAutoSpawn = true; SyncNavSummary(draft); };
             allowCheck.Unchecked += (s, e) => { draft.AllowAutoSpawn = false; SyncNavSummary(draft); };
             DockPanel.SetDock(allowCheck, Dock.Right);
@@ -498,7 +498,7 @@ namespace CollaborationChatPreview
             row2.Children.Add(approvalWrap);
             stack.Children.Add(row2);
 
-            stack.Children.Add(SmallCaption("兵种定位说明（主 Agent 将据此判断是否选用）"));
+            stack.Children.Add(SmallCaption("模型定位说明"));
             var descBox = MultilineBox(PaneView.AgentName(draft.Agent) + " 说明", 86, 132);
             descBox.Text = draft.Description ?? "";
             descBox.TextChanged += (s, e) => { draft.Description = descBox.Text ?? ""; };

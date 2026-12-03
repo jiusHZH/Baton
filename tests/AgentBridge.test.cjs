@@ -554,6 +554,48 @@ if (process.argv[2] === 'wire') {
         assert.equal(spawnEv2.modelHint, 'DeepSeek-V4.1 flash');
     });
 
+    test('SSH directory browser lists only child folders and can navigate names with quotes', { skip: process.platform === 'win32' }, async () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-ssh-folders-'));
+        const home = path.join(root, 'home');
+        const project = path.join(home, "团队's project");
+        fs.mkdirSync(path.join(project, 'src'), { recursive: true });
+        fs.mkdirSync(path.join(home, '.hidden'));
+        fs.writeFileSync(path.join(home, 'readme.txt'), 'file');
+        fs.symlinkSync(project, path.join(home, 'linked folder'));
+        const ssh = path.join(root, 'ssh');
+        // Run the remote shell command locally against the temporary directory.
+        fs.writeFileSync(ssh, '#!/bin/bash\nremote="${!#}"\nexec /bin/bash -c "${remote/#bash -lc /bash --noprofile --norc -c }"\n', { mode: 0o700 });
+        const child = spawn(process.execPath, [path.join(__dirname, '../src/AgentBridge.cjs'), path.join(root, 'endpoint.json')], {
+            env: { ...process.env, HOME: home, COLLAB_SSH: ssh }, stdio: ['pipe', 'pipe', 'pipe']
+        });
+        const replies = [];
+        const request = (id, directory) => child.stdin.write(JSON.stringify({ type: 'listSshDirectories', id,
+            ssh: { host: 'fixture', port: '2222', directory } }) + '\n');
+        const lines = readline.createInterface({ input: child.stdout });
+        lines.on('line', line => {
+            const packet = JSON.parse(line);
+            if (packet.type === 'ready') {
+                request('home', '');
+                request('project', project);
+                request('missing', path.join(home, 'missing'));
+            } else if (packet.run) {
+                replies.push(packet);
+                if (replies.length === 3) child.stdin.end('{"type":"shutdown"}\n');
+            }
+        });
+        const timeout = setTimeout(() => child.kill(), 5000);
+        try {
+            assert.equal(await new Promise(resolve => child.once('close', resolve)), 0);
+            const [initial, nested, missing] = ['home', 'project', 'missing'].map(id => replies.find(packet => packet.run === id));
+            assert.deepEqual(initial, { type: 'sshDirectoriesResult', run: 'home', ok: true, directory: home,
+                folders: ['.hidden', 'linked folder', "团队's project"] });
+            assert.deepEqual(nested, { type: 'sshDirectoriesResult', run: 'project', ok: true, directory: project, folders: ['src'] });
+            assert.equal(missing.type, 'sshDirectoriesResult');
+            assert.equal(missing.ok, false);
+            assert.ok(missing.text);
+        } finally { clearTimeout(timeout); fs.rmSync(root, { recursive: true, force: true }); }
+    });
+
     test('SSH config discovery parses hosts, Include globs, wildcards, and Host * defaults', () => {
         const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-ssh-cfg-'));
         const sshDir = path.join(tmpRoot, '.ssh');

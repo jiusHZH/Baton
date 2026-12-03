@@ -570,6 +570,7 @@ function runRemoteCommand(sshConfig, command, env = process.env, timeout = 15000
     if (!sshExe) return Promise.reject(new Error('找不到本机 OpenSSH 客户端（ssh.exe）。'));
     const ssh = validateSshConfig(sshConfig, { allowEmptyDirectory: true });
     const args = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10'];
+    if (options.acceptNewHostKey) args.push('-o', 'StrictHostKeyChecking=accept-new');
     if (ssh.port) args.push('-p', String(ssh.port));
     const marker = `__BATON_CMD_${randomBytes(6).toString('hex')}__`;
     const wrapped = `printf '${marker}\\n'; ${command}`;
@@ -582,6 +583,35 @@ function runRemoteCommand(sshConfig, command, env = process.env, timeout = 15000
         else if (crlfIdx >= 0) stdout = res.stdout.slice(crlfIdx + marker.length + 2);
         return { ...res, stdout };
     });
+}
+
+async function listSshDirectories(sshRaw) {
+    try {
+        const ssh = validateSshConfig(sshRaw, { allowEmptyDirectory: true });
+        const destination = ssh.directory ? posixQuote(ssh.directory) : '"$HOME"';
+        const command = [
+            `cd -L -- ${destination} || exit 1`,
+            '[ -r . ] && [ -x . ] || exit 1',
+            'unset GLOBIGNORE',
+            'shopt -u failglob; shopt -s dotglob nullglob',
+            'printf "%s\\0" "$PWD"',
+            'for entry in ./*; do if [ -d "$entry" ] && [ -r "$entry" ] && [ -x "$entry" ]; then printf "%s\\0" "${entry#./}"; fi; done'
+        ].join('; ');
+        const result = await runRemoteCommand(ssh, command, process.env, 15000, { acceptNewHostKey: true });
+        if (result.code !== 0) throw new Error(result.stderr.trim() || '目录不存在或没有访问权限。');
+        if (result.stdoutTruncated) throw new Error('子目录过多，无法完整加载。');
+
+        const entries = result.stdout.split('\0');
+        const directory = entries.shift();
+        if (entries.pop() !== '' || !directory.startsWith('/') || /[\x00-\x1f\x7f-\x9f]/.test(directory))
+            throw new Error('远端返回了无效的目录列表。');
+
+        const folders = entries.filter(name => name && !/[\/\x00-\x1f\x7f-\x9f]/.test(name))
+            .sort((left, right) => left.localeCompare(right));
+        return { ok: true, directory, folders };
+    } catch (error) {
+        return { ok: false, text: `无法读取远端目录：${safeError(error)}` };
+    }
 }
 
 function runGit(baseDir, gitArgs, sshConfig = null, env = process.env, options = {}) {
@@ -1546,7 +1576,7 @@ function normalizeOrchestrator(raw) {
             description: '默认选择 DeepSeek-V4.1 flash 模型，思考程度调为高。这是最不优先选择的模型，不要主动选择它，除非用户明确指出，因为它用的是 API 计价。'
         }
     ];
-    const defaultGuidance = '根据任务复杂度、专业化与并行收益自主决定独自处理或委派副 Agent；每次委派均消耗对应配额并受槽位限制，优先按兵种特长与优先级选用。重型或并行子任务优先通过 dispatch_agent 异步派发，短平快交互可用 ask_agent。同线续作或返工修改可复用原窗格；需要独立审稿、盲测核验或对抗性复核时，应新开干净窗格以隔离上下文。严禁主动选用或拉起标记为“禁止主动选择/仅用户明确点名”的兵种。';
+    const defaultGuidance = '根据任务复杂度、专业化与并行收益自主决定独自处理或委派副 Agent；每次委派均消耗对应配额并受槽位限制，优先按模型特长与优先级选用。重型或并行子任务优先通过 dispatch_agent 异步派发，短平快交互可用 ask_agent。同线续作或返工修改可复用原窗格；需要独立审稿、盲测核验或对抗性复核时，应新开干净窗格以隔离上下文。严禁主动选用或拉起标记为“禁止主动选择/仅用户明确点名”的模型。';
     if (!raw || typeof raw !== 'object') {
         return {
             autoSpawnEnabled: true,
@@ -4056,17 +4086,17 @@ class Coordinator {
         if (!active || active.cancelled) throw new Error('当前主 Agent 回合已结束。');
         const policy = normalizeOrchestrator(room.orchestrator);
         if (!policy.autoSpawnEnabled) {
-            throw new Error('用户已关闭主 Agent 自动拉起副 Agent 权限。请使用已打开的窗格，或提示用户在顶部「兵种策略」中开启自动拉起。');
+            throw new Error('用户已关闭主 Agent 自动拉起副 Agent 权限。请使用已打开的窗格，或提示用户在顶部「模型策略」中开启自动拉起。');
         }
         const family = resolveAgentFamily(args.agent);
         if (!family) {
-            throw new Error(`未知 Agent 兵种：${args.agent || '(空)'}。支持：Codex、Antigravity、WorkBuddy (CodeBuddy)、Dsh (DeepSeek)。`);
+            throw new Error(`未知模型配置：${args.agent || '(空)'}。支持：Codex、Antigravity、WorkBuddy (CodeBuddy)、Dsh (DeepSeek)。`);
         }
         const rolePolicy = policy.roles.find(r => r.agent === family);
         const userText = room.lastTaskText[sourcePaneId] || '';
         const explicitlyMentioned = userExplicitlyMentionedAgent(userText, family);
         if (rolePolicy && !rolePolicy.allowAutoSpawn && !explicitlyMentioned) {
-            throw new Error(`用户兵种策略禁止主动拉起 ${LABEL[family]}（${rolePolicy.description || '仅限用户明确点名'}）。`);
+            throw new Error(`用户模型策略禁止主动拉起 ${LABEL[family]}（${rolePolicy.description || '仅限用户明确点名'}）。`);
         }
         const stats = this.slotStats(room, policy);
         if (stats.totalUsed >= PANE_HARD_LIMIT) {
@@ -4080,7 +4110,7 @@ class Coordinator {
         }
         const reason = typeof args.reason === 'string' && args.reason.trim()
             ? clipText(args.reason, 220)
-            : '按用户兵种策略拉起辅助处理任务';
+            : '按用户模型策略拉起辅助处理任务';
         const roleTitle = typeof args.role === 'string' && args.role.trim()
             ? clipText(args.role, 36)
             : '';
@@ -4880,6 +4910,10 @@ function runHost(endpoint) {
                             const result = await testSshConnection(packet.ssh);
                             return emit({ type: 'sshTestResult', run: packet.id, ...result });
                         }
+                        case 'listSshDirectories': {
+                            const result = await listSshDirectories(packet.ssh);
+                            return emit({ type: 'sshDirectoriesResult', run: packet.id, ...result });
+                        }
                         case 'listSshHosts': return emit({ type: 'sshHostsResult', run: packet.id, hosts: discoverSshConfigHosts() });
                         case 'detectAgents': return detectInstallations(emit, packet.id);
                         case 'agentSettings': return host.agentSettings(packet);
@@ -4899,7 +4933,7 @@ function runHost(endpoint) {
 }
 
 function validateHostPacket(packet) {
-    const types = ['send', 'connect', 'refreshTelemetry', 'worktree', 'generateHandoff', 'testSsh', 'listSshHosts', 'detectAgents',
+    const types = ['send', 'connect', 'refreshTelemetry', 'worktree', 'generateHandoff', 'testSsh', 'listSshDirectories', 'listSshHosts', 'detectAgents',
         'agentSettings', 'approvalDecision', 'spawnResult', 'closePaneResult', 'sessionBound', 'sync', 'stop', 'closeWorkspace', 'shutdown'];
     if (!isRecord(packet) || !types.includes(packet.type)) throw new Error('消息必须包含有效的 type 字段。');
     const { type, workspace } = packet;
@@ -4909,13 +4943,13 @@ function validateHostPacket(packet) {
         if (workspace.agents != null) requireObjectEntries(workspace.agents, 'Agent 列表', agent => AGENTS.includes(agent));
         if (workspace.knownProjects != null) requireObjectEntries(workspace.knownProjects, '已知项目列表');
         if (workspace.missingBindings != null) requireObjectEntries(workspace.missingBindings, '会话缺失列表', hasId);
-        if (workspace.orchestrator?.roles != null) requireObjectEntries(workspace.orchestrator.roles, '兵种列表');
+        if (workspace.orchestrator?.roles != null) requireObjectEntries(workspace.orchestrator.roles, '模型配置列表');
         for (const key of ['preferences', 'sessionIds', 'sessionBindings', 'contextHandoffs', 'ssh', 'orchestrator']) {
             if (workspace[key] != null && !isRecord(workspace[key])) throw new Error('工作区配置格式无效。');
         }
     }
     if (['worktree', 'closeWorkspace', 'stop', 'sessionBound'].includes(type) && !hasId(workspace)) throw new Error('工作区编号无效。');
-    if (['send', 'connect', 'worktree', 'generateHandoff', 'testSsh', 'listSshHosts', 'detectAgents', 'agentSettings', 'approvalDecision', 'spawnResult', 'closePaneResult'].includes(type) && !hasId(packet.id))
+    if (['send', 'connect', 'worktree', 'generateHandoff', 'testSsh', 'listSshDirectories', 'listSshHosts', 'detectAgents', 'agentSettings', 'approvalDecision', 'spawnResult', 'closePaneResult'].includes(type) && !hasId(packet.id))
         throw new Error('请求编号无效。');
     if (type === 'connect' && packet.panes != null) requireObjectEntries(packet.panes, '连接请求窗格列表', hasId);
     if (['send', 'worktree', 'generateHandoff', 'agentSettings', 'stop', 'sessionBound'].includes(type) && !hasId(packet.pane || packet.agent)) throw new Error('窗格编号无效。');

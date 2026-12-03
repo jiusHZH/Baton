@@ -104,10 +104,10 @@ namespace CollaborationChatPreview
                 AutoWorktreeForPeers = true,
                 MaxAutoPeers = 5,
                 GlobalGuidance =
-                    "根据任务复杂度、专业化与并行收益自主决定独自处理或委派副 Agent；每次委派均消耗对应配额并受槽位限制，优先按兵种特长与优先级选用。" +
+                    "根据任务复杂度、专业化与并行收益自主决定独自处理或委派副 Agent；每次委派均消耗对应配额并受槽位限制，优先按模型特长与优先级选用。" +
                     "重型或并行子任务优先通过 dispatch_agent 异步派发，短平快交互可用 ask_agent。" +
                     "同线续作或返工修改可复用原窗格；需要独立审稿、盲测核验或对抗性复核时，应新开干净窗格以隔离上下文。" +
-                    "严禁主动选用或拉起标记为“禁止主动选择/仅用户明确点名”的兵种。",
+                    "严禁主动选用或拉起标记为“禁止主动选择/仅用户明确点名”的模型。",
                 Roles = new List<AgentRolePreference>
                 {
                     new AgentRolePreference
@@ -181,6 +181,8 @@ namespace CollaborationChatPreview
             if (MaxAutoPeers < 1) MaxAutoPeers = 1;
             if (MaxAutoPeers > 8) MaxAutoPeers = 8;
             if (GlobalGuidance == null) GlobalGuidance = defaults.GlobalGuidance;
+            // Update stored copies of the old default while preserving user-authored guidance.
+            else if (GlobalGuidance.Replace("兵种", "模型") == defaults.GlobalGuidance) GlobalGuidance = defaults.GlobalGuidance;
             if (Roles == null) Roles = new List<AgentRolePreference>();
             else Roles.RemoveAll(role => role == null);
             foreach (AgentRolePreference fallback in defaults.Roles)

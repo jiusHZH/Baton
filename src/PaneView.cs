@@ -28,6 +28,10 @@ namespace CollaborationChatPreview
 
     internal sealed class PaneView
     {
+        private const double SinglePaneContentWidth = 860;
+        private const string ComposerPlaceholder = "写消息…";
+        private const string MainComposerPlaceholder = "写消息…  ·  输入 @ 唤起副窗格派发";
+
         public readonly ChatPane Data;
         public readonly Border Container;
         public readonly Border Header;
@@ -44,7 +48,6 @@ namespace CollaborationChatPreview
         public readonly UniformGrid AgentChoices;
         public readonly StackPanel RecentProjectsHost;
         public readonly WrapPanel RecentProjectPills;
-        public readonly ContentControl WelcomeLogoHost;
         public readonly TextBox Composer;
 
         public Action<PaneView> OnRenameRequested;
@@ -86,6 +89,8 @@ namespace CollaborationChatPreview
         private bool settingsAvailable = true;
         private readonly Func<bool> onRead;
         private readonly RowDefinition headerRow;
+        private readonly RowDefinition composerSpacer;
+        private readonly TextBlock emptyConversation;
         private readonly Border inputArea;
         private bool compact;
         private bool busy;
@@ -93,6 +98,8 @@ namespace CollaborationChatPreview
         private bool showFoldButton;
         private bool isActiveFocus;
         private bool singlePaneMode;
+        private bool onlyPane;
+        private bool centeredComposer;
         private bool consumeWheelInCanvas;
         private bool autoFollow = true;
         private bool hasUnreadWhileScrolledUp;
@@ -165,7 +172,6 @@ namespace CollaborationChatPreview
             AgentChoices = Element<UniformGrid>("AgentChoices");
             RecentProjectsHost = Element<StackPanel>("RecentProjectsHost");
             RecentProjectPills = Element<WrapPanel>("RecentProjectPills");
-            WelcomeLogoHost = Element<ContentControl>("WelcomeLogoHost");
             Composer = Element<TextBox>("Composer");
             sendButton = Element<Button>("SendButton");
             stopButton = Element<Button>("StopButton");
@@ -181,8 +187,10 @@ namespace CollaborationChatPreview
             collapsedWorktreeText = Element<TextBlock>("CollapsedWorktreeText");
             placeholder = Element<TextBlock>("Placeholder");
             charCounter = Element<TextBlock>("CharCounter");
-            if (Data.IsMain) placeholder.Text = "写消息…  ·  输入 @ 唤起副窗格派发";
+            if (Data.IsMain) placeholder.Text = MainComposerPlaceholder;
             headerRow = (RowDefinition)Container.FindName("HeaderRow");
+            composerSpacer = (RowDefinition)Container.FindName("ComposerSpacer");
+            emptyConversation = Element<TextBlock>("EmptyConversation");
             inputArea = Element<Border>("InputArea");
 
             Options.Content = UiIcons.Icon("more", 14, null, 2.0);
@@ -196,8 +204,6 @@ namespace CollaborationChatPreview
             quotaIconHost.Content = UiIcons.Icon("gauge", 11.5, null, 1.8);
             scrollToBottomButton.Content = UiIcons.Icon("arrow-down", 14, "TextBrush", 1.9);
             scrollToBottomButton.SetResourceReference(Control.BorderBrushProperty, "MenuLineBrush");
-            if (WelcomeLogoHost != null)
-                WelcomeLogoHost.Content = UiIcons.Icon("sparkles", 18, "TransferBrush", 1.85);
 
             scrollToBottomButton.Click += (sender, args) =>
             {
@@ -362,7 +368,7 @@ namespace CollaborationChatPreview
         private void UpdatePlaceholderVisibility()
         {
             if (placeholder == null) return;
-            placeholder.Visibility = (Composer.Text.Length == 0 && !Composer.IsKeyboardFocused)
+            placeholder.Visibility = (Composer.Text.Length == 0 && (centeredComposer || !Composer.IsKeyboardFocused))
                 ? Visibility.Visible
                 : Visibility.Collapsed;
         }
@@ -436,7 +442,7 @@ namespace CollaborationChatPreview
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
             };
-            var title = SurfaceMenus.Text("直接派发给副窗格（↑↓ 选择 · Enter / Tab 补全）", "MutedBrush", 10.5, true);
+            var title = SurfaceMenus.Text("直接派发给副窗格", "MutedBrush", 10.5, true);
             title.Margin = new Thickness(8, 5, 8, 5);
             var dock = new DockPanel { LastChildFill = true };
             DockPanel.SetDock(title, Dock.Top);
@@ -659,11 +665,40 @@ namespace CollaborationChatPreview
         {
             if (singlePaneMode == single) return;
             singlePaneMode = single;
-            messages.MaxWidth = single ? 860 : double.PositiveInfinity;
+            messages.MaxWidth = single ? SinglePaneContentWidth : double.PositiveInfinity;
             messages.HorizontalAlignment = single ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
-            inputArea.MaxWidth = single ? 860 : double.PositiveInfinity;
-            inputArea.HorizontalAlignment = single ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
+            UpdateComposerWidth();
             ResizeMessages();
+        }
+
+        public void SetOnlyPane(bool only)
+        {
+            if (onlyPane == only) return;
+            onlyPane = only;
+            UpdateEmptyConversation();
+        }
+
+        private void UpdateComposerWidth()
+        {
+            inputArea.MaxWidth = singlePaneMode || centeredComposer ? SinglePaneContentWidth : double.PositiveInfinity;
+        }
+
+        private void UpdateEmptyConversation()
+        {
+            bool empty = Data.Agent != AgentKind.None && !isCollapsed && messages.Children.Count == 0 && streaming == null;
+            emptyConversation.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+            bool centered = onlyPane && Data.IsMain && empty;
+            if (centeredComposer == centered) return;
+
+            centeredComposer = centered;
+            Grid.SetRow(emptyConversation, centered ? 3 : 2);
+            composerSpacer.Height = centered ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+            emptyConversation.FontSize = centered ? 24 : 14;
+            emptyConversation.Margin = centered ? new Thickness(16, 0, 16, 16) : new Thickness(16);
+            placeholder.Text = centered ? ComposerPlaceholder : MainComposerPlaceholder;
+            UpdatePlaceholderVisibility();
+            UpdateComposerWidth();
+            ResizePane(Container.ActualHeight);
         }
 
         public void SetCanvasInteraction(bool inCanvas, bool allowFold, bool consumeScrollWheel)
@@ -782,7 +817,7 @@ namespace CollaborationChatPreview
             RefreshApprovalCaption();
             RefreshSettingsCaption();
             collapsedSummary.Visibility = selected && isCollapsed ? Visibility.Visible : Visibility.Collapsed;
-            Element<StackPanel>("EmptyConversation").Visibility = selected && !isCollapsed && messages.Children.Count == 0 && streaming == null ? Visibility.Visible : Visibility.Collapsed;
+            UpdateEmptyConversation();
             inputArea.Visibility = selected && !isCollapsed ? Visibility.Visible : Visibility.Collapsed;
             scroll.Visibility = selected && !isCollapsed ? Visibility.Visible : Visibility.Collapsed;
             if (isCollapsed || !selected) scrollToBottomButton.Visibility = Visibility.Collapsed;
@@ -1312,25 +1347,31 @@ namespace CollaborationChatPreview
 
         private void ResizePane(double height)
         {
-            bool useCompactLayout = height < 230;
+            bool useCompactLayout = height > 0 && height < 230;
             if (compact != useCompactLayout)
             {
                 compact = useCompactLayout;
                 headerRow.Height = new GridLength(compact ? 34 : 40);
-                inputArea.Margin = compact ? new Thickness(6, 3, 6, 6) : new Thickness(12, 4, 12, 11);
-                inputArea.Padding = new Thickness(compact ? 2 : 4);
                 messages.Margin = compact ? new Thickness(8, 6, 8, 2) : new Thickness(16, 12, 16, 8);
-                Composer.MinHeight = compact ? 28 : 36;
-                Composer.Padding = compact ? new Thickness(6, 5, 3, 5) : new Thickness(9, 8, 4, 8);
-                placeholder.Margin = compact ? new Thickness(8, 5, 4, 5) : new Thickness(11, 8, 4, 8);
-                sendButton.MinHeight = compact ? 26 : 30;
                 ScrollToEnd();
             }
+            bool roomy = centeredComposer && !compact;
+            inputArea.Margin = compact ? new Thickness(6, 3, 6, 6) : roomy ? new Thickness(24, 0, 24, 0) : new Thickness(12, 4, 12, 11);
+            inputArea.CornerRadius = new CornerRadius(roomy ? 16 : 10);
+            inputArea.Padding = new Thickness(compact ? 2 : roomy ? 6 : 4);
+            Composer.MinHeight = compact ? 28 : roomy ? 44 : 36;
+            Composer.FontSize = placeholder.FontSize = roomy ? 15 : 13;
+            Thickness editorPadding = compact ? new Thickness(6, 5, 3, 5) : roomy ? new Thickness(13, 11, 6, 10) : new Thickness(9, 8, 4, 8);
+            Composer.Padding = editorPadding;
+            placeholder.Margin = new Thickness(editorPadding.Left + 2, editorPadding.Top, editorPadding.Right, editorPadding.Bottom);
+            sendButton.MinWidth = roomy ? 64 : 54;
+            sendButton.MinHeight = compact ? 26 : roomy ? 36 : 30;
             bool narrow = Container.ActualWidth > 0 && Container.ActualWidth < 240;
             stopButton.Content = narrow ? (object)UiIcons.Icon("stop", 11, null, 2.0) : "停止";
             stopButton.MinWidth = narrow ? 28 : 46;
             stopButton.MinHeight = sendButton.MinHeight;
-            Composer.MaxHeight = Math.Max(Composer.MinHeight, Math.Min(compact ? 56 : 116, height * 0.34));
+            double heightLimit = compact ? 56 : 116;
+            Composer.MaxHeight = Math.Max(Composer.MinHeight, Math.Min(heightLimit, height > 0 ? height * 0.34 : heightLimit));
             if (!resizeDebounce.IsEnabled) resizeDebounce.Start();
             else { resizeDebounce.Stop(); resizeDebounce.Start(); }
         }
@@ -1338,7 +1379,7 @@ namespace CollaborationChatPreview
         private double AvailableMessageWidth()
         {
             double hostWidth = Container.ActualWidth > 0 ? Container.ActualWidth : (double.IsNaN(Container.Width) ? 500 : Container.Width);
-            double effectiveWidth = singlePaneMode ? Math.Min(hostWidth, 860) : hostWidth;
+            double effectiveWidth = singlePaneMode ? Math.Min(hostWidth, SinglePaneContentWidth) : hostWidth;
             return Math.Max(120, effectiveWidth - (compact ? 24 : 38));
         }
 

@@ -7,6 +7,8 @@
             <RowDefinition x:Name="TelemetryRow" Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition x:Name="ComposerSpacer" Height="0" />
         </Grid.RowDefinitions>
 
         <Border x:Name="PaneHeader" Background="Transparent" BorderThickness="0,0,0,1" BorderBrush="{DynamicResource LineBrush}" CornerRadius="11,11,0,0">
@@ -146,14 +148,8 @@
             </Border>
             <StackPanel x:Name="ChooseAgent" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="20" MaxWidth="580">
                 <StackPanel x:Name="WelcomeHeader" HorizontalAlignment="Center" Margin="0,0,0,18">
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
-                        <Border x:Name="WelcomeLogoBadge" Width="34" Height="34" CornerRadius="9" Margin="0,0,10,0"
-                                Background="{DynamicResource AccentSubtleBrush}" BorderBrush="{DynamicResource ActivePillBorderBrush}" BorderThickness="1">
-                            <ContentControl x:Name="WelcomeLogoHost" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                        </Border>
-                        <TextBlock Text="Baton" FontSize="26" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
-                    </StackPanel>
-                    <TextBlock Text="选择一个主控 Agent 开始多智能体协同编排 · 支持节点画布与 Git Worktree 隔离" FontSize="12.5" Foreground="{DynamicResource MutedBrush}" HorizontalAlignment="Center" TextWrapping="Wrap" TextAlignment="Center" Margin="0,8,0,0" />
+                    <TextBlock Text="Baton" FontSize="34" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" HorizontalAlignment="Center" />
+                    <TextBlock Text="选择一个主控 Agent 开始多智能体协同编排" FontSize="12.5" Foreground="{DynamicResource MutedBrush}" HorizontalAlignment="Center" TextWrapping="Wrap" TextAlignment="Center" Margin="0,8,0,0" />
                 </StackPanel>
                 <UniformGrid x:Name="AgentChoices" Columns="2" MinWidth="440" MaxWidth="560" />
                 <StackPanel x:Name="RecentProjectsHost" Visibility="Collapsed" HorizontalAlignment="Center" Margin="0,18,0,0" MaxWidth="540">
@@ -161,13 +157,12 @@
                     <WrapPanel x:Name="RecentProjectPills" Orientation="Horizontal" HorizontalAlignment="Center" />
                 </StackPanel>
             </StackPanel>
-            <StackPanel x:Name="EmptyConversation" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" Margin="16">
-                <TextBlock Text="发送消息开始协作" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" Opacity="0.78" HorizontalAlignment="Center" />
-                <TextBlock Text="输入 @ 可唤起副窗格补全直接派发 · 双击窗格标题快速重命名" Foreground="{DynamicResource MutedBrush}" FontSize="11.5" HorizontalAlignment="Center" Margin="0,5,0,0" />
-            </StackPanel>
         </Grid>
+        <TextBlock x:Name="EmptyConversation" Grid.Row="2" Text="发送消息开始协作" FontSize="14" FontWeight="SemiBold"
+                   Foreground="{DynamicResource TextBrush}" HorizontalAlignment="Center" VerticalAlignment="Center"
+                   TextAlignment="Center" TextWrapping="Wrap" IsHitTestVisible="False" Margin="16" />
 
-        <Border x:Name="InputArea" Grid.Row="3" CornerRadius="10" Margin="12,4,12,11" Background="{DynamicResource InputBrush}"
+        <Border x:Name="InputArea" Grid.Row="4" CornerRadius="10" Margin="12,4,12,11" Background="{DynamicResource InputBrush}"
                 BorderBrush="{DynamicResource LineBrush}" BorderThickness="1" Padding="4">
             <Grid>
                 <Grid.ColumnDefinitions>
@@ -179,7 +174,15 @@
                 <TextBox x:Name="Composer" AutomationProperties.Name="写消息" Style="{DynamicResource EditorTextBox}" MinHeight="36" MaxHeight="116" Padding="9,8,4,8"
                          FontSize="13" VerticalContentAlignment="Top"
                          BorderThickness="0" Background="Transparent" Foreground="{DynamicResource TextBrush}" CaretBrush="{DynamicResource TextBrush}"
-                         AcceptsReturn="True" TextWrapping="Wrap" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto" />
+                         AcceptsReturn="True" TextWrapping="Wrap" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                    <TextBox.Template>
+                        <ControlTemplate TargetType="TextBox">
+                            <ScrollViewer x:Name="PART_ContentHost" Focusable="False" Background="{TemplateBinding Background}"
+                                          HorizontalScrollBarVisibility="{TemplateBinding HorizontalScrollBarVisibility}"
+                                          VerticalScrollBarVisibility="{TemplateBinding VerticalScrollBarVisibility}" />
+                        </ControlTemplate>
+                    </TextBox.Template>
+                </TextBox>
                 <TextBlock x:Name="Placeholder" Text="写消息…" FontSize="13" Foreground="{DynamicResource MutedBrush}" Margin="11,8,4,8" VerticalAlignment="Top" IsHitTestVisible="False" TextTrimming="CharacterEllipsis" />
                 <TextBlock x:Name="CharCounter" Grid.Column="1" Visibility="Collapsed" FontFamily="Cascadia Code, Consolas" FontSize="10.5"
                            Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Bottom" Margin="4,0,4,8" />

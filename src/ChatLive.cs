@@ -18,7 +18,7 @@ namespace CollaborationChatPreview
         private readonly Dictionary<string, ConnectionResult> connectionResults = new Dictionary<string, ConnectionResult>(StringComparer.Ordinal);
         private readonly Dictionary<string, string> paneLivePhases = new Dictionary<string, string>(StringComparer.Ordinal);
         private readonly Dictionary<string, IDictionary<string, object>> asyncJobByPane = new Dictionary<string, IDictionary<string, object>>(StringComparer.Ordinal);
-        private readonly Dictionary<string, Action<bool, string, string>> sshTestCallbacks = new Dictionary<string, Action<bool, string, string>>(StringComparer.Ordinal);
+        private readonly Dictionary<string, Action<IDictionary<string, object>>> sshCallbacks = new Dictionary<string, Action<IDictionary<string, object>>>(StringComparer.Ordinal);
         private readonly Dictionary<string, Action<bool, IDictionary<string, object>>> worktreeCallbacks = new Dictionary<string, Action<bool, IDictionary<string, object>>>(StringComparer.Ordinal);
         private readonly Dictionary<string, Action<bool, string, bool>> handoffCallbacks = new Dictionary<string, Action<bool, string, bool>>(StringComparer.Ordinal);
         private readonly HashSet<string> handoffPendingPanes = new HashSet<string>(StringComparer.Ordinal);
@@ -131,9 +131,8 @@ namespace CollaborationChatPreview
         {
             if (policyButton == null) return;
             OrchestratorPolicy policy = EffectivePolicy();
-            string label = compactTopBar
-                ? (policy.AutoSpawnEnabled ? "策略 · 自动" : "策略 · 手动")
-                : (policy.AutoSpawnEnabled ? "兵种策略 · 自动" : "兵种策略 · 手动");
+            string label = "模型策略";
+            if (!compactTopBar) label += policy.AutoSpawnEnabled ? " · 自动" : " · 手动";
             policyButton.Content = UiIcons.Label("sliders", label, 13,
                 policy.AutoSpawnEnabled ? "TransferBrush" : null);
             var lines = new List<string>
@@ -150,7 +149,7 @@ namespace CollaborationChatPreview
                 lines.Add(string.Format("P{0} {1}（{2} · {3}）", role.Priority, PaneView.AgentName(role.Agent), model, gate));
             }
             lines.Add("");
-            lines.Add("点击编辑各兵种的个性化说明、模型与推理强度偏好");
+            lines.Add("点击编辑模型定位、默认模型与推理强度偏好");
             policyButton.ToolTip = string.Join("\n", lines);
         }
 
@@ -164,7 +163,7 @@ namespace CollaborationChatPreview
                 PaneView mainView = FindPaneById(MainPane.Id);
                 if (mainView != null && MainPane.Agent == AgentKind.None) PopulateWelcomeChoices(mainView);
                 SyncVisibleAgents();
-                SetStatus("已保存兵种偏好策略并同步给主 Agent（下次工具调用或发言立即生效）");
+                SetStatus("已保存模型策略并同步给主 Agent（下次工具调用或发言立即生效）");
             });
             dialog.Show();
         }
@@ -215,46 +214,23 @@ namespace CollaborationChatPreview
             bool busy = liveTurns.Count != 0 || pendingAgentSettings.Count != 0 || connectionRun != null;
             bool canApplyAll = !busy && workspace.Panes.All(pane => string.IsNullOrEmpty(pane.SessionId));
             SshConfig current = EffectiveSsh();
-            var dialogTests = new List<string>();
+            var dialogRequests = new HashSet<string>(StringComparer.Ordinal);
             var dialog = new SshConfigDialog(
                 this,
                 current,
                 canApplyAll,
-                (draft, callback) =>
+                (draft, callback) => RequestSsh("testSsh", draft, dialogRequests, packet =>
+                    callback(ReadFlag(packet, "ok"), Read(packet, "text"), Read(packet, "detectedDirectory"))),
+                (draft, callback) => RequestSsh("listSshDirectories", draft, dialogRequests, packet =>
                 {
-                    string runId = Guid.NewGuid().ToString("N");
-                    dialogTests.Add(runId);
-                    sshTestCallbacks[runId] = (ok, msg, dir) =>
+                    object value;
+                    string directory = Read(packet, "directory");
+                    if (ReadFlag(packet, "ok") && !string.IsNullOrEmpty(directory) && packet.TryGetValue("folders", out value) && value is System.Collections.IEnumerable)
                     {
-                        CancelRequestTimeout("ssh:" + runId);
-                        callback(ok, msg, dir);
-                    };
-                    StartRequestTimeout("ssh:" + runId, 20000, () =>
-                    {
-                        Action<bool, string, string> pending;
-                        if (sshTestCallbacks.TryGetValue(runId, out pending))
-                        {
-                            sshTestCallbacks.Remove(runId);
-                            pending(false, "SSH 测试连接超时（20s）。", null);
-                        }
-                    });
-                    try
-                    {
-                        bridge.Send(new
-                        {
-                            type = "testSsh",
-                            id = runId,
-                            ssh = new { host = draft.Host, port = draft.Port, directory = draft.Directory }
-                        });
+                        callback(directory, ((System.Collections.IEnumerable)value).OfType<string>().ToArray(), null);
                     }
-                    catch (Exception error)
-                    {
-                        CancelRequestTimeout("ssh:" + runId);
-                        sshTestCallbacks.Remove(runId);
-                        if (!IsBridgeError(error)) throw;
-                        callback(false, error.Message, null);
-                    }
-                },
+                    else callback(null, null, Read(packet, "text") ?? "无法读取远端目录。");
+                }),
                 (saved, applyAll) =>
                 {
                     SshConfig stored = saved.IsConfigured ? saved.Clone() : null;
@@ -284,13 +260,47 @@ namespace CollaborationChatPreview
                 preselectHost,
                 () =>
                 {
-                    foreach (string runId in dialogTests)
+                    foreach (string runId in dialogRequests)
                     {
                         CancelRequestTimeout("ssh:" + runId);
-                        sshTestCallbacks.Remove(runId);
+                        sshCallbacks.Remove(runId);
                     }
                 });
             dialog.Show();
+        }
+
+        private void RequestSsh(string type, SshConfig draft, HashSet<string> dialogRequests, Action<IDictionary<string, object>> callback)
+        {
+            string runId = Guid.NewGuid().ToString("N");
+            string timerKey = "ssh:" + runId;
+            dialogRequests.Add(runId);
+            sshCallbacks[runId] = packet =>
+            {
+                CancelRequestTimeout(timerKey);
+                dialogRequests.Remove(runId);
+                callback(packet);
+            };
+            StartRequestTimeout(timerKey, 20000, () => CompleteSshRequest(runId,
+                new Dictionary<string, object> { { "text", "SSH 请求超时（20s）。" } }));
+            try
+            {
+                bridge.Send(new { type, id = runId, ssh = new { host = draft.Host, port = draft.Port, directory = draft.Directory } });
+            }
+            catch (Exception error)
+            {
+                if (!IsBridgeError(error)) throw;
+                CompleteSshRequest(runId, new Dictionary<string, object> { { "text", error.Message } });
+            }
+        }
+
+        private void CompleteSshRequest(string runId, IDictionary<string, object> packet)
+        {
+            Action<IDictionary<string, object>> callback;
+            if (runId != null && sshCallbacks.TryGetValue(runId, out callback))
+            {
+                sshCallbacks.Remove(runId);
+                callback(packet);
+            }
         }
 
         private string EffectiveDirectoryForPane(ChatPane pane)
@@ -934,9 +944,10 @@ namespace CollaborationChatPreview
             var menu = CreateMenu(pane.ApprovalButton);
             menu.Width = 316;
             menu.Tag = SurfaceMenus.Heading(pane.Name + " 审批权限", "零隐性模型调用 · 透明本地安全规则");
-            AddMenuItem(menu, "由我审批（安全规则 + 由我亲自确认）", () => SetPaneApproval(pane, "manual"), current == "manual");
-            AddMenuItem(menu, supportsNativeAuto ? "自动审批（Harness 原生自带）" : "自动审批（此工具无原生档位，按默认）", () => SetPaneApproval(pane, "auto"), current == "auto");
-            AddMenuItem(menu, "无需审批（全自动放行）", () => SetPaneApproval(pane, "bypass"), current == "bypass");
+            AddMenuItem(menu, "由我审批", () => SetPaneApproval(pane, "manual"), current == "manual");
+            var autoApproval = AddMenuItem(menu, "自动审批", () => SetPaneApproval(pane, "auto"), current == "auto");
+            if (!supportsNativeAuto) autoApproval.ToolTip = "此工具使用默认审批规则。";
+            AddMenuItem(menu, "无需审批", () => SetPaneApproval(pane, "bypass"), current == "bypass");
             menu.IsOpen = true;
         }
 
@@ -978,7 +989,7 @@ namespace CollaborationChatPreview
             handoffCallbacks.Clear();
             worktreeCallbacks.Clear();
             pendingAgentSettings.Clear();
-            sshTestCallbacks.Clear();
+            sshCallbacks.Clear();
             approvalRequests.Clear();
             spawnRequests.Clear();
             if (workspace.Exchanges == null) workspace.Exchanges = new List<CollaborationExchange>();
@@ -1742,15 +1753,9 @@ namespace CollaborationChatPreview
             }
             if (type == "ipcFrameError" || type == "protocolError") { ReceiveProtocolError(packet); return; }
             if (type == "installationResult") { ReceiveInstallations(packet); return; }
-            if (type == "sshTestResult")
+            if (type == "sshTestResult" || type == "sshDirectoriesResult")
             {
-                string runId = Read(packet, "run");
-                Action<bool, string, string> callback;
-                if (runId != null && sshTestCallbacks.TryGetValue(runId, out callback))
-                {
-                    sshTestCallbacks.Remove(runId);
-                    callback(ReadFlag(packet, "ok"), Read(packet, "text"), Read(packet, "detectedDirectory"));
-                }
+                CompleteSshRequest(Read(packet, "run"), packet);
                 return;
             }
             if (type == "worktreeResult")
@@ -2049,18 +2054,21 @@ namespace CollaborationChatPreview
                     installFail["type"] = "installationResult";
                     BridgeEvent(installFail);
                     return;
+                case "testSsh":
+                case "sshTestResult":
+                case "listSshDirectories":
+                case "sshDirectoriesResult":
+                    CompleteSshRequest(run, packet);
+                    return;
                 case "worktree":
                 case "worktreeResult":
                 case "generateHandoff":
                 case "handoffResult":
-                case "testSsh":
-                case "sshTestResult":
                 case "agentSettings":
                     var failure = new Dictionary<string, object>(packet);
                     failure["ok"] = false;
                     failure["type"] = requestType == "worktree" ? "worktreeResult" :
-                        requestType == "generateHandoff" ? "handoffResult" :
-                        requestType == "testSsh" ? "sshTestResult" : requestType;
+                        requestType == "generateHandoff" ? "handoffResult" : requestType;
                     if (requestType == "agentSettings" && string.IsNullOrEmpty(paneId) && !string.IsNullOrEmpty(run))
                     {
                         foreach (var kv in pendingAgentSettings.ToArray())
@@ -2193,7 +2201,7 @@ namespace CollaborationChatPreview
             AgentKind agent;
             if (!Enum.TryParse(Read(packet, "agent") ?? "", true, out agent) || agent == AgentKind.None || !Agents.Contains(agent))
             {
-                reply(false, null, null, "不支持的 Agent 兵种。", null);
+                reply(false, null, null, "不支持的模型配置。", null);
                 return;
             }
 
@@ -2227,7 +2235,7 @@ namespace CollaborationChatPreview
             string displayName = string.IsNullOrWhiteSpace(roleTitle) ? NextDisplayName(agent) : UniquePaneName(roleTitle);
             if (requireConfirm)
             {
-                string detail = "兵种：" + PaneView.AgentName(agent) +
+                string detail = "模型配置：" + PaneView.AgentName(agent) +
                     "\n运行环境：" + (useSsh ? "SSH / WSL (" + ssh.Host + ")" : "本机 Windows") +
                     (string.IsNullOrEmpty(modelHint) ? "" : "\n推荐模型：" + modelHint) +
                     (string.IsNullOrEmpty(effortHint) ? "" : "\n推理强度：" + effortHint) +
@@ -2420,8 +2428,8 @@ namespace CollaborationChatPreview
             workspaceEpoch++;
             CancelAllRequestTimeouts();
             string suffix = string.IsNullOrWhiteSpace(detail) ? "" : " (" + detail + ")";
-            foreach (var pending in sshTestCallbacks.Values.ToArray()) pending(false, "本机桥接进程已中断" + suffix, null);
-            sshTestCallbacks.Clear();
+            foreach (string runId in sshCallbacks.Keys.ToArray())
+                CompleteSshRequest(runId, new Dictionary<string, object> { { "text", "本机桥接进程已中断" + suffix } });
             foreach (var pending in worktreeCallbacks.Values.ToArray()) pending(false, new Dictionary<string, object> { { "text", "本机桥接进程已中断" + suffix } });
             worktreeCallbacks.Clear();
             foreach (var pending in handoffCallbacks.Values.ToArray()) pending(false, null, true);

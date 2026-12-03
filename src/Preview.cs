@@ -430,6 +430,7 @@ namespace CollaborationChatPreview
             var paneViews = visiblePanes.Where(p => views.ContainsKey(p)).Select(p => views[p]).ToList();
             PaneView mainView = views.ContainsKey(MainPane) ? views[MainPane] : null;
             PaneView focusedView = focusedPane != null && views.ContainsKey(focusedPane) ? views[focusedPane] : null;
+            if (mainView != null) mainView.SetOnlyPane(paneViews.Count == 1);
             if (IsCanvasMode() && MainPane.Agent != AgentKind.None)
             {
                 EnsureNodeCanvas();
@@ -910,7 +911,7 @@ namespace CollaborationChatPreview
             UpdatePanes();
             SelectPane(pane);
             ScheduleAutoConnect(new[] { pane.Id });
-            SetStatus("已添加并发窗格：" + pane.DisplayName + "（正在自动连接并载入默认兵种偏好）");
+            SetStatus("已添加并发窗格：" + pane.DisplayName + "（正在自动连接并载入默认模型偏好）");
         }
 
         private void RestoreClosedPane(ChatPane pane)
@@ -1507,11 +1508,12 @@ namespace CollaborationChatPreview
             return menu;
         }
 
-        private static void AddMenuItem(ContextMenu menu, string text, Action action, bool selected = false)
+        private static MenuItem AddMenuItem(ContextMenu menu, string text, Action action, bool selected = false)
         {
             var item = new MenuItem { Header = text, IsCheckable = selected, IsChecked = selected, Foreground = menu.Foreground };
             item.Click += (sender, args) => action();
             menu.Items.Add(item);
+            return item;
         }
 
         private void SetTheme(ThemeChoice theme)

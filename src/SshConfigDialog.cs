@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
 
@@ -19,6 +20,7 @@ namespace CollaborationChatPreview
         private readonly TextBox hostBox;
         private readonly TextBox portBox;
         private readonly TextBox dirBox;
+        private readonly Button browseButton;
         private readonly CheckBox defaultCheck;
         private readonly Border statusBanner;
         private readonly ContentControl statusIconHost;
@@ -27,6 +29,7 @@ namespace CollaborationChatPreview
         private readonly Button saveButton;
         private readonly Button applyAllButton;
         private readonly Action<SshConfig, Action<bool, string, string>> onTest;
+        private readonly Action<SshConfig, Action<string, string[], string>> onListDirectories;
         private readonly Action<SshConfig, bool> onSave;
         private List<DiscoveredSshHost> discoveredHosts = new List<DiscoveredSshHost>();
         private DiscoveredSshHost selectedDiscovered;
@@ -34,18 +37,19 @@ namespace CollaborationChatPreview
         private bool testing;
 
         public SshConfigDialog(Window owner, SshConfig current, bool canApplyAll,
-            Action<SshConfig, Action<bool, string, string>> onTest, Action<SshConfig, bool> onSave,
+            Action<SshConfig, Action<bool, string, string>> onTest,
+            Action<SshConfig, Action<string, string[], string>> onListDirectories, Action<SshConfig, bool> onSave,
             string preselectHost = null, Action onClosed = null)
         {
             this.onTest = onTest;
+            this.onListDirectories = onListDirectories;
             this.onSave = onSave;
             window = SurfaceDialog.NewWindow(owner, "SSH / WSL 远程环境配置", 540);
             if (onClosed != null) window.Closed += (sender, args) => onClosed();
             Border frame = SurfaceDialog.Frame();
             var content = new DockPanel { LastChildFill = true };
 
-            var header = SurfaceDialog.Header(window, "SSH / WSL 远程环境",
-                "自动识别本机 ~/.ssh/config 中的 SSH 主机配置，同时也完整保留手动自定义 Host 与端口。建议提前在 ~/.ssh/config 配置好密钥免密登录。");
+            var header = SurfaceDialog.Header(window, "SSH / WSL 远程环境");
             DockPanel.SetDock(header, Dock.Top);
             content.Children.Add(header);
 
@@ -151,9 +155,19 @@ namespace CollaborationChatPreview
             hostPortGrid.Children.Add(portCol);
             fields.Children.Add(hostPortGrid);
 
-            fields.Children.Add(Label("远端 / WSL 项目绝对路径（以 / 开头；留空点“测试连接”可自动探测 $HOME）", 9));
+            fields.Children.Add(Label("远端 / WSL 项目路径", 9));
+            var directoryRow = new DockPanel();
+            browseButton = Button("浏览…");
+            browseButton.Content = UiIcons.Label("folder", "浏览…", 13);
+            browseButton.Margin = new Thickness(6, 0, 0, 0);
+            AutomationProperties.SetName(browseButton, "浏览远端文件夹");
+            browseButton.Click += (sender, args) => BrowseDirectories();
+            DockPanel.SetDock(browseButton, Dock.Right);
+            directoryRow.Children.Add(browseButton);
             dirBox = InputBox("远端项目目录", current == null ? "" : current.Directory);
-            fields.Children.Add(dirBox);
+            dirBox.ToolTip = "输入以 / 开头的绝对路径，或点击“浏览…”选择远端文件夹。";
+            directoryRow.Children.Add(dirBox);
+            fields.Children.Add(directoryRow);
 
             defaultCheck = new CheckBox
             {
@@ -223,7 +237,7 @@ namespace CollaborationChatPreview
             if (initialLoad && string.IsNullOrEmpty(currentHost) && discoveredHosts.Count > 0)
             {
                 ApplyDiscoveredHost(discoveredHosts[0], false);
-                SetStatus("已自动识别到 " + discoveredHosts.Count + " 个 ~/.ssh/config 主机，已默认预选「" + discoveredHosts[0].Alias + "」（可切换或手动输入自定义配置）。", "TransferBrush");
+                SetStatus("已自动识别到 " + discoveredHosts.Count + " 个 ~/.ssh/config 主机，已预选「" + discoveredHosts[0].Alias + "」。", "TransferBrush");
                 return;
             }
 
@@ -274,7 +288,7 @@ namespace CollaborationChatPreview
                 presetSelectButton.ToolTip = "来源：" + selectedDiscovered.ShortSource() + "\n目标：" + selectedDiscovered.EndpointSummary();
                 string portHint = string.IsNullOrWhiteSpace(selectedDiscovered.Port)
                     ? "端口留空将使用默认端口（22），如需临时覆盖可在下方填写"
-                    : "config 已指定端口 " + selectedDiscovered.Port + "（下方端口留空即自动沿用，填写则覆盖）";
+                    : "config 已指定端口 " + selectedDiscovered.Port;
                 presetDetailText.Text = "来源 " + selectedDiscovered.ShortSource() + " · " + selectedDiscovered.EndpointSummary() + " · " + portHint;
                 presetDetailText.SetResourceReference(TextBlock.ForegroundProperty, "TransferBrush");
             }
@@ -394,7 +408,7 @@ namespace CollaborationChatPreview
             };
         }
 
-        private bool ValidateDraft(SshConfig draft, bool allowEmpty, bool allowEmptyDirectoryForTest = false)
+        private bool ValidateDraft(SshConfig draft, bool allowEmpty, bool allowEmptyDirectory = false)
         {
             if (allowEmpty && string.IsNullOrEmpty(draft.Host) && string.IsNullOrEmpty(draft.Directory) && string.IsNullOrEmpty(draft.Port))
                 return true;
@@ -419,8 +433,8 @@ namespace CollaborationChatPreview
             }
             if (string.IsNullOrEmpty(draft.Directory))
             {
-                if (allowEmptyDirectoryForTest) return true;
-                SetStatus("远端项目目录必须是以 / 开头的 Linux 绝对路径（也可先留空并点击“测试连接”自动探测远端 $HOME）。", "AttentionBrush");
+                if (allowEmptyDirectory) return true;
+                SetStatus("请填写以 / 开头的 Linux 绝对路径，或点击“浏览…”选择远端文件夹。", "AttentionBrush");
                 return false;
             }
             if (draft.Directory.Any(char.IsControl) || !draft.Directory.StartsWith("/", StringComparison.Ordinal))
@@ -448,17 +462,26 @@ namespace CollaborationChatPreview
             SshConfig draft = Draft();
             if (!ValidateDraft(draft, false, true)) return;
             testing = true;
-            testButton.IsEnabled = false;
+            testButton.IsEnabled = browseButton.IsEnabled = false;
             SetStatus("正在通过 ssh.exe 测试连接并检查远端目录和 Harness…", "TransferBrush");
             onTest(draft, (ok, message, detectedDirectory) =>
             {
                 if (!window.IsLoaded) return;
                 testing = false;
-                testButton.IsEnabled = true;
+                testButton.IsEnabled = browseButton.IsEnabled = true;
                 if (ok && string.IsNullOrWhiteSpace(dirBox.Text) && !string.IsNullOrWhiteSpace(detectedDirectory) && detectedDirectory.StartsWith("/", StringComparison.Ordinal))
                     dirBox.Text = detectedDirectory.Trim();
                 SetStatus(message ?? (ok ? "连接成功。" : "连接失败。"), ok ? "CompleteBrush" : "AttentionBrush");
             });
+        }
+
+        private void BrowseDirectories()
+        {
+            SshConfig draft = Draft();
+            if (!ValidateDraft(draft, false, true)) return;
+            var picker = new SshFolderPicker(window, draft, onListDirectories);
+            string selected = picker.Show();
+            if (selected != null) dirBox.Text = selected;
         }
 
         private void Commit(bool applyAll)
@@ -467,6 +490,142 @@ namespace CollaborationChatPreview
             if (!ValidateDraft(draft, !applyAll)) return;
             onSave(draft, applyAll);
             window.DialogResult = true;
+        }
+
+        private sealed class SshFolderPicker
+        {
+            private readonly Window window;
+            private readonly SshConfig draft;
+            private readonly Action<SshConfig, Action<string, string[], string>> listDirectories;
+            private readonly TextBox path;
+            private readonly ListBox folders;
+            private readonly TextBlock status;
+            private readonly Button home;
+            private readonly Button up;
+            private readonly Button select;
+            private string currentDirectory;
+            private bool closed;
+
+            public SshFolderPicker(Window owner, SshConfig draft, Action<SshConfig, Action<string, string[], string>> listDirectories)
+            {
+                this.draft = draft;
+                this.listDirectories = listDirectories;
+                window = SurfaceDialog.NewWindow(owner, "选择远端文件夹", 520);
+                var layout = new StackPanel();
+                layout.Children.Add(SurfaceDialog.Header(window, "选择远端文件夹", draft.Host));
+
+                var navigation = new DockPanel { Margin = new Thickness(0, 0, 0, 7) };
+                home = CreateButton("主目录");
+                home.Margin = new Thickness(4, 0, 0, 0);
+                home.Click += (sender, args) => Navigate("");
+                DockPanel.SetDock(home, Dock.Right);
+                navigation.Children.Add(home);
+                up = CreateButton("上一级");
+                up.Margin = new Thickness(4, 0, 0, 0);
+                up.Click += (sender, args) =>
+                {
+                    string directory = currentDirectory.TrimEnd('/');
+                    Navigate(directory.Substring(0, directory.LastIndexOf('/') + 1));
+                };
+                DockPanel.SetDock(up, Dock.Right);
+                navigation.Children.Add(up);
+                path = InputBox("当前远端路径", "");
+                path.IsReadOnly = true;
+                navigation.Children.Add(path);
+                layout.Children.Add(navigation);
+
+                folders = new ListBox { Height = 228, BorderThickness = new Thickness(1), FontSize = 13 };
+                folders.SetResourceReference(Control.BackgroundProperty, "InputBrush");
+                folders.SetResourceReference(Control.ForegroundProperty, "TextBrush");
+                folders.SetResourceReference(Control.BorderBrushProperty, "MenuLineBrush");
+                AutomationProperties.SetName(folders, "远端子文件夹");
+                var rowStyle = new Style(typeof(ListBoxItem));
+                rowStyle.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(8, 4, 8, 4)));
+                folders.ItemContainerStyle = rowStyle;
+                folders.PreviewMouseLeftButtonUp += (sender, args) =>
+                {
+                    var row = ItemsControl.ContainerFromElement(folders, args.OriginalSource as DependencyObject) as ListBoxItem;
+                    if (row == null) return;
+                    args.Handled = true;
+                    OpenFolder((string)row.Content);
+                };
+                folders.PreviewKeyDown += (sender, args) =>
+                {
+                    if (args.Key != Key.Enter || folders.SelectedItem == null) return;
+                    args.Handled = true;
+                    OpenFolder((string)folders.SelectedItem);
+                };
+                layout.Children.Add(folders);
+
+                status = SurfaceMenus.Text("", "MutedBrush", 11.5);
+                status.Margin = new Thickness(0, 5, 0, 0);
+                status.TextWrapping = TextWrapping.Wrap;
+                status.MinHeight = 17;
+                status.MaxHeight = 48;
+                layout.Children.Add(status);
+
+                var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 8, 0, 0) };
+                Button cancel = CreateButton("取消");
+                cancel.IsCancel = true;
+                actions.Children.Add(cancel);
+                select = CreateButton("选择当前文件夹", true);
+                select.Margin = new Thickness(6, 0, 0, 0);
+                select.Click += (sender, args) => window.DialogResult = true;
+                actions.Children.Add(select);
+                layout.Children.Add(actions);
+
+                Border frame = SurfaceDialog.Frame();
+                frame.Child = layout;
+                window.Content = frame;
+                window.Closed += (sender, args) => closed = true;
+                window.Loaded += (sender, args) => Navigate(draft.Directory);
+            }
+
+            public string Show() { return window.ShowDialog() == true ? currentDirectory : null; }
+
+            private Button CreateButton(string label, bool primary = false)
+            {
+                return new Button { Content = label, Style = (Style)window.FindResource(primary ? "AccentButton" : "QuietButton"), Padding = new Thickness(8, 5, 8, 5) };
+            }
+
+            private void OpenFolder(string name)
+            {
+                Navigate(currentDirectory.TrimEnd('/') + "/" + name + "/");
+            }
+
+            private void Navigate(string target)
+            {
+                bool restoreListFocus = folders.IsKeyboardFocusWithin;
+                draft.Directory = target;
+                home.IsEnabled = up.IsEnabled = select.IsEnabled = folders.IsEnabled = false;
+                path.Text = string.IsNullOrEmpty(target) ? "主目录" : target;
+                SetStatus("正在读取目录…", "MutedBrush");
+                listDirectories(draft, (directory, children, error) =>
+                {
+                    if (closed) return;
+                    if (error == null)
+                    {
+                        // Keep trailing whitespace in the folder name through the SSH configuration's path trimming.
+                        currentDirectory = char.IsWhiteSpace(directory[directory.Length - 1]) ? directory + "/" : directory;
+                        folders.ItemsSource = children;
+                        SetStatus(children.Length == 0 ? "此目录没有可浏览的子文件夹。" : "", "MutedBrush");
+                    }
+                    else SetStatus(error, "AttentionBrush");
+
+                    if (currentDirectory != null) path.Text = currentDirectory;
+                    home.IsEnabled = true;
+                    up.IsEnabled = currentDirectory != null && currentDirectory.TrimEnd('/').Length > 0;
+                    select.IsEnabled = folders.IsEnabled = currentDirectory != null;
+                    if (restoreListFocus && window.IsActive) folders.Focus();
+                });
+            }
+
+            private void SetStatus(string text, string brush)
+            {
+                status.Text = text;
+                status.ToolTip = string.IsNullOrEmpty(text) ? null : text;
+                status.SetResourceReference(TextBlock.ForegroundProperty, brush);
+            }
         }
     }
 }
