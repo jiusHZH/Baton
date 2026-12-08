@@ -58,6 +58,8 @@ namespace CollaborationChatPreview
         private readonly Border topAccentBar;
         private readonly ScrollViewer scroll;
         private readonly StackPanel messages;
+        private readonly StackPanel conversationContent;
+        private readonly StackPanel agentQuestions;
         private readonly Button scrollToBottomButton;
         private readonly Border collapsedSummary;
         private readonly Ellipse collapsedStatusDot;
@@ -88,6 +90,7 @@ namespace CollaborationChatPreview
         private string currentSettingsCaption;
         private bool settingsAvailable = true;
         private readonly Func<bool> onRead;
+        private readonly string imageDirectory;
         private readonly RowDefinition headerRow;
         private readonly RowDefinition composerSpacer;
         private readonly TextBlock emptyConversation;
@@ -135,10 +138,11 @@ namespace CollaborationChatPreview
         public TimeSpan RunElapsed { get { return runWatch.Elapsed; } }
         public string CurrentRunStatus { get { return currentRunStatus; } }
 
-        public PaneView(ChatPane pane, Action<PaneView, string> onMessage, Action<PaneView> onStop, Func<bool> onRead)
+        public PaneView(ChatPane pane, Action<PaneView, string> onMessage, Action<PaneView> onStop, Func<bool> onRead, string imageDirectory = null)
         {
             Data = pane;
             this.onRead = onRead;
+            this.imageDirectory = imageDirectory;
             using (Stream layout = typeof(PaneView).Assembly.GetManifestResourceStream("Pane.xaml"))
                 Container = (Border)XamlReader.Load(layout);
             Header = Element<Border>("PaneHeader");
@@ -177,6 +181,8 @@ namespace CollaborationChatPreview
             stopButton = Element<Button>("StopButton");
             scroll = Element<ScrollViewer>("MessageScroll");
             messages = Element<StackPanel>("Messages");
+            conversationContent = Element<StackPanel>("ConversationContent");
+            agentQuestions = Element<StackPanel>("AgentQuestions");
             scrollToBottomButton = Element<Button>("ScrollToBottomButton");
             collapsedSummary = Element<Border>("CollapsedSummary");
             collapsedStatusDot = Element<Ellipse>("CollapsedStatusDot");
@@ -360,7 +366,7 @@ namespace CollaborationChatPreview
             Container.SizeChanged += (sender, args) => ResizePane(args.NewSize.Height);
 
             foreach (ChatMessage message in Data.Messages)
-                messages.Children.Add(new MessageBubble(message, Data.IsMain, onRead, HandleDispatchClicked));
+                messages.Children.Add(new MessageBubble(message, Data.IsMain, onRead, HandleDispatchClicked, imageDirectory));
             Refresh();
             ScrollToEnd();
         }
@@ -665,8 +671,8 @@ namespace CollaborationChatPreview
         {
             if (singlePaneMode == single) return;
             singlePaneMode = single;
-            messages.MaxWidth = single ? SinglePaneContentWidth : double.PositiveInfinity;
-            messages.HorizontalAlignment = single ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
+            conversationContent.MaxWidth = single ? SinglePaneContentWidth : double.PositiveInfinity;
+            conversationContent.HorizontalAlignment = single ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
             UpdateComposerWidth();
             ResizeMessages();
         }
@@ -685,7 +691,8 @@ namespace CollaborationChatPreview
 
         private void UpdateEmptyConversation()
         {
-            bool empty = Data.Agent != AgentKind.None && !isCollapsed && messages.Children.Count == 0 && streaming == null;
+            bool empty = Data.Agent != AgentKind.None && !isCollapsed && messages.Children.Count == 0
+                && agentQuestions.Children.Count == 0 && streaming == null;
             emptyConversation.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
             bool centered = onlyPane && Data.IsMain && empty;
             if (centeredComposer == centered) return;
@@ -827,10 +834,11 @@ namespace CollaborationChatPreview
         public void UpdateCollapsedSummary()
         {
             if (!isCollapsed) return;
-            string statusLine = string.IsNullOrWhiteSpace(currentRunStatus) ? "就绪" : currentRunStatus;
+            bool hasQuestions = agentQuestions.Children.Count != 0;
+            string statusLine = hasQuestions ? "等待你回答" : string.IsNullOrWhiteSpace(currentRunStatus) ? "就绪" : currentRunStatus;
             if (!string.IsNullOrWhiteSpace(runTimerText.Text)) statusLine += " · " + runTimerText.Text;
             collapsedStatusLine.Text = statusLine;
-            collapsedStatusDot.SetResourceReference(Shape.FillProperty, busy ? "TransferBrush" : currentRunBrush);
+            collapsedStatusDot.SetResourceReference(Shape.FillProperty, hasQuestions ? "AttentionBrush" : busy ? "TransferBrush" : currentRunBrush);
 
             if (Data.HasWorktree)
             {
@@ -960,7 +968,7 @@ namespace CollaborationChatPreview
             if (message.FromUser) autoFollow = true;
             bool follow = message.FromUser || autoFollow || AtEnd();
             Data.Messages.Add(message);
-            var bubble = new MessageBubble(message, Data.IsMain, onRead, HandleDispatchClicked);
+            var bubble = new MessageBubble(message, Data.IsMain, onRead, HandleDispatchClicked, imageDirectory);
             messages.Children.Add(bubble);
             Refresh();
             if (!isCollapsed) bubble.Configure(AvailableMessageWidth(), compact);
@@ -985,6 +993,43 @@ namespace CollaborationChatPreview
             WorktreeButton.IsEnabled = !busy;
             RefreshSettingsCaption();
             SyncHeaderStatusVisual();
+        }
+
+        public void ShowAgentQuestion(AgentQuestionCard card)
+        {
+            if (FindAgentQuestion(card.RunId, card.RequestId) != null) return;
+            bool follow = autoFollow || AtEnd();
+            card.Width = Math.Min(AgentQuestionCard.PreferredWidth, AvailableMessageWidth());
+            agentQuestions.Children.Add(card);
+            UpdateAgentQuestionStatus();
+            if (follow) ScrollToEnd();
+            else
+            {
+                hasUnreadWhileScrolledUp = true;
+                UpdateScrollToBottomButton();
+            }
+        }
+
+        public AgentQuestionCard FindAgentQuestion(string run, string requestId)
+        {
+            return agentQuestions.Children.OfType<AgentQuestionCard>()
+                .FirstOrDefault(card => card.RunId == run && card.RequestId == requestId);
+        }
+
+        public void ClearAgentQuestions(string run = null, string requestId = null)
+        {
+            var expired = agentQuestions.Children.OfType<AgentQuestionCard>().Where(card =>
+                (run == null || card.RunId == run) && (requestId == null || card.RequestId == requestId)).ToList();
+            if (expired.Count == 0) return;
+            foreach (AgentQuestionCard card in expired) agentQuestions.Children.Remove(card);
+            UpdateAgentQuestionStatus();
+        }
+
+        private void UpdateAgentQuestionStatus()
+        {
+            UpdateEmptyConversation();
+            SyncHeaderStatusVisual();
+            if (isCollapsed) UpdateCollapsedSummary();
         }
 
         public void SetSettingsCaption(string value)
@@ -1071,7 +1116,14 @@ namespace CollaborationChatPreview
             string tip;
             bool showTimer = !string.IsNullOrWhiteSpace(runTimerText.Text);
 
-            if (busy || runWatch.IsRunning)
+            if (agentQuestions.Children.Count != 0)
+            {
+                display = "等待你回答";
+                brush = "AttentionBrush";
+                tip = "在当前窗格提交答案或跳过。";
+                SetTopAccentBar(true, brush, false);
+            }
+            else if (busy || runWatch.IsRunning)
             {
                 display = !string.IsNullOrWhiteSpace(currentRunStatus) && currentRunStatus != "就绪"
                     ? currentRunStatus
@@ -1352,7 +1404,7 @@ namespace CollaborationChatPreview
             {
                 compact = useCompactLayout;
                 headerRow.Height = new GridLength(compact ? 34 : 40);
-                messages.Margin = compact ? new Thickness(8, 6, 8, 2) : new Thickness(16, 12, 16, 8);
+                conversationContent.Margin = compact ? new Thickness(8, 6, 8, 2) : new Thickness(16, 12, 16, 8);
                 ScrollToEnd();
             }
             bool roomy = centeredComposer && !compact;
@@ -1388,6 +1440,8 @@ namespace CollaborationChatPreview
             if (isCollapsed) return;
             double available = AvailableMessageWidth();
             foreach (MessageBubble group in messages.Children) group.Configure(available, compact);
+            foreach (AgentQuestionCard card in agentQuestions.Children)
+                card.Width = Math.Min(AgentQuestionCard.PreferredWidth, available);
         }
     }
 }

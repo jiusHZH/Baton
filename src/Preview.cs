@@ -607,7 +607,7 @@ namespace CollaborationChatPreview
 
         private PaneView CreatePane(ChatPane data)
         {
-            var pane = new PaneView(data, SendLive, StopLive, () => Persist());
+            var pane = new PaneView(data, SendLive, StopLive, () => Persist(), store.ImageDirectory);
             if (data.IsMain)
             {
                 PopulateWelcomeChoices(pane);

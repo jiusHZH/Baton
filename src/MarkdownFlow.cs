@@ -398,8 +398,9 @@ namespace CollaborationChatPreview
             if (link != null)
             {
                 string url = link.GetDynamicUrl == null ? link.Url : link.GetDynamicUrl();
-                Span span = link.IsImage ? new Span() : MakeLink(url);
+                Span span = MakeLink(url);
                 AddInlines(link, span.Inlines);
+                if (link.IsImage && span is Hyperlink && span.Inlines.Count == 0) span.Inlines.Add(new Run("查看图片"));
                 return span;
             }
             var auto = source as AutolinkInline;

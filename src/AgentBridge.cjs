@@ -1,7 +1,7 @@
 'use strict';
 
 const { spawn, execFileSync } = require('node:child_process');
-const { randomBytes, timingSafeEqual } = require('node:crypto');
+const { createHash, randomBytes, timingSafeEqual } = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const https = require('node:https');
@@ -32,6 +32,7 @@ const OPEN_TIMEOUT = 45000;
 const TURN_IDLE_TIMEOUT = 30 * 60 * 1000;
 const TURN_MAX_TIMEOUT = 0; // 0 = no absolute cap; rely on 30m idle-activity timeout
 const MAIN_REVIEW_TIMEOUT = 35000;
+const QUESTION_TIMEOUT = 120000;
 const WAKE_TOTAL_CHAR_BUDGET = 100000;
 const WAKE_SINGLE_CHAR_LIMIT = 50000;
 const WAKE_MIN_CHAR_LIMIT = 8000;
@@ -39,6 +40,9 @@ const WAKE_PROMPT_CHAR_LIMIT = 150000;
 const WAKE_SPILL_TIMEOUT = 15000;
 const WAKE_SSH_SPILL_CONCURRENCY = 3;
 const PANE_HARD_LIMIT = 9;
+const AGENT_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+const AGENT_IMAGE_TURN_BYTES = 24 * 1024 * 1024;
+const AGENT_IMAGE_TURN_COUNT = 16;
 const FILE_HANDOFF = 'File handoff: pass absolute paths and relevant pointers (sections/line ranges) rather than pasting whole files or documents into prompts or replies. Host async wakeup summaries share a 100,000-character budget including headers, with up to 50,000 characters per item and an 8,000-character target when space allows. Overflow is saved when possible. Use a path only when the summary marks it readable in your runtime. If a path is inaccessible, report the blocker and request a shared path.';
 const safeError = error => String(error?.message || error || '未知错误').replace(/\u0000/g, '').replace(/\b(?:Bearer\s+\S+|sk-[A-Za-z0-9_-]{10,}|eyJ[^\s"']{25,})/gi, '[已隐藏]').slice(0, 900);
 const parseLine = line => JSON.parse(line.replace(/^\ufeff/, ''));
@@ -1467,6 +1471,82 @@ function emitReplyDeltas(turn, channel, value, emit) {
     }
 }
 
+function rasterMimeType(bytes) {
+    if (bytes.length >= 33 && bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
+        && bytes.toString('ascii', 12, 16) === 'IHDR') return 'image/png';
+    if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+    if (bytes.length >= 13 && /^GIF8[79]a$/.test(bytes.toString('ascii', 0, 6))) return 'image/gif';
+    return null;
+}
+
+function agentImageBlock(block) {
+    if (Array.isArray(block?.annotations?.audience) && !block.annotations.audience.includes('user')) return null;
+    if (block?.type === 'image') return block;
+    if (block?.type === 'resource' && typeof block.resource?.blob === 'string') {
+        return { data: block.resource.blob, mimeType: block.resource.mimeType, alt: block.resource.title };
+    }
+    if (block?.type === 'inputImage' && typeof block.imageUrl === 'string') {
+        const dataUrl = /^data:(image\/(?:png|jpeg|gif));base64,/i.exec(block.imageUrl);
+        if (dataUrl) return { data: block.imageUrl.slice(dataUrl[0].length), mimeType: dataUrl[1] };
+    }
+    return null;
+}
+
+function markdownAgentImages(markdown) {
+    const images = [];
+    let fence = null;
+    for (const line of markdown.split('\n')) {
+        const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+        if (marker) {
+            if (!fence) fence = marker;
+            else if (marker[0] === fence[0] && marker.length >= fence.length) fence = null;
+            continue;
+        }
+        if (fence || /^(?: {4}|\t)/.test(line)) continue;
+        const text = line.replace(/(`+)[^`]*\1/g, '');
+        const links = /(?<!\\)!\[([^\]\r\n]{0,360})\]\(\s*(?:<([^<>\r\n]+)>|([^\s()]+))(?:[\t ]+"[^"\r\n]*")?[\t ]*\)/g;
+        for (const match of text.matchAll(links)) {
+            let target = match[2] || match[3];
+            try { target = decodeURIComponent(target); }
+            catch { continue; }
+            target = target.replace(/^sandbox:(?=\/)/, '');
+            if (target.length <= 2048 && /\.(?:png|jpe?g|gif)$/i.test(target) && !/^(?:[a-z][a-z\d+.-]+:|\/\/)/i.test(target)) {
+                images.push({ target, alt: match[1] });
+                if (images.length >= AGENT_IMAGE_TURN_COUNT) return images;
+            }
+        }
+    }
+    return images;
+}
+
+function pathIsChild(parent, candidate) {
+    const relative = path.relative(parent, candidate);
+    return Boolean(relative && !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`));
+}
+
+async function readLocalAgentImage(target, roots) {
+    for (const root of roots) {
+        if (!pathIsChild(root, target)) continue;
+        const [realRoot, realTarget] = await Promise.all([fs.promises.realpath(root), fs.promises.realpath(target)]);
+        if (!pathIsChild(realRoot, realTarget) || !(await fs.promises.stat(realTarget)).isFile()) continue;
+        const file = await fs.promises.open(realTarget, 'r');
+        try {
+            const stat = await file.stat();
+            if (!stat.isFile() || !stat.size || stat.size > AGENT_IMAGE_MAX_BYTES) return null;
+            const bytes = Buffer.alloc(stat.size + 1);
+            let offset = 0;
+            while (offset < bytes.length) {
+                const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+                if (!bytesRead) break;
+                offset += bytesRead;
+            }
+            if (offset !== stat.size) return null;
+            return bytes.subarray(0, offset).toString('base64');
+        } finally { await file.close(); }
+    }
+    return null;
+}
+
 const INTERNAL_COLLAB_TOOLS = new Set(['list_agents', 'ask_agent', 'dispatch_agent', 'spawn_agent', 'close_agent']);
 
 function isInternalCollaborationTool(toolCall, isMainPane = false) {
@@ -1742,7 +1822,9 @@ class RpcPeer {
                         throw new Error('RPC 方法、编号或参数无效。');
                     const params = msg.params || {};
                     if (msg.id != null) {
-                        Promise.resolve().then(() => handleRequest(msg.method, params)).then(
+                        // Install request state before handling a cancellation in the next frame.
+                        const invoke = async () => handleRequest(msg.method, params, msg.id);
+                        invoke().then(
                             result => this.send({ id: msg.id, result }),
                             error => {
                                 if (error?.protocol) protocolError(error);
@@ -1942,7 +2024,7 @@ function remoteCommandForAgent(agent, remoteMcpEnv = null) {
     }
     if (agent === 'Antigravity') return 'agy acp';
     if (agent === 'Dsh') return 'dsh --profile acp';
-    if (agent === 'WorkBuddy') return 'codebuddy --acp';
+    if (agent === 'WorkBuddy') return 'env CODEBUDDY_ENABLE_ASK_USER_FOR_STRUCTURED_INPUT=1 codebuddy --acp';
     throw new Error('不支持的 Agent。');
 }
 
@@ -2038,6 +2120,7 @@ function recipe(paneOrAgent, workspace, mcp) {
         const exe = installedPath(adapter.bin + '.exe', [configured], env);
         const launch = exe ? { command: exe, args: [] } : npmCommand(adapter.bin, adapter.packages, env);
         if (!launch) throw notInstalled(`找不到 ${LABEL[agent]} 的原生 ACP 入口（需安装 codebuddy CLI）。`);
+        env.CODEBUDDY_ENABLE_ASK_USER_FOR_STRUCTURED_INPUT = '1';
         return { protocol: 'acp', command: launch.command, args: [...launch.args, ...adapter.args], cwd: directory, agentDirectory: directory, remote: false, env };
     }
     throw new Error('不支持的 Agent。');
@@ -2134,6 +2217,141 @@ function detectInstallations(emit, id) {
     });
 }
 
+function questionField(field, choices = [], schema = {}) {
+    const values = new Map();
+    if (choices.length) {
+        field.options = choices.map(({ label, value, description }) => {
+            const key = randomBytes(12).toString('hex');
+            values.set(key, value);
+            return { value: key, label, ...(description ? { description } : {}) };
+        });
+    }
+    for (const key of ['minLength', 'maxLength', 'minimum', 'maximum', 'minItems', 'maxItems']) {
+        if (Number.isFinite(schema[key])) field[key] = schema[key];
+    }
+    const defaults = Array.isArray(schema.default) ? schema.default : [schema.default];
+    if (values.size) {
+        const keys = [...values].filter(([, value]) => defaults.includes(value)).map(([key]) => key);
+        if (keys.length) field.defaultValue = keys;
+    } else if (['string', 'number', 'boolean'].includes(typeof defaults[0]) && !field.secret) {
+        field.defaultValue = [String(defaults[0])];
+    }
+    return { field, values };
+}
+
+function toolQuestionFields(questions, codeBuddy) {
+    if (!Array.isArray(questions) || !questions.length) return null;
+    const fields = [];
+    const fieldIds = new Set();
+    for (const [index, request] of questions.entries()) {
+        if (!isRecord(request) || !hasId(request.question)) return null;
+        const id = codeBuddy ? `q_${index}` : request.id;
+        if (!hasId(id) || fieldIds.has(id)) return null;
+        fieldIds.add(id);
+        const choices = [];
+        if (request.options != null) {
+            if (!Array.isArray(request.options)) return null;
+            for (const option of request.options) {
+                if (!isRecord(option) || !hasId(option.label)) return null;
+                choices.push({ label: option.label, value: option.label,
+                    description: typeof option.description === 'string' ? option.description : '' });
+            }
+        }
+        const multiple = codeBuddy && request.multiSelect === true;
+        fields.push(questionField({
+            id, label: request.question,
+            ...(hasId(request.header) ? { description: request.header } : {}),
+            kind: choices.length ? (multiple ? 'multichoice' : 'choice') : 'text',
+            required: true,
+            ...(choices.length && (codeBuddy || request.isOther === true) ? { allowOther: true } : {}),
+            ...(!codeBuddy && request.isSecret === true ? { secret: true } : {})
+        }, choices, multiple ? { minItems: 1 } : {}));
+    }
+    return fields;
+}
+
+function schemaChoices(schema) {
+    const titled = schema?.oneOf ?? schema?.anyOf;
+    if (Array.isArray(titled)) {
+        return titled.every(option => isRecord(option) && typeof option.const === 'string')
+            ? titled.map(option => ({ value: option.const, label: option.title || option.const,
+                description: typeof option.description === 'string' ? option.description : '' }))
+            : null;
+    }
+    if (!Array.isArray(schema?.enum)) return [];
+    return schema.enum.every(value => typeof value === 'string')
+        ? schema.enum.map((value, index) => ({
+            value, label: typeof schema.enumNames?.[index] === 'string' ? schema.enumNames[index] : value
+        }))
+        : null;
+}
+
+function formQuestionFields(schema) {
+    if (schema?.type !== 'object' || !isRecord(schema.properties)) return null;
+    const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+    const fields = [];
+    for (const [id, property] of Object.entries(schema.properties)) {
+        if (!hasId(id) || !isRecord(property)) return null;
+        const choices = schemaChoices(property.type === 'array' ? property.items : property);
+        if (!choices) return null;
+        let kind;
+        if (choices.length) kind = property.type === 'array' ? 'multichoice' : 'choice';
+        else if (property.type === 'string') kind = 'text';
+        else if (['boolean', 'number', 'integer'].includes(property.type)) kind = property.type;
+        else return null;
+        const label = hasId(property.title) ? property.title : id;
+        fields.push(questionField({
+            id, label, kind, required: required.delete(id),
+            ...(hasId(property.description) ? { description: property.description } : {})
+        }, choices, property));
+    }
+    return fields.length && !required.size ? fields : null;
+}
+
+function parseQuestionAnswers(fields, answers) {
+    const result = [];
+    for (const { field, values } of fields) {
+        const included = Object.hasOwn(answers, field.id);
+        const input = included ? answers[field.id].filter(value => value.trim()) : [];
+        const invalid = () => new Error(`请检查「${field.label}」的答案。`);
+        if (!input.length) {
+            if (included && field.kind === 'multichoice' && (field.minItems ?? 0) === 0) {
+                result.push([field.id, []]);
+                continue;
+            }
+            if (field.required) throw new Error(`请回答「${field.label}」。`);
+            continue;
+        }
+        if (field.kind === 'multichoice') {
+            const distinct = [...new Set(input)];
+            if (distinct.length < (field.minItems ?? 0) || distinct.length > (field.maxItems ?? Infinity) ||
+                (!field.allowOther && distinct.some(value => !values.has(value)))) throw invalid();
+            result.push([field.id, distinct.map(value => values.get(value) ?? value)]);
+            continue;
+        }
+        if (input.length !== 1) throw invalid();
+        const [value] = input;
+        let answer = value;
+        if (field.kind === 'choice') {
+            if (!field.allowOther && !values.has(value)) throw invalid();
+            answer = values.get(value) ?? value;
+        } else if (field.kind === 'boolean') {
+            if (value !== 'true' && value !== 'false') throw invalid();
+            answer = value === 'true';
+        } else if (field.kind === 'integer' || field.kind === 'number') {
+            answer = Number(value);
+            if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim()) || !Number.isFinite(answer) ||
+                (field.kind === 'integer' && !Number.isSafeInteger(answer)) ||
+                answer < (field.minimum ?? -Infinity) || answer > (field.maximum ?? Infinity)) throw invalid();
+        } else {
+            const length = [...value].length;
+            if (length < (field.minLength ?? 0) || length > (field.maxLength ?? Infinity)) throw invalid();
+        }
+        result.push([field.id, answer]);
+    }
+    return Object.fromEntries(result);
+}
+
 class AgentSession {
     constructor(paneOrAgent, workspace, handler, mcp, resolver = recipe, extras = {}) {
         this.pane = typeof paneOrAgent === 'string'
@@ -2175,9 +2393,10 @@ class AgentSession {
         const spec = this.definition;
         const peer = new RpcPeer(spec.command, spec.args, { cwd: spec.cwd, env: spec.env },
             (method, params) => this.event(method, params),
-            (method, params) => this.serverRequest(method, params),
+            (method, params, requestId) => this.serverRequest(method, params, requestId),
             error => {
                 if (this.peer !== peer) return;
+                this.cancelQuestions(this.turn);
                 this.turn?.reject?.(error);
                 if (error.protocol && !this.turn) this.handler('protocolError', { text: safeError(error) });
             });
@@ -2291,7 +2510,12 @@ class AgentSession {
     }
 
     async openAcp(oldSessionId) {
-        const capabilities = await this.peer.call('initialize', { protocolVersion: 1, clientCapabilities: {},
+        const clientCapabilities = {};
+        if (!this.reviewerMode && (this.agent === 'Antigravity' || this.agent === 'WorkBuddy')) {
+            clientCapabilities.elicitation = { form: {} };
+            if (this.agent === 'WorkBuddy') clientCapabilities._meta = { 'codebuddy.ai': { question: true } };
+        }
+        const capabilities = await this.peer.call('initialize', { protocolVersion: 1, clientCapabilities,
             clientInfo: { name: 'baton', version: '2.0.0' } });
         const mcpEntry = this.reviewerMode ? null : (this.definition.remote ? this.definition.remoteMcp : this.mcp);
         const mcpServers = mcpEntry ? [{ name: mcpEntry.name, command: mcpEntry.command, args: mcpEntry.args, env: mcpEntry.env || [] }] : [];
@@ -2570,6 +2794,7 @@ class AgentSession {
                 if (turn.markAcpContextInjected) this.acpContextInjected = true;
                 if (turn.policyDigest) this.lastPolicyDigest = turn.policyDigest;
             }
+            if (turn.generatedImageTasks) await Promise.race([Promise.all(turn.generatedImageTasks.values()), guard.promise]);
             if (turn.cancelled) throw new Error('已停止。');
             const messages = turn.messages.filter(message => message.text.trim() &&
                 !(message.phase === 'commentary' && /^::browser-complete\{title="[^"\r\n]*"\}$/.test(message.text.trim())));
@@ -2577,12 +2802,26 @@ class AgentSession {
             const final = codex
                 ? [messages.findLast(message => message.phase === 'final_answer') || messages.findLast(message => !message.phase)].filter(Boolean)
                 : messages.filter(message => message.toolEpoch === lastToolEpoch);
-            if (!final.length && turn.messages.length) throw new Error('Agent 未给出最终回复。');
-            const reply = final.length ? final.map(message => message.text).join('\n\n') : turn.text;
-            if (!reply.trim()) throw new Error('Agent 未返回正文。');
+            if (!final.length && turn.messages.length && !turn.imageCount) throw new Error('Agent 未给出最终回复。');
+            const reply = final.length ? final.map(message => message.text).join('\n\n') : turn.imageCount ? '' : turn.text;
+            if (!reply.trim() && !turn.imageCount) throw new Error('Agent 未返回正文。');
+            if (!this.reviewerMode && reply && (turn.imageCount || 0) < AGENT_IMAGE_TURN_COUNT) {
+                const references = markdownAgentImages(reply);
+                const attach = async () => {
+                    for (const { target, alt } of references) {
+                        if (this.turn !== turn || turn.cancelled || (turn.imageCount || 0) >= AGENT_IMAGE_TURN_COUNT) return;
+                        const data = await this.readAgentImage(target, turn);
+                        if (this.turn === turn && !turn.cancelled) this.emitAgentImage(turn, { data, alt }, 'markdown');
+                    }
+                };
+                if (references.length) await Promise.race([attach(), guard.promise]);
+            }
+            if (turn.cancelled) throw new Error('已停止。');
             this.handler('presentation', { progress: messages.filter(message => !final.includes(message)).map(message => message.text).join('\n\n') });
             return reply;
         } finally {
+            turn.imageReadAbort?.abort();
+            this.cancelQuestions(turn);
             guard.clear();
             this.turn = null;
         }
@@ -2610,6 +2849,7 @@ class AgentSession {
         const trip = reason => {
             if (settled) return;
             clear();
+            this.cancelQuestions(turn);
             if (this.definition.protocol === 'acp') this.peer?.notify('session/cancel', { sessionId: this.sessionId });
             else if (turn.id) this.peer?.call('turn/interrupt', { threadId: this.sessionId, turnId: turn.id }, 3000).catch(() => {});
             const err = new Error(reason);
@@ -2676,11 +2916,12 @@ class AgentSession {
             turn.earlyNotifications = null;
             for (const [method, params] of early) this.event(method, params);
         };
-        const started = await Promise.race([
+        turn.started = Promise.race([
             this.peer.call('turn/start', { threadId: this.sessionId,
                 input: input.map(block => ({ ...block, text_elements: [] })), ...wireOptions }, OPEN_TIMEOUT, setTurnId),
             guard.promise
         ]);
+        const started = await turn.started;
         if (!turn.id) setTurnId(started);
         if (turn.id) {
             if (!denyAllTools) {
@@ -2726,7 +2967,7 @@ class AgentSession {
             const target = files.length === 1 ? path.basename(files[0]) : files.length > 1 ? `${files.length} 个文件` : '';
             return { phase: 'tool', label: target ? `改文件: ${target}` : '修改文件…', tool: true, timeline: `修改文件: ${files.join(', ') || 'workspace'}` };
         }
-        if (item.type === 'mcpToolCall' || item.type === 'toolCall') {
+        if (item.type === 'mcpToolCall' || item.type === 'dynamicToolCall' || item.type === 'toolCall') {
             const toolName = clipText(item.tool || item.name || item.server || 'MCP', 26);
             return { phase: 'tool', label: `工具: ${toolName}`, tool: true, timeline: `调用工具: ${item.server ? `${item.server}.` : ''}${item.tool || item.name || 'tool'}` };
         }
@@ -2759,10 +3000,82 @@ class AgentSession {
         this.handler('reply', { delta });
     }
 
+    emitAgentImage(turn, image, group = null) {
+        if (this.reviewerMode || !image || typeof image.data !== 'string'
+            || (turn.imageCount || 0) >= AGENT_IMAGE_TURN_COUNT
+            || image.data.length > Math.ceil(AGENT_IMAGE_MAX_BYTES / 3) * 4
+            || !/^[A-Za-z0-9+/]+={0,2}$/.test(image.data)) return false;
+        const bytes = Buffer.from(image.data, 'base64');
+        if (bytes.length > AGENT_IMAGE_MAX_BYTES || (turn.imageBytes || 0) + bytes.length > AGENT_IMAGE_TURN_BYTES
+            || bytes.toString('base64') !== image.data) return false;
+        const mimeType = rasterMimeType(bytes);
+        if (!mimeType || (image.mimeType != null && (typeof image.mimeType !== 'string' || image.mimeType.toLowerCase() !== mimeType))) return false;
+        const digest = createHash('sha256').update(bytes).digest('hex');
+        turn.imageDigests ||= new Set();
+        if (group === 'markdown' && turn.imageDigests.has(digest)) return false;
+        if (group) {
+            const key = `${group}:${digest}`;
+            turn.imageKeys ||= new Set();
+            if (turn.imageKeys.has(key)) return false;
+            turn.imageKeys.add(key);
+        }
+        turn.imageDigests.add(digest);
+        turn.imageCount = (turn.imageCount || 0) + 1;
+        turn.imageBytes = (turn.imageBytes || 0) + bytes.length;
+        turn.touch?.();
+        this.acceptTurn(turn);
+        const alt = typeof image.alt === 'string' ? unicodePrefix(image.alt.trim(), 180) : '';
+        this.handler('agentImage', { mimeType, data: image.data, ...(alt ? { alt } : {}) });
+        return true;
+    }
+
+    async readAgentImage(target, turn) {
+        if (typeof target !== 'string' || target.includes('\0') || target.length > 2048 || !/\.(?:png|jpe?g|gif)$/i.test(target)) return null;
+        const directory = this.effectiveDirectory();
+        const env = this.definition.env || process.env;
+        const thread = this.definition.protocol === 'codex' && /^[a-zA-Z0-9_-]+$/.test(this.sessionId) ? this.sessionId : '';
+        try {
+            if (!this.definition.remote) {
+                if (!path.isAbsolute(directory)) return null;
+                const roots = [directory];
+                if (thread) roots.push(path.resolve(env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'generated_images', thread));
+                return await readLocalAgentImage(path.resolve(directory, target), roots);
+            }
+            const file = path.posix.resolve(directory, target);
+            if (!thread && !isPathInsideRoot(file, directory)) return null;
+            const command = [
+                `root=${posixQuote(directory)}`,
+                `target=${posixQuote(file)}`,
+                `thread=${posixQuote(thread)}`,
+                'root=$(realpath -e -- "$root") || exit 3',
+                'target=$(realpath -e -- "$target") || exit 3',
+                'generated=; if [ -n "$thread" ]; then generated=$(realpath -e -- "${CODEX_HOME:-$HOME/.codex}/generated_images/$thread"); fi',
+                'if [[ "$target" != "${root%/}"/* ]] && { [[ -z "$generated" ]] || [[ "$target" != "$generated"/* ]]; }; then exit 4; fi',
+                'test -f "$target" || exit 3',
+                'set -o pipefail',
+                `head -c ${AGENT_IMAGE_MAX_BYTES + 1} -- "$target" | base64 | tr -d '\\r\\n'`
+            ].join('; ');
+            turn.imageReadAbort ||= new AbortController();
+            const fetched = await runRemoteCommand(this.workspace.ssh, command, env, 8000, {
+                maxOutput: Math.ceil((AGENT_IMAGE_MAX_BYTES + 1) / 3) * 4 + 4096,
+                signal: turn.imageReadAbort.signal
+            });
+            return fetched.code === 0 && !fetched.stdoutTruncated ? fetched.stdout : null;
+        } catch { return null; }
+    }
+
     event(method, params) {
         if (!isRecord(params)) throw new Error('通知参数必须是对象。');
         const turn = this.turn;
         const sid = params.sessionId ?? params.session_id;
+        if (method === 'serverRequest/resolved' && this.definition.protocol === 'codex') {
+            if (params.threadId === this.sessionId) turn?.questions?.get(params.requestId)?.abort();
+            return;
+        }
+        if (method === '$/cancel_request' && this.definition.protocol === 'acp') {
+            if (sid == null || sid === this.sessionId) turn?.questions?.get(params.requestId)?.abort();
+            return;
+        }
         if (this.definition.protocol === 'codex') {
             const threadId = this.codexThreadId(params);
             if (!this.reviewerMode && method === 'account/rateLimits/updated') {
@@ -2821,6 +3134,10 @@ class AgentSession {
         const update = item.sessionUpdate;
         if (update === 'agent_thought_chunk' || update === 'agent_message_chunk') {
             if (!isRecord(item.content) || !hasId(item.content.type)) throw new Error('ACP 输出内容格式无效。');
+            if (item.content.type !== 'text' && update === 'agent_message_chunk') {
+                if (this.emitAgentImage(turn, agentImageBlock(item.content))) this.emitLiveStatus(turn, 'writing', '生成回复中…');
+                return;
+            }
             if (item.content.type !== 'text') return;
             if (typeof item.content.text !== 'string') throw new Error('ACP 输出必须是文本。');
             if (!item.content.text.length) return;
@@ -2850,6 +3167,11 @@ class AgentSession {
             turn.touch?.();
             this.acceptTurn(turn);
             this.emitLiveStatus(turn, 'tool', `${verb}${suffix}`, `${verb}${next.title ? `: ${next.title}` : ''}${stateTag}`);
+            if (next.status !== 'failed' && Array.isArray(item.content)) {
+                for (const entry of item.content) {
+                    if (entry?.type === 'content') this.emitAgentImage(turn, agentImageBlock(entry.content), `acp:${id}`);
+                }
+            }
             return;
         }
         if (update === 'plan') {
@@ -2922,20 +3244,118 @@ class AgentSession {
             turn.messages.push({ phase: item.phase, text: item.text });
             const observed = previous.text || '';
             if (item.text.startsWith(observed)) this.appendTurnDelta(turn, item.text.slice(observed.length), previous);
+        } else if (item.type === 'imageGeneration') {
+            if (this.reviewerMode || item.status !== 'completed' || previous.imageCompleted) return;
+            previous.imageCompleted = true;
+            if (!this.emitAgentImage(turn, { data: item.result }, `generation:${itemId}`)
+                && hasId(item.savedPath) && (turn.imageCount || 0) < AGENT_IMAGE_TURN_COUNT) {
+                turn.generatedImageTasks ||= new Map();
+                const key = itemId || item.savedPath;
+                if (turn.generatedImageTasks.size < AGENT_IMAGE_TURN_COUNT && !turn.generatedImageTasks.has(key)) {
+                    const task = this.readAgentImage(item.savedPath, turn).then(data => {
+                        if (this.turn === turn && !turn.cancelled) this.emitAgentImage(turn, { data }, `generation:${itemId}`);
+                    });
+                    turn.generatedImageTasks.set(key, task);
+                }
+            }
         } else if (info?.tool) {
             turn.touch?.();
             this.emitLiveStatus(turn, info.phase, info.label, `${info.timeline || info.label} [完成]`);
+            const content = item.type === 'mcpToolCall' && item.status !== 'failed' && !item.result?.isError ? item.result?.content
+                : item.type === 'dynamicToolCall' && item.success ? item.contentItems : null;
+            if (Array.isArray(content)) {
+                for (const part of content) this.emitAgentImage(turn, agentImageBlock(part), `codex:${itemId}`);
+            }
         } else if (item.type === 'reasoning' && [item.content, item.summary].some(parts =>
             Array.isArray(parts) && parts.some(part => typeof part === 'string' && part.trim()))) {
             turn.touch?.();
         }
     }
 
-    async serverRequest(method, params) {
+    async askQuestion(turn, requestId, text, fields, expectedTurnId = null) {
+        const key = requestId ?? Symbol();
+        turn.questions ||= new Map();
+        if (turn.questions.has(key)) return { outcome: 'cancelled' };
+        const controller = new AbortController();
+        turn.questions.set(key, controller);
+        try {
+            if (expectedTurnId != null) {
+                if (!turn.id && turn.started) await turn.started.catch(() => {});
+                if (this.turn !== turn || turn.cancelled || expectedTurnId !== turn.id) return { outcome: 'cancelled' };
+            }
+            if (controller.signal.aborted) return { outcome: 'cancelled' };
+            turn.pauseIdle?.();
+            try {
+                return await this.handler('question', { text, fields, signal: controller.signal }) ?? { outcome: 'cancelled' };
+            } finally {
+                turn.resumeIdle?.();
+            }
+        } finally {
+            turn.questions.delete(key);
+        }
+    }
+
+    cancelQuestions(turn) {
+        for (const controller of turn?.questions?.values() || []) controller.abort();
+    }
+
+    async answerCodeBuddyQuestion(turn, params, requestId, active) {
+        const cancelled = { outcome: { outcome: 'cancelled' } };
+        const tool = params.toolCall;
+        if (!active || !hasId(tool.toolCallId)) return cancelled;
+        const fields = toolQuestionFields(tool.rawInput?.questions, true);
+        if (!fields) return cancelled;
+        const response = await this.askQuestion(turn, requestId, '', fields);
+        if (response.outcome === 'cancelled' || this.turn !== turn || turn.cancelled) return cancelled;
+        const answered = response.outcome === 'answered';
+        const answers = answered ? Object.fromEntries(Object.entries(response.answers).map(([id, value]) =>
+            [id, Array.isArray(value) ? value : [value]])) : undefined;
+        const result = await this.peer.call('_codebuddy.ai/resolveInterruption', {
+            sessionId: params.sessionId, toolCallId: tool.toolCallId, decision: answered ? 'allow' : 'deny',
+            ...(answered ? { answers } : {})
+        }, 8000).catch(() => null);
+        // The extension delivers the answer and resolves the interruption independently of the permission request.
+        // A cancelled permission response never grants permissions and also releases older servers on extension failure.
+        if (result?.resolved !== true && this.turn === turn && !turn.cancelled) {
+            this.emitLiveStatus(turn, 'tool', 'CodeBuddy 未接受问题答复。');
+        }
+        return cancelled;
+    }
+
+    async serverRequest(method, params, requestId) {
         const turn = this.turn;
+        const active = !!turn && !turn.cancelled;
+        const denyAll = this.reviewerMode || turn?.options?.denyAllTools === true;
+        const codex = this.definition.protocol === 'codex';
+        const acpForm = !codex && (this.agent === 'Antigravity' || this.agent === 'WorkBuddy');
+        const sameSession = hasId(this.sessionId) &&
+            (codex ? params.threadId === this.sessionId : params.sessionId === this.sessionId);
+
+        if (codex && method === 'item/tool/requestUserInput') {
+            if (!active || denyAll || !sameSession || !hasId(params.turnId)) return { answers: {} };
+            const fields = toolQuestionFields(params.questions, false);
+            if (!fields) return { answers: {} };
+            const response = await this.askQuestion(turn, requestId, '', fields, params.turnId);
+            const answers = response.outcome === 'answered' ? Object.fromEntries(Object.entries(response.answers).map(([id, value]) =>
+                [id, { answers: [value] }])) : {};
+            return { answers };
+        }
+        if ((acpForm && method === 'elicitation/create') || (codex && method === 'mcpServer/elicitation/request')) {
+            const decline = { action: 'decline', content: null };
+            if (!active || denyAll || !sameSession || (params.mode != null && params.mode !== 'form')) return decline;
+            if (codex && params.turnId != null && !hasId(params.turnId)) return decline;
+            const fields = formQuestionFields(params.requestedSchema);
+            if (!fields) return decline;
+            const text = typeof params.message === 'string' ? params.message : '';
+            const response = await this.askQuestion(turn, requestId, text, fields, codex ? params.turnId : null);
+            if (response.outcome === 'answered') return { action: 'accept', content: response.answers };
+            return { action: response.outcome === 'declined' ? 'decline' : 'cancel', content: null };
+        }
+        if (!codex && this.agent === 'WorkBuddy' && method === 'session/request_permission' &&
+            params.toolCall?._meta?.['codebuddy.ai/toolName'] === 'AskUserQuestion') {
+            return this.answerCodeBuddyQuestion(turn, params, requestId, active && !denyAll && sameSession);
+        }
         if (!turn) throw new Error('没有对应的活动会话。');
-        const active = !turn.cancelled;
-        const denyAll = this.reviewerMode || turn.options?.denyAllTools === true;
         const approvalMode = normalizeApprovalMode(turn.options?.approvalMode ?? turn.options?.approvalPolicy);
         const askApprovalWithPause = async payload => {
             turn.pauseIdle?.();
@@ -3035,12 +3455,18 @@ class AgentSession {
         if (!this.turn) return;
         const active = this.turn;
         active.cancelled = true;
+        active.imageReadAbort?.abort();
+        this.cancelQuestions(active);
         if (this.definition.protocol === 'acp') this.peer.notify('session/cancel', { sessionId: this.sessionId });
         else if (this.turn.id) this.peer.call('turn/interrupt', { threadId: this.sessionId, turnId: this.turn.id }).catch(() => {});
         setTimeout(() => { if (this.turn === active) this.close(); }, 2500).unref();
     }
 
-    close() { this.peer?.close(); }
+    close() {
+        this.turn?.imageReadAbort?.abort();
+        this.cancelQuestions(this.turn);
+        this.peer?.close();
+    }
 }
 
 function normalizePanesFromSettings(settings) {
@@ -3094,6 +3520,7 @@ class Coordinator {
         this.rooms = new Map();
         this.pendingRoomJobs = new Map();
         this.approvals = new Map();
+        this.questions = new Map();
         this.bindingAcks = new Map();
         this.pendingSpawns = new Map();
         this.pendingCloses = new Map();
@@ -3561,6 +3988,7 @@ class Coordinator {
                             return;
                         }
                         if (type === 'approval') return active && !active.cancelled ? this.handleApproval(room, paneId, active, payload) : false;
+                        if (type === 'question') return this.askQuestion(room, paneId, active, payload);
                         if (type === 'presentation') {
                             if (active) active.progress = payload.progress;
                             return;
@@ -3978,6 +4406,7 @@ class Coordinator {
             throw shown;
         } finally {
             this.rejectApprovals(room, paneId);
+            this.cancelQuestions(room, paneId);
             if (paneId === room.main) this.cancelDelegations(room, paneId);
             room.turns.delete(paneId);
             void this.flush(room, paneId);
@@ -4616,6 +5045,7 @@ class Coordinator {
         if (!active || active.cancelled) return;
         active.cancelled = true;
         this.rejectApprovals(room, paneId);
+        this.cancelQuestions(room, paneId);
         room.sessions.get(paneId)?.stop();
     }
 
@@ -4639,6 +5069,53 @@ class Coordinator {
     rejectApprovals(room, paneId) {
         for (const [id, pending] of this.approvals)
             if (pending.room === room && pending.paneId === paneId) this.approvalDecision(id, false);
+    }
+
+    askQuestion(room, paneId, turn, { text, fields, signal }) {
+        if (!turn || turn.cancelled || room.pendingClose || this.closing || signal.aborted) return { outcome: 'cancelled' };
+        const id = randomBytes(12).toString('hex');
+        const scope = { workspace: room.id, pane: paneId, agent: paneId, run: turn.id, id };
+        return new Promise(resolve => {
+            const finish = (outcome, answers) => {
+                if (!this.questions.delete(id)) return;
+                clearTimeout(timer);
+                signal.removeEventListener('abort', abort);
+                this.emit({ type: 'questionClosed', ...scope, outcome });
+                resolve({ outcome, answers });
+            };
+            const abort = () => finish('cancelled');
+            const timer = setTimeout(abort, QUESTION_TIMEOUT);
+            timer.unref();
+            this.questions.set(id, { room, paneId, turn, scope, fields, finish });
+            signal.addEventListener('abort', abort, { once: true });
+            this.emit({ type: 'question', ...scope, text, fields: fields.map(({ field }) => field) });
+        });
+    }
+
+    questionDecision(packet) {
+        const pending = this.questions.get(packet.id);
+        if (!pending || packet.workspace !== pending.scope.workspace || packet.pane !== pending.paneId ||
+            packet.run !== pending.scope.run || this.rooms.get(packet.workspace) !== pending.room ||
+            pending.room.turns.get(packet.pane) !== pending.turn || pending.turn.cancelled) return;
+        if (packet.action === 'decline') {
+            pending.finish('declined');
+            return;
+        }
+        let answers;
+        try {
+            if (packet.action !== 'submit' || !isRecord(packet.answers) || !Object.values(packet.answers).every(values =>
+                Array.isArray(values) && values.every(value => typeof value === 'string'))) throw new Error('答案的格式无效。');
+            answers = parseQuestionAnswers(pending.fields, packet.answers);
+        } catch (error) {
+            this.emit({ type: 'questionError', ...pending.scope, text: safeError(error) });
+            return;
+        }
+        pending.finish('answered', answers);
+    }
+
+    cancelQuestions(room, paneId) {
+        for (const pending of this.questions.values())
+            if (pending.room === room && (paneId == null || pending.paneId === paneId)) pending.finish('cancelled');
     }
 
     cancelDelegations(room, sourcePaneId) {
@@ -4665,6 +5142,7 @@ class Coordinator {
         const room = this.rooms.get(id);
         if (!room) return;
         room.pendingClose = true;
+        this.cancelQuestions(room);
         this.finishPendingClose(room);
     }
 
@@ -4690,6 +5168,7 @@ class Coordinator {
         this.closing = true;
         for (const pending of this.bindingAcks.values()) this.bindingAck(pending);
         for (const id of this.approvals.keys()) this.approvalDecision(id, false);
+        for (const pending of this.questions.values()) pending.finish('cancelled');
         for (const [id, pending] of this.pendingSpawns) {
             this.pendingSpawns.delete(id);
             clearTimeout(pending.timer);
@@ -4917,6 +5396,7 @@ function runHost(endpoint) {
                         case 'detectAgents': return detectInstallations(emit, packet.id);
                         case 'agentSettings': return host.agentSettings(packet);
                         case 'approvalDecision': return host.approvalDecision(packet.id, packet.allow);
+                        case 'questionDecision': return host.questionDecision(packet);
                         case 'spawnResult': return host.spawnResult(packet);
                         case 'closePaneResult': return host.closePaneResult(packet);
                         case 'sessionBound': return host.bindingAck(packet);
@@ -4933,7 +5413,7 @@ function runHost(endpoint) {
 
 function validateHostPacket(packet) {
     const types = ['send', 'connect', 'refreshTelemetry', 'worktree', 'generateHandoff', 'testSsh', 'listSshDirectories', 'listSshHosts', 'detectAgents',
-        'agentSettings', 'approvalDecision', 'spawnResult', 'closePaneResult', 'sessionBound', 'sync', 'stop', 'closeWorkspace', 'shutdown'];
+        'agentSettings', 'approvalDecision', 'questionDecision', 'spawnResult', 'closePaneResult', 'sessionBound', 'sync', 'stop', 'closeWorkspace', 'shutdown'];
     if (!isRecord(packet) || !types.includes(packet.type)) throw new Error('消息必须包含有效的 type 字段。');
     const { type, workspace } = packet;
     if (['send', 'connect', 'refreshTelemetry', 'generateHandoff', 'agentSettings', 'sync'].includes(type)) {
@@ -4948,6 +5428,8 @@ function validateHostPacket(packet) {
         }
     }
     if (['worktree', 'closeWorkspace', 'stop', 'sessionBound'].includes(type) && !hasId(workspace)) throw new Error('工作区编号无效。');
+    if (type === 'questionDecision' && ![workspace, packet.pane, packet.run, packet.id].every(hasId))
+        throw new Error('问题答复的工作区、窗格、回合或请求编号无效。');
     if (['send', 'connect', 'worktree', 'generateHandoff', 'testSsh', 'listSshDirectories', 'listSshHosts', 'detectAgents', 'agentSettings', 'approvalDecision', 'spawnResult', 'closePaneResult'].includes(type) && !hasId(packet.id))
         throw new Error('请求编号无效。');
     if (type === 'connect' && packet.panes != null) requireObjectEntries(packet.panes, '连接请求窗格列表', hasId);

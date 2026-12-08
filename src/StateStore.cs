@@ -310,6 +310,8 @@ namespace CollaborationChatPreview
         [DataMember(EmitDefaultValue = false)] public bool Acknowledged;
         [DataMember(EmitDefaultValue = false)] public string TargetPaneId;
         [DataMember(EmitDefaultValue = false)] public string DispatchId;
+        [DataMember(EmitDefaultValue = false)] public string ImageId;
+        [DataMember(EmitDefaultValue = false)] public string ImageAlt;
     }
 
     [DataContract]
@@ -326,6 +328,8 @@ namespace CollaborationChatPreview
         private readonly string directory;
         private readonly string statePath;
         private readonly string mutexName;
+
+        public string ImageDirectory { get { return Path.Combine(directory, "images"); } }
 
         public StateStore(string directory)
         {

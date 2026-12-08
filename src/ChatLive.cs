@@ -1669,6 +1669,7 @@ namespace CollaborationChatPreview
         {
             if (pane == null) return;
             if (!liveTurns.ContainsKey(pane.PaneId) && !pendingFollowups.Contains(pane.PaneId)) return;
+            pane.ClearAgentQuestions();
             pane.SetActivity("正在停止", "AttentionBrush");
             pane.UpdateLiveStatus("正在停止…", 0, null);
             BridgeNotify(new { type = "stop", workspace = workspace.Id, pane = pane.PaneId, agent = pane.PaneId });
@@ -1742,6 +1743,27 @@ namespace CollaborationChatPreview
             if (changed) Persist();
         }
 
+        private void ReceiveAgentQuestion(PaneView pane, string run, IDictionary<string, object> packet)
+        {
+            string id = Read(packet, "id");
+            if (string.IsNullOrWhiteSpace(id) || pane.FindAgentQuestion(run, id) != null) return;
+            string roomId = workspace.Id;
+            string paneId = pane.PaneId;
+            var fields = Objects(packet, "fields").Where(field => !string.IsNullOrWhiteSpace(Read(field, "id")));
+            var card = new AgentQuestionCard(id, run, Read(packet, "text"), fields, (action, answers) =>
+            {
+                string active;
+                if (workspace.Id != roomId || !liveTurns.TryGetValue(paneId, out active) || active != run)
+                {
+                    pane.ClearAgentQuestions(run, id);
+                    return;
+                }
+                BridgeNotify(new { type = "questionDecision", workspace = roomId, pane = paneId, run, id, action, answers });
+            });
+            pane.ShowAgentQuestion(card);
+            SetStatus(pane.Name + " 等待你回答");
+        }
+
         private void BridgeEvent(IDictionary<string, object> packet)
         {
             string type = Read(packet, "type");
@@ -1810,6 +1832,13 @@ namespace CollaborationChatPreview
             }
             if (type == "agentSettings") { ReceiveAgentSettings(pane, packet); return; }
             if (type == "approval") { QueueAgentApproval(packet); return; }
+            if (type == "questionClosed")
+            {
+                string requestId = Read(packet, "id");
+                if (!string.IsNullOrWhiteSpace(requestId) && !string.IsNullOrWhiteSpace(run))
+                    pane.ClearAgentQuestions(run, requestId);
+                return;
+            }
             if (type == "connectionResult")
             {
                 string expectedRun;
@@ -1889,6 +1918,7 @@ namespace CollaborationChatPreview
             }
             if (type == "start")
             {
+                pane.ClearAgentQuestions();
                 pane.BeginReplyStream();
                 liveTurns[paneId] = run;
                 connectionResults.Remove(paneId);
@@ -1922,6 +1952,17 @@ namespace CollaborationChatPreview
             }
             string active;
             if (!liveTurns.TryGetValue(paneId, out active) || active != run) return;
+            if (type == "question")
+            {
+                ReceiveAgentQuestion(pane, run, packet);
+                return;
+            }
+            if (type == "questionError")
+            {
+                AgentQuestionCard card = pane.FindAgentQuestion(run, Read(packet, "id"));
+                if (card != null) card.ShowError(text);
+                return;
+            }
             if (type == "settingsPreview")
             {
                 var fields = Objects(packet, "fields").ToList();
@@ -1983,6 +2024,7 @@ namespace CollaborationChatPreview
                 RefreshCanvasEdges();
                 return;
             }
+            if (type == "agentImage") { ReceiveAgentImage(pane, packet); return; }
             if (type == "reply")
             {
                 object sequence;
@@ -2002,6 +2044,7 @@ namespace CollaborationChatPreview
                     pane.Data.PendingContextHandoff = null;
                 paneLivePhases.Remove(paneId);
                 liveTurns.Remove(paneId);
+                pane.ClearAgentQuestions(run);
                 UpdateConnectButton();
                 pane.FinishStream(success);
                 pane.SetBusy(pendingFollowups.Contains(paneId));
@@ -2122,6 +2165,7 @@ namespace CollaborationChatPreview
             pendingFollowups.Remove(paneId);
             recoveryInputs.Remove(paneId);
             paneLivePhases.Remove(paneId);
+            pane.ClearAgentQuestions(run);
             pane.FinishStream(false);
             pane.SetBusy(false);
             pane.SetActivity("协议错误", "ErrorBrush");
@@ -2454,6 +2498,7 @@ namespace CollaborationChatPreview
                 SetStatus("本机连接中断，请重新打开 Agent 设置。" + suffix);
             }
             approvalRequests.Clear();
+            foreach (PaneView pane in views.Values) pane.ClearAgentQuestions();
             if (connectionRun != null || pendingConnections.Count != 0) FailPendingConnectionChecks("本机连接进程已中断。可以重新检测。" + suffix);
             paneConnectionRuns.Clear();
             recoveryInputs.Clear();

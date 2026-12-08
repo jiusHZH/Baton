@@ -1,6 +1,8 @@
 src/AgentCatalog.cs
+src/AgentImages.cs
 src/AgentInventory.cs
 src/AgentLauncher.cs
+src/AgentQuestionCard.cs
 src/AgentSettings.cs
 src/AssemblyInfo.cs
 src/ChatClipboard.cs

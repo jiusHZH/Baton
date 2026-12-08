@@ -37,7 +37,7 @@ namespace CollaborationChatPreview
 
         public ChatMessage Message { get { return message; } }
 
-        public MessageBubble(ChatMessage message, bool mainPane, Func<bool> onRead, Action<ChatMessage> onDispatchClick = null)
+        public MessageBubble(ChatMessage message, bool mainPane, Func<bool> onRead, Action<ChatMessage> onDispatchClick = null, string imageDirectory = null)
         {
             this.message = message;
             this.mainPane = mainPane;
@@ -167,10 +167,13 @@ namespace CollaborationChatPreview
                 VerticalAlignment = VerticalAlignment.Center
             };
 
-            copyBtn = BuildCopyButton();
             var header = new DockPanel { LastChildFill = true };
-            DockPanel.SetDock(copyBtn, message.FromUser ? Dock.Left : Dock.Right);
-            header.Children.Add(copyBtn);
+            if (string.IsNullOrEmpty(message.ImageId))
+            {
+                copyBtn = BuildCopyButton();
+                DockPanel.SetDock(copyBtn, message.FromUser ? Dock.Left : Dock.Right);
+                header.Children.Add(copyBtn);
+            }
 
             if (message.IsFinalReply && !message.Acknowledged)
             {
@@ -223,6 +226,13 @@ namespace CollaborationChatPreview
                 finalAccentBar.SetResourceReference(Border.BackgroundProperty, "FinalReplyBorderBrush");
             }
             Children.Add(bubble);
+
+            if (!string.IsNullOrEmpty(message.ImageId))
+            {
+                bubble.Child = AgentImages.BuildThumbnail(imageDirectory, message.ImageId, message.ImageAlt);
+                UpdateHighlight();
+                return;
+            }
 
             MouseEnter += (sender, args) => { copyBtn.Opacity = 0.9; copyBtn.IsHitTestVisible = true; };
             MouseLeave += (sender, args) => { copyBtn.Opacity = 0; copyBtn.IsHitTestVisible = false; };
@@ -591,6 +601,7 @@ namespace CollaborationChatPreview
             }
 
             speaker.Margin = new Thickness(2, 0, 2, compact ? 3 : 4);
+            if (!string.IsNullOrEmpty(message.ImageId)) return;
             if (finalAccentBar == null)
                 bubble.Padding = compact ? new Thickness(9, 6, 9, 6) : new Thickness(12, 9, 12, 9);
             else
@@ -605,7 +616,7 @@ namespace CollaborationChatPreview
 
         public void Render(bool force = false, bool streamingPlain = false)
         {
-            if (kind == BubbleKind.SystemEvent || kind == BubbleKind.DispatchCard) return;
+            if (kind == BubbleKind.SystemEvent || kind == BubbleKind.DispatchCard || !string.IsNullOrEmpty(message.ImageId)) return;
             string source = message.Text ?? "";
             if (kind == BubbleKind.Progress && progressCollapsed)
             {
