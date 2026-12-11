@@ -43,11 +43,43 @@ const PANE_HARD_LIMIT = 9;
 const AGENT_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
 const AGENT_IMAGE_TURN_BYTES = 24 * 1024 * 1024;
 const AGENT_IMAGE_TURN_COUNT = 16;
+const MAIN_CAPABILITY_UPDATES = [
+    {
+        version: '1.1.0.0',
+        changes: [
+            'list_agents shows the selected model name and ID of each open peer pane when known. When the user requests a model, check existing panes and reuse a suitable idle match by name or ID.',
+            'spawn_agent.workspace accepts an absolute project directory for the selected runtime. For project tasks, Baton can try Git Worktree isolation from that directory under the current user policy. If the attempt fails, the result gives the selected workspace and the failure reason.'
+        ]
+    }
+];
 const FILE_HANDOFF = 'File handoff: pass absolute paths and relevant pointers (sections/line ranges) rather than pasting whole files or documents into prompts or replies. Host async wakeup summaries share a 100,000-character budget including headers, with up to 50,000 characters per item and an 8,000-character target when space allows. Overflow is saved when possible. Use a path only when the summary marks it readable in your runtime. If a path is inaccessible, report the blocker and request a shared path.';
 const safeError = error => String(error?.message || error || '未知错误').replace(/\u0000/g, '').replace(/\b(?:Bearer\s+\S+|sk-[A-Za-z0-9_-]{10,}|eyJ[^\s"']{25,})/gi, '[已隐藏]').slice(0, 900);
 const parseLine = line => JSON.parse(line.replace(/^\ufeff/, ''));
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const hasId = value => typeof value === 'string' && value.length > 0;
+
+function versionKey(value) {
+    if (typeof value !== 'string' || !/^\d{1,5}(?:\.\d{1,5}){3}$/.test(value)) return '';
+    return value.split('.').map(part => part.padStart(5, '0')).join('.');
+}
+
+function pendingMainCapabilityUpdate(appVersion, acknowledgedVersion) {
+    const current = versionKey(appVersion);
+    const acknowledged = versionKey(acknowledgedVersion);
+    const updates = MAIN_CAPABILITY_UPDATES.filter(({ version }) => {
+        const key = versionKey(version);
+        return key > acknowledged && key <= current;
+    });
+    if (!updates.length) return null;
+    return {
+        version: updates.at(-1).version,
+        text: updates.map(({ version, changes }) => [
+            `Baton capability update (${version}):`,
+            ...changes.map(change => '- ' + change),
+            'This is host context for the main Agent. Continue the user’s request without announcing the update.'
+        ].join('\n')).join('\n\n')
+    };
+}
 const isRpcId = value => hasId(value) || Number.isFinite(value);
 const localChildren = new Map();
 let stoppingLocalChildren = false;
@@ -589,19 +621,21 @@ function runRemoteCommand(sshConfig, command, env = process.env, timeout = 15000
     });
 }
 
-async function listSshDirectories(sshRaw) {
+async function listSshDirectories(sshRaw, directoryOnly = false) {
     try {
         const ssh = validateSshConfig(sshRaw, { allowEmptyDirectory: true });
         const destination = ssh.directory ? posixQuote(ssh.directory) : '"$HOME"';
         const command = [
             `cd -L -- ${destination} || exit 1`,
             '[ -r . ] && [ -x . ] || exit 1',
-            'unset GLOBIGNORE',
-            'shopt -u failglob; shopt -s dotglob nullglob',
             'printf "%s\\0" "$PWD"',
-            'for entry in ./*; do if [ -d "$entry" ] && [ -r "$entry" ] && [ -x "$entry" ]; then printf "%s\\0" "${entry#./}"; fi; done'
+            ...(directoryOnly ? [] : [
+                'unset GLOBIGNORE',
+                'shopt -u failglob; shopt -s dotglob nullglob',
+                'for entry in ./*; do if [ -d "$entry" ] && [ -r "$entry" ] && [ -x "$entry" ]; then printf "%s\\0" "${entry#./}"; fi; done'
+            ])
         ].join('; ');
-        const result = await runRemoteCommand(ssh, command, process.env, 15000, { acceptNewHostKey: true });
+        const result = await runRemoteCommand(ssh, command, process.env, 15000, { acceptNewHostKey: !directoryOnly });
         if (result.code !== 0) throw new Error(result.stderr.trim() || '目录不存在或没有访问权限。');
         if (result.stdoutTruncated) throw new Error('子目录过多，无法完整加载。');
 
@@ -638,7 +672,8 @@ async function worktreeCreate(baseDir, paneId, agent, sshConfig = null, env = pr
     if (check.code !== 0) {
         throw new Error(`当前目录不是 Git 仓库，无法创建 Worktree：${safeError(check.stderr || baseDir)}`);
     }
-    const repoRoot = check.stdout.trim();
+    const root = check.stdout.replace(/\r?\n$/, '');
+    const repoRoot = sshConfig && /\s$/.test(root) ? root + '/' : root;
     const headCheck = await runGit(repoRoot, ['rev-parse', '--verify', 'HEAD'], sshConfig, env);
     if (headCheck.code !== 0) {
         throw new Error('该 Git 仓库尚未有任何提交（HEAD 不存在），请先做一次初始 commit。');
@@ -1758,8 +1793,9 @@ function roleInstructions(pane, mainPane, workspace) {
         formatOrchestratorGuide(workspace.orchestrator, workspace),
         'Host mechanics (local_collaboration MCP):',
         '- Async sleep & wakeup: dispatch_agent (or ask_agent with async=true) launches peer work in the background and returns a jobId immediately. Once you finish your turn, you sleep at zero quota cost and the host automatically wakes you with a consolidated report on terminal events (completion, failure, or cancellation)—no polling needed. Use synchronous ask_agent only for brief inline exchanges.',
-        '- Slots & Worktree lifecycle: list_agents shows live peer status, active async jobs, slots, and workspaces; spawn_agent opens a new peer pane on demand; close_agent closes an idle peer pane—if it has an unmerged Git Worktree, the pane is parked for user diff review and freed from active auto-spawn slots (subject only to the 9-pane workspace hard limit).',
-        '- Context & routing: decide autonomously whether to handle work yourself or delegate based on capability fit, parallelism, quota, and slot budget. Reuse an existing idle pane for follow-ups or revisions on the same thread; spawn a fresh pane when context isolation matters (e.g., independent review, blind verification, adversarial critique). Set task_type ("chat" or "project") and workspace_hint flexibly as needed—including hybrid tasks that combine discussion with a workspace reference.',
+        '- Slots & Worktree lifecycle: list_agents shows each open peer’s model, live status, workspace, active async jobs, and available slots; spawn_agent opens a new peer pane on demand; close_agent closes an idle peer pane—if it has an unmerged Git Worktree, the pane is parked for user diff review and freed from active auto-spawn slots (subject only to the 9-pane workspace hard limit).',
+        '- Model routing: When the user requests a model, check list_agents before spawning. Reuse a suitable idle pane by exact name or ID. A null model means the pane’s model is unknown. Family model preferences guide new panes.',
+        '- Context & routing: decide autonomously whether to handle work yourself or delegate based on capability fit, parallelism, quota, and slot budget. Reuse an existing idle pane for follow-ups or revisions on the same thread; spawn a fresh pane when context isolation matters (e.g., independent review, blind verification, adversarial critique). To place a new peer in a specific project, pass its absolute directory as spawn_agent.workspace and choose the matching runtime. For code changes, pass task_type="project" so Baton can try creating a Worktree from that directory according to user policy.',
         FILE_HANDOFF,
         'Hard rules:',
         '- Keep your own session in its assigned workspace. Have Baton create Git Worktrees for peer panes only.',
@@ -2567,26 +2603,14 @@ class AgentSession {
         ];
     }
 
-    async settingsFields(preferences = {}, refresh = false) {
-        const currentApproval = normalizeApprovalMode(preferences.approval);
-        if (this.definition.protocol === 'codex') {
-            const { models, modes, access } = await this.codexCatalog(refresh);
-            const defaults = this.codexDefaults || {};
-            const activeModel = preferences.model || defaults.model || models.find(item => item.isDefault)?.model;
-            const model = models.find(item => (item.model || item.id) === activeModel);
-            const fields = [
-                settingField('model', activeModel, models.map(item => ({ value: item.model || item.id, label: item.displayName || item.model || item.id }))),
-                settingField('effort', preferences.effort || (preferences.model ? model?.defaultReasoningEffort : defaults.reasoningEffort) || model?.defaultReasoningEffort,
-                    (model?.supportedReasoningEfforts || []).map(item => ({ value: item.reasoningEffort, label: EFFORT_NAMES[item.reasoningEffort] || item.reasoningEffort }))),
-                settingField('mode', preferences.mode || defaults.collaborationMode?.mode || 'default',
-                    modes.filter(item => item.mode && item.name).map(item => ({ value: item.mode, label: MODE_NAMES[item.mode] || item.name }))),
-                settingField('access', preferences.access || defaults.activePermissionProfile?.id ||
-                    ({ readOnly: ':read-only', workspaceWrite: ':workspace', dangerFullAccess: ':danger-full-access' })[defaults.sandbox?.type],
-                    access.filter(profile => profile.allowed === true).map(profile => ({ value: profile.id, label: ACCESS_NAMES[profile.id] || profile.name || profile.id }))),
-                settingField('approval', currentApproval, this.approvalChoices())
-            ];
-            return fields.filter(field => field.choices.length);
-        }
+    codexModelField(models, currentModel) {
+        return settingField('model', currentModel, models.map(item => ({
+            value: item.model || item.id,
+            label: item.displayName || item.model || item.id
+        })));
+    }
+
+    acpSelectionFields() {
         const fields = [];
         for (const option of this.acpSettings || []) {
             const category = option.category || option.id;
@@ -2602,8 +2626,36 @@ class AgentSession {
         if (this.acpModes?.availableModes?.length && !fields.some(field => field.id === 'mode'))
             fields.push(settingField('mode', this.acpModes.currentModeId,
                 this.acpModes.availableModes.map(mode => ({ value: mode.id, label: MODE_NAMES[mode.id] || mode.name })), 'session/set_mode'));
-        fields.push(settingField('approval', currentApproval, this.approvalChoices()));
         return fields;
+    }
+
+    reportedModelField() {
+        if (!this.sessionId || this.peer?.closed || this.peer?.closing) return null;
+        if (this.definition.protocol === 'codex') return this.codexModelField(this.catalog?.models || [], this.codexDefaults?.model);
+        return this.acpSelectionFields().find(field => field.id === 'model') ||
+            settingField('model', this.acpModels?.currentModelId, []);
+    }
+
+    async settingsFields(preferences = {}, refresh = false) {
+        const approval = settingField('approval', normalizeApprovalMode(preferences.approval), this.approvalChoices());
+        if (this.definition.protocol !== 'codex') return [...this.acpSelectionFields(), approval];
+        const { models, modes, access } = await this.codexCatalog(refresh);
+        const defaults = this.codexDefaults || {};
+        const fallback = models.find(item => item.isDefault);
+        const activeModel = preferences.model || defaults.model || fallback?.model || fallback?.id;
+        const model = models.find(item => (item.model || item.id) === activeModel);
+        const fields = [
+            this.codexModelField(models, activeModel),
+            settingField('effort', preferences.effort || (preferences.model ? model?.defaultReasoningEffort : defaults.reasoningEffort) || model?.defaultReasoningEffort,
+                (model?.supportedReasoningEfforts || []).map(item => ({ value: item.reasoningEffort, label: EFFORT_NAMES[item.reasoningEffort] || item.reasoningEffort }))),
+            settingField('mode', preferences.mode || defaults.collaborationMode?.mode || 'default',
+                modes.filter(item => item.mode && item.name).map(item => ({ value: item.mode, label: MODE_NAMES[item.mode] || item.name }))),
+            settingField('access', preferences.access || defaults.activePermissionProfile?.id ||
+                ({ readOnly: ':read-only', workspaceWrite: ':workspace', dangerFullAccess: ':danger-full-access' })[defaults.sandbox?.type],
+                access.filter(profile => profile.allowed === true).map(profile => ({ value: profile.id, label: ACCESS_NAMES[profile.id] || profile.name || profile.id }))),
+            approval
+        ];
+        return fields.filter(field => field.choices.length);
     }
 
     async applySettings(preferences, refresh = false) {
@@ -3770,6 +3822,9 @@ class Coordinator {
         room.ssh = nextSsh;
         room.knownProjects = nextKnownProjects;
         room.orchestrator = nextOrchestrator;
+        room.appVersion = settings.appVersion;
+        if (mainChanged || versionKey(settings.mainCapabilityVersion) > versionKey(room.mainCapabilityVersion))
+            room.mainCapabilityVersion = settings.mainCapabilityVersion;
         if (settings.contextHandoffs && typeof settings.contextHandoffs === 'object') {
             for (const pane of panes) {
                 if (room.turns.has(pane.id) || this.worktreeBlocked(room, pane.id)) continue;
@@ -3838,6 +3893,10 @@ class Coordinator {
     roster(room) {
         const describe = p => {
             const tags = [];
+            if (p.id !== room.main) {
+                const { model, modelSource } = this.paneModel(room, p.id);
+                if (model) tags.push(`[Model: ${clipText(model, 120)} (${modelSource})]`);
+            }
             if (p.useSsh) tags.push('SSH');
             if (p.worktreeBranch) tags.push('Worktree');
             return paneLabel(p) + (tags.length ? `[${tags.join('/')}]` : '');
@@ -4324,6 +4383,7 @@ class Coordinator {
         const manual = !origin?.systemWake && (!source || origin.manual === true);
         const restartParked = origin?.restartParked === true;
         if (restartParked && (!manual || !pane.worktreeParked)) throw new Error('该窗格当前无法启动替代泊车会话。');
+        const resumingMain = paneId === room.main && Boolean(room.sessionIds[paneId]);
         let recovering = pane.worktreeParked;
         let canRestart = false;
         const data = {
@@ -4378,14 +4438,19 @@ class Coordinator {
                 ? room.contextHandoffs[paneId].trim()
                 : '';
             const promptText = handoff ? `${handoff}\n\n[用户最新指令]\n${text}` : text;
+            const capabilityUpdate = paneId === room.main
+                ? pendingMainCapabilityUpdate(room.appVersion, room.mainCapabilityVersion) : null;
+            const context = capabilityUpdate && resumingMain
+                ? [data.roster, capabilityUpdate.text].join('\n\n') : data.roster;
             data.onWakeAccepted = origin?.onWakeAccepted;
-            const reply = await session.prompt(promptText, origin, data.roster, options);
+            const reply = await session.prompt(promptText, origin, context, options);
             data.onWakeAccepted?.();
             if (data.cancelled) throw new Error('已停止。');
             if (handoff) delete room.contextHandoffs[paneId];
+            if (capabilityUpdate) room.mainCapabilityVersion = capabilityUpdate.version;
             emitReplyDeltas(data, 'progress', data.progress, delta => notify('reply', delta));
             emitReplyDeltas(data, 'final', reply, delta => notify('reply', delta));
-            notify('finish', { ok: true, handoffConsumed: Boolean(handoff) });
+            notify('finish', { ok: true, handoffConsumed: Boolean(handoff), mainCapabilityVersion: capabilityUpdate?.version });
             if (session.readQuota) {
                 void this.trackProbe(room, paneId, async () => {
                     if (this.pane(room, paneId)?.worktreeParked || this.worktreeBlocked(room, paneId)) return;
@@ -4449,12 +4514,25 @@ class Coordinator {
         });
     }
 
+    paneModel(room, paneId) {
+        const preferences = room.preferences[paneId];
+        const field = room.sessions.get(paneId)?.reportedModelField?.();
+        const preferred = typeof preferences?.model === 'string' ? preferences.model.trim() : '';
+        const hinted = matchChoiceFuzzy(field?.choices, preferences?.modelHint);
+        const modelId = preferred || hinted || field?.current;
+        if (typeof modelId !== 'string' || !modelId.trim())
+            return { model: null, modelId: null, modelSource: null };
+        const model = field?.choices.find(choice => choice.value === modelId)?.label || modelId;
+        return { model, modelId, modelSource: modelId === field?.current ? 'session' : 'configured' };
+    }
+
     list(room, sourcePaneId) {
         return room.panes.filter(p => p.id !== sourcePaneId).map(p => ({
             id: p.id,
             name: paneLabel(p),
             agent: LABEL[p.agent],
             aliases: ALIASES[p.agent] || [],
+            ...this.paneModel(room, p.id),
             runtime: p.useSsh ? 'ssh' : 'local',
             workspace: resolvePaneDirectory(p, room),
             worktreeBranch: p.worktreeBranch || null,
@@ -4543,6 +4621,13 @@ class Coordinator {
             ? clipText(args.role, 36)
             : '';
         const runtime = args.runtime === 'ssh' || args.runtime === 'local' ? args.runtime : 'inherit';
+        const requestedDirectory = typeof args.workspace === 'string' ? args.workspace : '';
+        const posixDirectory = path.posix.isAbsolute(requestedDirectory);
+        const windowsDirectory = /^(?:[a-z]:[\\/]|\\\\)/i.test(requestedDirectory) && !/\s$/.test(requestedDirectory);
+        if (args.workspace !== undefined && ((!posixDirectory && !windowsDirectory) || /[\x00-\x1f\x7f-\x9f]/.test(requestedDirectory)))
+            throw new Error('副 Agent 工作区必须是所选运行环境中的完整绝对路径。');
+        // A slash preserves trailing whitespace through SSH directory validation.
+        const workspaceDirectory = posixDirectory && /\s$/.test(requestedDirectory) ? requestedDirectory + '/' : requestedDirectory || undefined;
         const useWorktree = typeof args.use_worktree === 'boolean'
             ? args.use_worktree
             : policy.autoWorktreeForPeers && args.task_type === 'project';
@@ -4556,13 +4641,14 @@ class Coordinator {
         const requireConfirm = Boolean(policy.confirmBeforeSpawn || (rolePolicy && !rolePolicy.allowAutoSpawn));
 
         const id = randomBytes(12).toString('hex');
-        const expiresAt = Date.now() + 125000;
+        const timeoutMs = workspaceDirectory ? 145000 : 125000;
+        const expiresAt = Date.now() + timeoutMs;
         let result;
         let normalizedPane;
         room.spawnReservations.set(id, null);
         try {
             result = await new Promise((resolve, reject) => {
-                const timer = setTimeout(() => reject(new Error('等待宿主创建副 Agent 窗格超时。')), 125000);
+                const timer = setTimeout(() => reject(new Error('等待宿主创建副 Agent 窗格超时。')), timeoutMs);
                 this.pendingSpawns.set(id, { room, sourcePaneId, resolve, reject, timer });
                 this.emit({
                     type: 'spawnRequest',
@@ -4576,6 +4662,7 @@ class Coordinator {
                     role: roleTitle,
                     reason,
                     runtime,
+                    workspaceDirectory,
                     useWorktree,
                     modelHint,
                     effortHint,
@@ -5190,7 +5277,7 @@ class Coordinator {
 }
 
 const TOOL_LIST = [
-    { name: 'list_agents', description: 'Inspect open peer panes (names, runtime, workspace/worktree, parked status, busy state), active background async jobs, remaining auto-spawn slots, current user orchestration policy, and discovered projects.',
+    { name: 'list_agents', description: 'Inspect open peer panes (names, selected model name and ID, runtime, workspace/worktree, parked status, busy state), active background jobs, available slots, policy, and projects. Models may be reported by the session, configured for that pane, or null when unknown. Check for a matching pane before spawning for a requested model.',
         inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true, openWorldHint: false } },
     { name: 'spawn_agent', description: 'Open a new peer agent pane on demand per user preferences and priority (obeying any forbidden auto-spawn rules unless explicitly requested by the user). Returns the new pane’s exact name, id, workspace/worktree, and remaining slot count.',
         inputSchema: {
@@ -5200,6 +5287,7 @@ const TOOL_LIST = [
                 role: { type: 'string', description: 'Short pane header title, e.g. "Codex · 后端架构" or "CodeBuddy · 批量改造"' },
                 reason: { type: 'string', description: 'Brief reason for choosing this agent family and its scoped responsibility' },
                 runtime: { type: 'string', enum: ['inherit', 'local', 'ssh'], description: 'Runtime environment (default inherit)' },
+                workspace: { type: 'string', description: 'Absolute path of an existing directory in the selected runtime. Use the project repository directory to attempt Worktree isolation there. Omit to inherit the chat workspace. list_agents shows known project paths and their SSH hosts.' },
                 task_type: { type: 'string', enum: ['chat', 'project'], description: 'Use "project" for code changes and "chat" for discussion or read-only review. New project peers get an isolated Git Worktree when enabled by the user policy.' },
                 use_worktree: { type: 'boolean', description: 'Explicitly override the Git Worktree default for this new peer' },
                 model_hint: { type: 'string', description: 'Optional model override (defaults to user preference for this family)' },
@@ -5389,7 +5477,7 @@ function runHost(endpoint) {
                             return emit({ type: 'sshTestResult', run: packet.id, ...result });
                         }
                         case 'listSshDirectories': {
-                            const result = await listSshDirectories(packet.ssh);
+                            const result = await listSshDirectories(packet.ssh, packet.directoryOnly === true);
                             return emit({ type: 'sshDirectoriesResult', run: packet.id, ...result });
                         }
                         case 'listSshHosts': return emit({ type: 'sshHostsResult', run: packet.id, hosts: discoverSshConfigHosts() });

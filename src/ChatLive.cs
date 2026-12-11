@@ -221,16 +221,7 @@ namespace CollaborationChatPreview
                 canApplyAll,
                 (draft, callback) => RequestSsh("testSsh", draft, dialogRequests, packet =>
                     callback(ReadFlag(packet, "ok"), Read(packet, "text"), Read(packet, "detectedDirectory"))),
-                (draft, callback) => RequestSsh("listSshDirectories", draft, dialogRequests, packet =>
-                {
-                    object value;
-                    string directory = Read(packet, "directory");
-                    if (ReadFlag(packet, "ok") && !string.IsNullOrEmpty(directory) && packet.TryGetValue("folders", out value) && value is System.Collections.IEnumerable)
-                    {
-                        callback(directory, ((System.Collections.IEnumerable)value).OfType<string>().ToArray(), null);
-                    }
-                    else callback(null, null, Read(packet, "text") ?? "无法读取远端目录。");
-                }),
+                (draft, callback) => ListSshDirectories(draft, dialogRequests, callback),
                 (saved, applyAll) =>
                 {
                     SshConfig stored = saved.IsConfigured ? saved.Clone() : null;
@@ -258,18 +249,35 @@ namespace CollaborationChatPreview
                     ScheduleAutoConnect();
                 },
                 preselectHost,
-                () =>
-                {
-                    foreach (string runId in dialogRequests)
-                    {
-                        CancelRequestTimeout("ssh:" + runId);
-                        sshCallbacks.Remove(runId);
-                    }
-                });
+                () => CancelSshRequests(dialogRequests));
             dialog.Show();
         }
 
-        private void RequestSsh(string type, SshConfig draft, HashSet<string> dialogRequests, Action<IDictionary<string, object>> callback)
+        private void ListSshDirectories(SshConfig draft, HashSet<string> dialogRequests, Action<string, string[], string> callback,
+            bool directoryOnly = false)
+        {
+            RequestSsh("listSshDirectories", draft, dialogRequests, packet =>
+            {
+                object value;
+                string directory = Read(packet, "directory");
+                if (ReadFlag(packet, "ok") && !string.IsNullOrEmpty(directory) && packet.TryGetValue("folders", out value) && value is System.Collections.IEnumerable)
+                    callback(directory, ((System.Collections.IEnumerable)value).OfType<string>().ToArray(), null);
+                else callback(null, null, Read(packet, "text") ?? "无法读取远端目录。");
+            }, directoryOnly);
+        }
+
+        private void CancelSshRequests(HashSet<string> dialogRequests)
+        {
+            foreach (string runId in dialogRequests)
+            {
+                CancelRequestTimeout("ssh:" + runId);
+                sshCallbacks.Remove(runId);
+            }
+            dialogRequests.Clear();
+        }
+
+        private void RequestSsh(string type, SshConfig draft, HashSet<string> dialogRequests, Action<IDictionary<string, object>> callback,
+            bool directoryOnly = false)
         {
             string runId = Guid.NewGuid().ToString("N");
             string timerKey = "ssh:" + runId;
@@ -284,7 +292,7 @@ namespace CollaborationChatPreview
                 new Dictionary<string, object> { { "text", "SSH 请求超时（20s）。" } }));
             try
             {
-                bridge.Send(new { type, id = runId, ssh = new { host = draft.Host, port = draft.Port, directory = draft.Directory } });
+                bridge.Send(new { type, id = runId, ssh = new { host = draft.Host, port = draft.Port, directory = draft.Directory }, directoryOnly });
             }
             catch (Exception error)
             {
@@ -823,25 +831,19 @@ namespace CollaborationChatPreview
                     SetPaneRuntime(pane, true);
                 }, pane.Data.UseSsh);
                 menu.Items.Add(new Separator());
-                AddMenuItem(menu, pane.Data.UseSsh ? "手动指定此窗格 SSH / WSL 目录…" : "手动指定此窗格本机目录…",
+                AddMenuItem(menu, pane.Data.UseSsh ? "浏览远端工作区…" : "浏览本机工作区…",
                     () => ChoosePaneDirectory(pane));
+                if (pane.Data.UseSsh)
+                    AddMenuItem(menu, "输入远端路径…", () => EnterPaneSshDirectory(pane));
                 if (!string.IsNullOrWhiteSpace(pane.Data.WorkingDirectory))
                     AddMenuItem(menu, pane.Data.IsMain ? "恢复使用对话默认目录" : "恢复跟随主 Agent 工作区",
                         () => SetPaneDirectory(pane, null));
 
-                var candidates = AllKnownProjects().Where(p => p.UseSsh == pane.Data.UseSsh).Take(6).ToList();
-                if (candidates.Count > 0)
-                {
-                    menu.Items.Add(new Separator());
-                    menu.Items.Add(SurfaceMenus.SectionMenuItem("快速切换常用项目（自动发现）"));
-                    foreach (KnownProject proj in candidates)
-                    {
-                        KnownProject target = proj;
-                        string label = target.Name + "  (" + target.Path + ")";
-                        bool selected = string.Equals(effectiveDir, target.Path, pane.Data.UseSsh ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase);
-                        AddMenuItem(menu, label, () => SetPaneDirectory(pane, target.Path), selected);
-                    }
-                }
+                var candidates = AllKnownProjects().Where(p => p.UseSsh == pane.Data.UseSsh &&
+                    (!p.UseSsh || (ssh != null && (string.IsNullOrEmpty(p.SshHost) ||
+                        string.Equals(p.SshHost, ssh.Host, StringComparison.OrdinalIgnoreCase))))).Take(10).ToList();
+                AddKnownProjectItems(menu, candidates, project => SetPaneDirectory(pane, project.Path), true,
+                    project => string.Equals(effectiveDir, project.Path, project.UseSsh ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase));
                 List<DiscoveredSshHost> discoveredHosts = SshConfigDiscovery.DiscoverFromEnvironment();
                 if (discoveredHosts.Count > 0)
                 {
@@ -875,30 +877,61 @@ namespace CollaborationChatPreview
 
         private void ChoosePaneDirectory(PaneView pane)
         {
-            if (pane.Data.UseSsh)
+            string current = EffectiveDirectoryForPane(pane.Data);
+            if (!pane.Data.UseSsh)
             {
-                string current = EffectiveDirectoryForPane(pane.Data) ?? "/home/";
-                string entered = SurfaceDialog.PromptText(this, "指定 " + pane.Name + " 的 SSH / WSL 目录",
-                    "填写该窗格在远端 / WSL 中使用的完整 Linux 绝对路径（以 / 开头）：", current, "保存", "取消");
-                if (entered == null) return;
-                if (string.IsNullOrWhiteSpace(entered) || !entered.StartsWith("/", StringComparison.Ordinal))
-                {
-                    SetStatus("远端路径必须是以 / 开头的 Linux 绝对路径。");
-                    ShowToast("远端路径必须是以 / 开头的 Linux 绝对路径。", "warn");
-                    return;
-                }
-                SetPaneDirectory(pane, entered);
+                string local = NativeFolderPicker.PickFolder(this, "选择 " + pane.Name + " 使用的本机工作区目录", current);
+                if (local != null) SetPaneDirectory(pane, local);
+                return;
             }
-            else
+
+            SshConfig ssh = EffectiveSsh();
+            if (ssh == null || string.IsNullOrWhiteSpace(ssh.Host))
             {
-                string current = EffectiveDirectoryForPane(pane.Data);
-                string picked = NativeFolderPicker.PickFolder(this, "选择 " + pane.Name + " 使用的本机工作区目录", current);
-                if (!string.IsNullOrWhiteSpace(picked)) SetPaneDirectory(pane, picked);
+                SetStatus("请先配置此对话的 SSH / WSL 主机。");
+                return;
             }
+            SshConfig draft = ssh.Clone();
+            draft.Directory = current ?? "";
+            var dialogRequests = new HashSet<string>(StringComparer.Ordinal);
+            string selected;
+            try
+            {
+                selected = SshConfigDialog.PickFolder(this, draft,
+                    (target, callback) => ListSshDirectories(target, dialogRequests, callback));
+            }
+            finally { CancelSshRequests(dialogRequests); }
+            if (selected != null) SetPaneDirectory(pane, selected);
+        }
+
+        private void EnterPaneSshDirectory(PaneView pane)
+        {
+            string entered = SurfaceDialog.PromptText(this, "指定 " + pane.Name + " 的 SSH / WSL 目录",
+                "填写该窗格使用的 Linux 绝对路径。", EffectiveDirectoryForPane(pane.Data), "保存", "取消");
+            if (entered == null) return;
+            if (!entered.StartsWith("/", StringComparison.Ordinal) || entered.Any(char.IsControl))
+            {
+                SetStatus("远端路径必须是以 / 开头的 Linux 绝对路径。");
+                ShowToast("远端路径必须是以 / 开头的 Linux 绝对路径。", "warn");
+                return;
+            }
+            SetPaneDirectory(pane, entered);
         }
 
         private void SetPaneDirectory(PaneView pane, string directory)
         {
+            if (FindPaneById(pane.PaneId) != pane || pane.Data.HasWorktree || !string.IsNullOrEmpty(pane.Data.SessionId) ||
+                connectionRun != null || WorktreeBusy(pane.PaneId))
+            {
+                SetStatus("当前窗格正在运行或已绑定会话，无法更改工作区。");
+                return;
+            }
+            if (!pane.Data.UseSsh && !string.IsNullOrWhiteSpace(directory) && !Directory.Exists(directory))
+            {
+                SetStatus("目录不存在：" + directory);
+                ShowToast("目录不存在：" + directory, "warn");
+                return;
+            }
             pane.Data.WorkingDirectory = string.IsNullOrWhiteSpace(directory) ? null : directory.Trim();
             connectionResults.Remove(pane.PaneId);
             RefreshAllRuntimeCaptions();
@@ -1325,28 +1358,32 @@ namespace CollaborationChatPreview
             menu.Items.Add(new Separator());
             AddMenuItem(menu, "配置 SSH / WSL 远程目录…", OpenSshConfigDialog);
 
-            var recent = AllKnownProjects().Take(10).ToList();
-            if (recent.Count > 0)
-            {
-                menu.Items.Add(new Separator());
-                menu.Items.Add(SurfaceMenus.SectionMenuItem("常用项目"));
-                foreach (KnownProject proj in recent)
-                {
-                    KnownProject target = proj;
-                    string tag = target.UseSsh ? ("SSH" + (string.IsNullOrEmpty(target.SshHost) ? "" : "·" + target.SshHost)) : "本机";
-                    var item = new MenuItem
-                    {
-                        Header = target.Name,
-                        InputGestureText = tag,
-                        ToolTip = target.Path + (target.Source == "codex" ? "\n(自动发现自 Codex)" : "\n(最近使用)"),
-                        IsEnabled = changeable,
-                        Foreground = menu.Foreground
-                    };
-                    item.Click += (sender, args) => ApplyKnownProject(target);
-                    menu.Items.Add(item);
-                }
-            }
+            AddKnownProjectItems(menu, AllKnownProjects().Take(10).ToList(), ApplyKnownProject, changeable);
             menu.IsOpen = true;
+        }
+
+        private static void AddKnownProjectItems(ContextMenu menu, List<KnownProject> projects,
+            Action<KnownProject> apply, bool enabled, Func<KnownProject, bool> isSelected = null)
+        {
+            if (projects.Count == 0) return;
+            menu.Items.Add(new Separator());
+            menu.Items.Add(SurfaceMenus.SectionMenuItem("常用项目"));
+            foreach (KnownProject project in projects)
+            {
+                bool selected = isSelected != null && isSelected(project);
+                var item = new MenuItem
+                {
+                    Header = project.Name,
+                    InputGestureText = project.UseSsh ? ("SSH" + (string.IsNullOrEmpty(project.SshHost) ? "" : "·" + project.SshHost)) : "本机",
+                    ToolTip = project.Path + (project.Source == "codex" ? "\n(自动发现自 Codex)" : "\n(最近使用)"),
+                    IsCheckable = selected,
+                    IsChecked = selected,
+                    IsEnabled = enabled,
+                    Foreground = menu.Foreground
+                };
+                item.Click += (sender, args) => apply(project);
+                menu.Items.Add(item);
+            }
         }
 
         private void ApplyKnownProject(KnownProject project)
@@ -1451,13 +1488,18 @@ namespace CollaborationChatPreview
             SendLive(pane, original, false);
         }
 
-        private void SendLive(PaneView pane, string original, bool restartParked)
+        private void RetryLive(PaneView pane, string original)
+        {
+            SendLive(pane, original, false, retry: true);
+        }
+
+        private void SendLive(PaneView pane, string original, bool restartParked, bool retry = false)
         {
             if (string.IsNullOrEmpty(original)) return;
             if (connectionRun != null) { SetStatus("连接检测正在进行，请稍等。"); return; }
             ChatPane targetPane = null;
             string text = original;
-            if (pane.Data.IsMain && original.Length > 0 && original[0] == '@')
+            if (!retry && pane.Data.IsMain && original[0] == '@')
             {
                 int end;
                 targetPane = MatchMentionedPane(original, pane.Data, out end);
@@ -1476,6 +1518,7 @@ namespace CollaborationChatPreview
             if (worktreeMutations.Contains(receiverId) || handoffPendingPanes.Contains(receiverId)) { SetStatus("正在变更这个窗格的 Git Worktree，请稍等。"); return; }
             if (pendingAgentSettings.ContainsKey(receiverId)) { SetStatus("正在切换这个窗格的设置，请稍等。"); return; }
             bool followingUp = liveTurns.ContainsKey(receiverId) || pendingFollowups.Contains(receiverId);
+            if (retry && followingUp) { SetStatus(receiverView.Name + " 正在回复，请等本轮结束后重试。"); return; }
             if (followingUp && targetPane != null) { SetStatus(receiverView.Name + " 正在回复。可在它的窗格里接着发。"); return; }
             if (targetPane != null && text.Length > 10000) { SetStatus("直接派发的内容最多 10000 个字符。"); return; }
             if (targetPane == null && text.Length > 12000) { SetStatus("每次发送最多 12000 个字符，长文还在输入框里。"); return; }
@@ -1510,7 +1553,7 @@ namespace CollaborationChatPreview
                     restartParked,
                     text
                 });
-                if (!restartParked) pane.Composer.Clear();
+                if (!restartParked && !retry) pane.Composer.Clear();
                 SetStatus((followingUp ? "正在提交插话给 " : "正在连接 ") + receiverView.Name);
             }
             catch (Exception error)
@@ -1621,6 +1664,8 @@ namespace CollaborationChatPreview
             {
                 id = workspace.Id,
                 main = MainPane.Id,
+                appVersion = typeof(ChatWindow).Assembly.GetName().Version.ToString(),
+                mainCapabilityVersion = MainPane.MainCapabilityVersion,
                 directory = DirectoryForTurn(),
                 ssh = ssh != null && ssh.IsConfigured ? new { host = ssh.Host, port = ssh.Port, directory = ssh.Directory } : null,
                 panes = panesPayload.ToArray(),
@@ -1918,13 +1963,13 @@ namespace CollaborationChatPreview
             }
             if (type == "start")
             {
+                bool isSystemWake = ReadFlag(packet, "systemWake");
                 pane.ClearAgentQuestions();
-                pane.BeginReplyStream();
+                pane.BeginReplyStream(isSystemWake ? null : text);
                 liveTurns[paneId] = run;
                 connectionResults.Remove(paneId);
                 UpdateConnectButton();
                 pane.SetBusy(true);
-                bool isSystemWake = ReadFlag(packet, "systemWake");
                 bool isReplacement = ReadFlag(packet, "restartParked");
                 if (ReadFlag(packet, "manual") && !isReplacement && pane.Data.WorktreeParked && !string.IsNullOrWhiteSpace(text))
                     recoveryInputs[paneId] = text;
@@ -2042,11 +2087,14 @@ namespace CollaborationChatPreview
                 recoveryInputs.Remove(paneId);
                 if (success && ReadFlag(packet, "handoffConsumed"))
                     pane.Data.PendingContextHandoff = null;
+                string capabilityVersion = Read(packet, "mainCapabilityVersion");
+                if (success && pane.Data.IsMain && !string.IsNullOrEmpty(capabilityVersion))
+                    pane.Data.MainCapabilityVersion = capabilityVersion;
                 paneLivePhases.Remove(paneId);
                 liveTurns.Remove(paneId);
                 pane.ClearAgentQuestions(run);
                 UpdateConnectButton();
-                pane.FinishStream(success);
+                string retryText = pane.FinishStream(success);
                 pane.SetBusy(pendingFollowups.Contains(paneId));
                 pane.FinishRunStatus(success, cancelled, success ? null : text);
                 if (success)
@@ -2061,7 +2109,7 @@ namespace CollaborationChatPreview
                 else
                 {
                     pane.SetActivity(cancelled ? "已停止" : "失败", cancelled ? "AttentionBrush" : "ErrorBrush");
-                    Append(pane, text, "连接状态", false);
+                    Append(pane, text, "连接状态", false, retryText: cancelled ? null : retryText);
                     if (!cancelled && !string.IsNullOrWhiteSpace(text))
                         ShowToast(pane.Name + "：" + text, "error");
                 }
@@ -2166,14 +2214,14 @@ namespace CollaborationChatPreview
             recoveryInputs.Remove(paneId);
             paneLivePhases.Remove(paneId);
             pane.ClearAgentQuestions(run);
-            pane.FinishStream(false);
+            string retryText = pane.FinishStream(false);
             pane.SetBusy(false);
             pane.SetActivity("协议错误", "ErrorBrush");
             pane.FinishRunStatus(false, false, reason);
             CollaborationExchange item = LastExchange(paneId);
             if (item != null && item.Id == run) item.Status = "failed";
             UpdateConnectButton();
-            Append(pane, reason, "连接状态", false);
+            Append(pane, reason, "连接状态", false, retryText: retryText);
             SetStatus(reason);
             ShowToast(reason, "error");
             BridgeNotify(new { type = "stop", workspace = workspace.Id, pane = paneId, run });
@@ -2221,13 +2269,14 @@ namespace CollaborationChatPreview
         {
             string id = Read(packet, "id");
             if (string.IsNullOrEmpty(id)) return;
+            string workspaceId = Read(packet, "workspace");
             Action<bool, object, Dictionary<string, string>, string, string> reply = (ok, paneObj, prefsObj, text, note) =>
             {
                 BridgeNotify(new
                 {
                     type = "spawnResult",
                     id,
-                    workspace = workspace.Id,
+                    workspace = workspaceId,
                     ok,
                     pane = paneObj,
                     preferences = prefsObj,
@@ -2252,6 +2301,7 @@ namespace CollaborationChatPreview
             string roleTitle = (Read(packet, "role") ?? "").Trim();
             string reason = (Read(packet, "reason") ?? "").Trim();
             string runtime = (Read(packet, "runtime") ?? "inherit").Trim().ToLowerInvariant();
+            string requestedDirectory = Read(packet, "workspaceDirectory");
             bool wantWorktree = ReadFlag(packet, "useWorktree");
             string modelHint = (Read(packet, "modelHint") ?? "").Trim();
             string effortHint = (Read(packet, "effortHint") ?? "").Trim();
@@ -2281,6 +2331,7 @@ namespace CollaborationChatPreview
             {
                 string detail = "模型配置：" + PaneView.AgentName(agent) +
                     "\n运行环境：" + (useSsh ? "SSH / WSL (" + ssh.Host + ")" : "本机 Windows") +
+                    (string.IsNullOrEmpty(requestedDirectory) ? "" : "\n工作区 · " + requestedDirectory) +
                     (string.IsNullOrEmpty(modelHint) ? "" : "\n推荐模型：" + modelHint) +
                     (string.IsNullOrEmpty(effortHint) ? "" : "\n推理强度：" + effortHint) +
                     (wantWorktree ? "\n隔离策略：尝试自动创建独立 Git Worktree" : "");
@@ -2317,7 +2368,6 @@ namespace CollaborationChatPreview
                     return;
                 }
                 useSsh = postSsh.Value;
-                displayName = string.IsNullOrWhiteSpace(roleTitle) ? NextDisplayName(agent) : UniquePaneName(roleTitle);
             }
 
             var prefs = new Dictionary<string, string> { { "approval", approval } };
@@ -2326,12 +2376,69 @@ namespace CollaborationChatPreview
 
             var newPane = new ChatPane
             {
-                Id = NextPaneId(agent),
                 Agent = agent,
-                DisplayName = displayName,
                 UseSsh = useSsh,
                 Preferences = prefs
             };
+            Action<string> create = selectedDirectory =>
+            {
+                newPane.WorkingDirectory = selectedDirectory;
+                CreateSpawnedPane(id, newPane, roleTitle, reason, wantWorktree, (pane, note) =>
+                    reply(true, new
+                    {
+                        id = pane.Id,
+                        agent = pane.Agent.ToString(),
+                        name = PaneView.PaneTitle(pane),
+                        isMain = false,
+                        useSsh = pane.UseSsh,
+                        directory = pane.WorkingDirectory ?? "",
+                        worktreePath = pane.WorktreePath ?? "",
+                        worktreeBranch = pane.WorktreeBranch ?? "",
+                        worktreeBaseDir = pane.WorktreeBaseDir ?? ""
+                    }, prefs, null, note));
+            };
+            if (string.IsNullOrEmpty(requestedDirectory))
+            {
+                create(null);
+                return;
+            }
+            if (!useSsh)
+            {
+                string windowsPath = requestedDirectory.Replace('/', '\\');
+                bool absolute = windowsPath.StartsWith(@"\\", StringComparison.Ordinal) ||
+                    (windowsPath.Length >= 3 && char.IsLetter(windowsPath[0]) && windowsPath[1] == ':' && windowsPath[2] == '\\');
+                if (!absolute || !Directory.Exists(requestedDirectory))
+                    reply(false, null, null, "找不到指定的 Windows 工作区，请在该运行环境中选择有效的绝对路径。", null);
+                else create(requestedDirectory);
+                return;
+            }
+            if (!requestedDirectory.StartsWith("/", StringComparison.Ordinal))
+            {
+                reply(false, null, null, "SSH / WSL 工作区需要以 / 开头的 Linux 绝对路径。", null);
+                return;
+            }
+            SshConfig target = EffectiveSsh().Clone();
+            target.Directory = requestedDirectory;
+            ListSshDirectories(target, new HashSet<string>(StringComparer.Ordinal), (directory, folders, error) =>
+            {
+                string expired = SpawnRejection(packet);
+                SshConfig current = EffectiveSsh();
+                if (expired != null)
+                    reply(false, null, null, expired, null);
+                else if (current == null || !string.Equals(current.Host, target.Host, StringComparison.OrdinalIgnoreCase) || current.Port != target.Port)
+                    reply(false, null, null, "SSH / WSL 连接配置已更改，请重新选择副 Agent 的工作区。", null);
+                else if (error != null)
+                    reply(false, null, null, error, null);
+                else
+                    create(char.IsWhiteSpace(directory[directory.Length - 1]) ? directory + "/" : directory);
+            }, directoryOnly: true);
+        }
+
+        private void CreateSpawnedPane(string id, ChatPane newPane, string roleTitle, string reason, bool wantWorktree,
+            Action<ChatPane, string> reply)
+        {
+            newPane.Id = NextPaneId(newPane.Agent);
+            newPane.DisplayName = string.IsNullOrWhiteSpace(roleTitle) ? NextDisplayName(newPane.Agent) : UniquePaneName(roleTitle);
             workspace.Panes.Add(newPane);
             RememberWorkspace();
             UpdatePanes(false);
@@ -2341,19 +2448,6 @@ namespace CollaborationChatPreview
                 (string.IsNullOrEmpty(reason) ? "" : " · " + reason);
             Append(FindPaneById(MainPane.Id), summaryLog, "协作工具", false);
             SetStatus(summaryLog);
-
-            Func<ChatPane, object> buildPanePayload = p => new
-            {
-                id = p.Id,
-                agent = p.Agent.ToString(),
-                name = PaneView.PaneTitle(p),
-                isMain = false,
-                useSsh = p.UseSsh,
-                directory = p.WorkingDirectory ?? "",
-                worktreePath = p.WorktreePath ?? "",
-                worktreeBranch = p.WorktreeBranch ?? "",
-                worktreeBaseDir = p.WorktreeBaseDir ?? ""
-            };
 
             string baseDir = EffectiveDirectoryForPane(newPane);
             bool canTryWorktree = wantWorktree && createdView != null && !string.IsNullOrWhiteSpace(baseDir);
@@ -2375,15 +2469,16 @@ namespace CollaborationChatPreview
                     }
                     else
                     {
-                        note = "已创建副窗格 " + newPane.DisplayName + "（未创建 Git Worktree：" + (Read(wtPayload, "text") ?? "非 Git 仓库") + "，沿用当前工作区）。";
+                        note = "已创建副窗格 " + newPane.DisplayName + "。工作区为 " + baseDir +
+                            "。未创建 Git Worktree · " + (Read(wtPayload, "text") ?? "未知错误");
                     }
-                    reply(true, buildPanePayload(newPane), prefs, null, note);
+                    reply(newPane, note);
                     if (!wtOk) SyncVisibleAgents();
                 }, id);
                 return;
             }
 
-            reply(true, buildPanePayload(newPane), prefs, null, "已创建副窗格 " + newPane.DisplayName + "。");
+            reply(newPane, "已创建副窗格 " + newPane.DisplayName + "。");
             SyncVisibleAgents();
         }
 
@@ -2446,7 +2541,8 @@ namespace CollaborationChatPreview
             reply(true, msg);
         }
 
-        private void Append(PaneView pane, string text, string speaker, bool outgoing, string targetPaneId = null, string dispatchId = null)
+        private void Append(PaneView pane, string text, string speaker, bool outgoing, string targetPaneId = null,
+            string dispatchId = null, string retryText = null)
         {
             if (pane == null || string.IsNullOrEmpty(text)) return;
             string kind = outgoing ? "user"
@@ -2462,7 +2558,8 @@ namespace CollaborationChatPreview
                 FromUser = outgoing,
                 CreatedAt = DateTime.UtcNow,
                 TargetPaneId = targetPaneId,
-                DispatchId = dispatchId
+                DispatchId = dispatchId,
+                RetryText = retryText
             });
             RememberMessage(pane);
         }
@@ -2507,11 +2604,11 @@ namespace CollaborationChatPreview
                 PaneView pane = FindPaneById(paneId);
                 if (pane != null)
                 {
-                    pane.FinishStream(false);
+                    string retryText = pane.FinishStream(false);
                     pane.SetBusy(false);
                     pane.SetActivity("连接中断", "AttentionBrush");
                     pane.FinishRunStatus(false, false, "本机连接已中断" + suffix);
-                    Append(pane, "本机连接已中断。下一次发送会重新连接。" + suffix, "连接状态", false);
+                    Append(pane, "本机连接已中断。下一次发送会重新连接。" + suffix, "连接状态", false, retryText: retryText);
                 }
                 CollaborationExchange item = LastExchange(paneId);
                 if (item != null && (item.Status == "running" || item.Status == "sending")) item.Status = "failed";

@@ -230,6 +230,72 @@ if (process.argv[2] === 'wire') {
         assert.equal(calls.filter(([id]) => id === 'antigravity-3').length, 1);
     });
 
+    test('list_agents reports each open pane’s selected model and observes native model changes', async () => {
+        const ws = { ...room, main: 'antigravity' };
+        const coordinator = new Coordinator(() => {}, 'fixture');
+        const activeRoom = coordinator.room(ws);
+        activeRoom.turns.set(ws.main, { cancelled: false });
+        const list = async () => {
+            const result = JSON.parse(await coordinator.tool(ws.id, ws.main, 'list_agents', {}));
+            return Object.fromEntries(result.agents.map(pane => [pane.id, pane]));
+        };
+
+        const buddy = new AgentSession(room.panes[3], activeRoom, () => {}, null, () => ({ protocol: 'acp' }));
+        buddy.sessionId = 'buddy-session';
+        buddy.rememberAcpSettings({
+            models: {
+                currentModelId: 'glm-flash',
+                availableModels: [{ modelId: 'glm-flash', name: 'GLM Flash' }]
+            }
+        });
+        activeRoom.sessions.set('workbuddy', buddy);
+        assert.equal((await list()).workbuddy.model, 'GLM Flash');
+
+        buddy.event('session/update', {
+            sessionId: buddy.sessionId,
+            update: {
+                sessionUpdate: 'config_option_update',
+                configOptions: [{
+                    id: 'native-model', category: 'model', type: 'select', currentValue: 'kimi-k3.1-pro',
+                    options: [{ value: 'kimi-k3.1-pro', name: 'Kimi K3.1 Pro' }]
+                }]
+            }
+        });
+        const selected = (await list()).workbuddy;
+        assert.equal(selected.model, 'Kimi K3.1 Pro');
+        assert.equal(selected.modelId, 'kimi-k3.1-pro');
+        assert.equal(selected.modelSource, 'session');
+
+        const codex = new AgentSession(room.panes[0], activeRoom, () => {}, null, () => ({ protocol: 'codex' }));
+        codex.sessionId = 'codex-session';
+        codex.codexDefaults = { model: 'gpt-sol' };
+        codex.catalog = { models: [{ model: 'gpt-sol', displayName: 'GPT Sol' }] };
+        activeRoom.sessions.set('codex', codex);
+        assert.equal((await list()).codex.model, 'GPT Sol');
+    });
+
+    test('list_agents distinguishes an offline pane’s explicit model from unresolved defaults', async () => {
+        const ws = {
+            ...room,
+            preferences: { workbuddy: { model: 'kimi-k3.1-pro' }, dsh: { modelHint: 'DeepSeek V4.1 Flash' } }
+        };
+        const coordinator = new Coordinator(() => {}, 'fixture');
+        const activeRoom = coordinator.room(ws);
+        activeRoom.turns.set(ws.main, { cancelled: false });
+        const { agents } = JSON.parse(await coordinator.tool(ws.id, ws.main, 'list_agents', {}));
+        const configured = agents.find(pane => pane.id === 'workbuddy');
+        assert.equal(configured.model, 'kimi-k3.1-pro');
+        assert.equal(configured.modelId, 'kimi-k3.1-pro');
+        assert.equal(configured.modelSource, 'configured');
+        for (const id of ['dsh', 'antigravity']) {
+            const unknown = agents.find(pane => pane.id === id);
+            assert.equal(unknown.model, null);
+            assert.equal(unknown.modelId, null);
+            assert.equal(unknown.modelSource, null);
+        }
+        assert.equal(activeRoom.sessions.size, 0);
+    });
+
     test('Git worktree lifecycle: create -> edit -> status/diff -> merge -> remove on real temp repo', async () => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-wt-e2e-'));
         const repoDir = path.join(root, 'demo-repo');
@@ -569,8 +635,8 @@ if (process.argv[2] === 'wire') {
             env: { ...process.env, HOME: home, COLLAB_SSH: ssh }, stdio: ['pipe', 'pipe', 'pipe']
         });
         const replies = [];
-        const request = (id, directory) => child.stdin.write(JSON.stringify({ type: 'listSshDirectories', id,
-            ssh: { host: 'fixture', port: '2222', directory } }) + '\n');
+        const request = (id, directory, directoryOnly = false) => child.stdin.write(JSON.stringify({ type: 'listSshDirectories', id,
+            ssh: { host: 'fixture', port: '2222', directory }, directoryOnly }) + '\n');
         const lines = readline.createInterface({ input: child.stdout });
         lines.on('line', line => {
             const packet = JSON.parse(line);
@@ -578,21 +644,26 @@ if (process.argv[2] === 'wire') {
                 request('home', '');
                 request('project', project);
                 request('missing', path.join(home, 'missing'));
+                request('verify', project, true);
+                request('verify-missing', path.join(home, 'missing'), true);
             } else if (packet.run) {
                 replies.push(packet);
-                if (replies.length === 3) child.stdin.end('{"type":"shutdown"}\n');
+                if (replies.length === 5) child.stdin.end('{"type":"shutdown"}\n');
             }
         });
         const timeout = setTimeout(() => child.kill(), 5000);
         try {
             assert.equal(await new Promise(resolve => child.once('close', resolve)), 0);
-            const [initial, nested, missing] = ['home', 'project', 'missing'].map(id => replies.find(packet => packet.run === id));
+            const [initial, nested, missing, verified, verifyMissing] =
+                ['home', 'project', 'missing', 'verify', 'verify-missing'].map(id => replies.find(packet => packet.run === id));
             assert.deepEqual(initial, { type: 'sshDirectoriesResult', run: 'home', ok: true, directory: home,
                 folders: ['.hidden', 'linked folder', "团队's project"] });
             assert.deepEqual(nested, { type: 'sshDirectoriesResult', run: 'project', ok: true, directory: project, folders: ['src'] });
             assert.equal(missing.type, 'sshDirectoriesResult');
             assert.equal(missing.ok, false);
             assert.ok(missing.text);
+            assert.deepEqual(verified, { type: 'sshDirectoriesResult', run: 'verify', ok: true, directory: project, folders: [] });
+            assert.equal(verifyMissing.ok, false);
         } finally { clearTimeout(timeout); fs.rmSync(root, { recursive: true, force: true }); }
     });
 
@@ -1489,6 +1560,98 @@ if (process.argv[2] === 'wire') {
         }
     });
 
+    test('spawn_agent isolates the selected nested repository when the main workspace has no Git repository', async t => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-spawn-workspace-'));
+        const repo = path.join(directory, 'nested project');
+        fs.mkdirSync(repo);
+        const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: 'pipe' });
+        git('init');
+        git('-c', 'user.name=Baton Tests', '-c', 'user.email=test@example.test', 'commit', '--allow-empty', '-m', 'initial');
+        const main = { id: 'main', agent: 'Antigravity', isMain: true };
+        const ws = { id: 'ab000000000000000000000000000000', main: main.id, directory, panes: [main] };
+        const events = [];
+        let request;
+        const coordinator = new Coordinator(event => {
+            events.push(event);
+            if (event.type !== 'spawnRequest') return;
+            request = event;
+            const peer = { id: 'peer', agent: 'Codex', directory: event.workspaceDirectory };
+            void coordinator.worktree({
+                id: 'isolate', action: 'create', workspace: ws.id, spawnRequestId: event.id, pane: peer.id,
+                settings: { ...ws, panes: [main, peer] }, baseDir: peer.directory || ws.directory
+            }).then(() => {
+                const result = events.find(item => item.type === 'worktreeResult' && item.run === 'isolate');
+                const worktree = result.ok ? { worktreePath: result.worktreePath, worktreeBranch: result.branch, worktreeBaseDir: result.baseDir } : {};
+                coordinator.spawnResult({ id: event.id, ok: true, pane: { ...peer, ...worktree } });
+            });
+        }, 'fixture');
+        t.after(() => { coordinator.close(); fs.rmSync(directory, { recursive: true, force: true }); });
+        coordinator.room(ws).turns.set(main.id, { id: 'turn' });
+        const result = JSON.parse(await coordinator.tool(ws.id, main.id, 'spawn_agent', {
+            agent: 'Codex', reason: 'nested project', workspace: repo, task_type: 'project'
+        }));
+        assert.equal(request.workspaceDirectory, repo);
+        assert.equal(request.useWorktree, true);
+        assert.ok(result.pane.worktreeBranch);
+        assert.match(path.basename(result.pane.workspace), /^nested project-codex-peer-/);
+        assert.equal(git('rev-parse', 'HEAD').trim(),
+            execFileSync('git', ['-C', result.pane.workspace, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim());
+    });
+
+    test('spawn_agent rejects relative workspace paths before reserving a pane', async t => {
+        const main = { id: 'main', agent: 'Antigravity', isMain: true };
+        const ws = { id: 'ab100000000000000000000000000000', main: main.id, directory: os.tmpdir(), panes: [main] };
+        let requested = false;
+        const coordinator = new Coordinator(event => {
+            if (event.type !== 'spawnRequest') return;
+            requested = true;
+            coordinator.spawnResult({ id: event.id, ok: true, pane: { id: 'peer', agent: 'Codex' } });
+        }, 'fixture');
+        t.after(() => coordinator.close());
+        const active = coordinator.room(ws);
+        active.turns.set(main.id, { id: 'turn' });
+        await assert.rejects(coordinator.tool(ws.id, main.id, 'spawn_agent', {
+            agent: 'Codex', reason: 'relative path', workspace: 'nested/project', task_type: 'project'
+        }), /绝对路径/);
+        assert.equal(requested, false);
+        assert.equal(active.spawnReservations.size, 0);
+    });
+
+    test('SSH spawn and Worktree creation preserve a repository name ending in a space', { skip: process.platform === 'win32' }, async t => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-spawn-exact-'));
+        t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+        const repo = path.join(directory, 'repo ');
+        for (const location of [repo.trimEnd(), repo]) {
+            fs.mkdirSync(location);
+            execFileSync('git', ['-C', location, 'init'], { stdio: 'pipe' });
+            execFileSync('git', ['-C', location, '-c', 'user.name=Baton Tests', '-c', 'user.email=test@example.test',
+                'commit', '--allow-empty', '-m', location === repo ? 'selected' : 'different'], { stdio: 'pipe' });
+        }
+        const ssh = path.join(directory, 'ssh');
+        fs.writeFileSync(ssh, '#!/bin/bash\nremote="${!#}"\nexec /bin/bash -c "${remote/#bash -lc /bash --noprofile --norc -c }"\n', { mode: 0o700 });
+        const ws = {
+            id: 'ab200000000000000000000000000000', main: 'main', directory,
+            ssh: { host: 'fixture', directory },
+            panes: [{ id: 'main', agent: 'Antigravity', isMain: true, useSsh: true }]
+        };
+        let requested;
+        const coordinator = new Coordinator(event => {
+            if (event.type !== 'spawnRequest') return;
+            requested = event.workspaceDirectory;
+            coordinator.spawnResult({ id: event.id, ok: true,
+                pane: { id: 'peer', agent: 'Codex', useSsh: true, directory: requested } });
+        }, 'fixture');
+        t.after(() => coordinator.close());
+        coordinator.room(ws).turns.set(ws.main, { id: 'turn' });
+        await coordinator.tool(ws.id, ws.main, 'spawn_agent', {
+            agent: 'Codex', reason: 'exact path', runtime: 'ssh', workspace: repo, task_type: 'project'
+        });
+        assert.equal(requested, repo + '/');
+        const isolated = await worktreeCreate(requested, 'peer', 'Codex', ws.ssh, { ...process.env, COLLAB_SSH: ssh });
+        assert.equal(isolated.baseDir, repo + '/');
+        assert.equal(execFileSync('git', ['-C', isolated.worktreePath, 'log', '-1', '--format=%s'], { encoding: 'utf8' }).trim(), 'selected');
+    });
+
     test('Worktree requests reject creating a main pane Worktree and allow reviewing an existing one', async () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-main-worktree-'));
         const repo = path.join(dir, 'repo');
@@ -1850,6 +2013,82 @@ if (process.argv[2] === 'wire') {
         fixture.coordinator.sync(fixture.workspace);
         await waitForWake(() => fixture.wakes().length === 1);
         assert.match(fixture.wakes()[0], /result kept for reopening/);
+    });
+
+    test('upgraded chats deliver the capability update once, on a successful main turn', async t => {
+        const ws = {
+            ...room,
+            main: 'antigravity',
+            appVersion: '1.1.0.0',
+            sessionIds: { antigravity: 'saved-main', workbuddy: 'saved-peer' }
+        };
+        const events = [];
+        const prompts = new Map();
+        const makeAgent = (pane, workspace, handler) => {
+            const session = new AgentSession(pane, workspace, handler, null, () => ({ protocol: 'acp' }));
+            session.connect = async oldSessionId => {
+                if (session.sessionId) return;
+                session.sessionId = await session.openAcp(oldSessionId);
+                session.sessionPersistent = true;
+            };
+            session.peer = {
+                notify() {},
+                close() {},
+                async call(method, params) {
+                    if (method === 'initialize') return { agentCapabilities: { sessionCapabilities: { resume: {} } } };
+                    if (method === 'session/resume') return {};
+                    if (method === 'session/new') return { sessionId: 'new-session' };
+                    if (method !== 'session/prompt') return {};
+                    const message = params.prompt.at(-1).text;
+                    prompts.set(message, params.prompt.map(block => block.text).join('\n'));
+                    if (message === 'failed') throw new Error('fixture failure');
+                    session.event('session/update', { sessionId: session.sessionId, update: {
+                        sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' }
+                    } });
+                    return { stopReason: 'end_turn' };
+                }
+            };
+            return session;
+        };
+        const openHost = () => {
+            const host = new Coordinator(event => events.push(event), 'fixture', makeAgent);
+            t.after(() => host.close());
+            return host;
+        };
+        const send = async (host, settings, id, pane = settings.main) => {
+            await host.fromUser({ workspace: settings, pane, id, text: id });
+            return events.find(event => event.type === 'finish' && event.run === id);
+        };
+
+        const upgraded = openHost();
+        upgraded.sync(ws);
+        assert.equal(prompts.size, 0);
+        assert.equal((await send(upgraded, ws, 'peer', 'workbuddy')).mainCapabilityVersion, undefined);
+        assert.doesNotMatch(prompts.get('peer'), /Baton capability update/);
+
+        const failed = await send(upgraded, ws, 'failed');
+        assert.equal(failed.ok, false);
+        assert.equal(failed.mainCapabilityVersion, undefined);
+        assert.match(prompts.get('failed'), /Baton capability update/);
+
+        const delivered = await send(upgraded, ws, 'delivered');
+        assert.equal(delivered.mainCapabilityVersion, '1.1.0.0');
+        assert.match(prompts.get('delivered'), /Baton capability update[\s\S]*list_agents[\s\S]*spawn_agent\.workspace/);
+        assert.doesNotMatch(prompts.get('delivered'), /You own the task end-to-end/);
+
+        assert.equal((await send(upgraded, ws, 'stale settings')).mainCapabilityVersion, undefined);
+        assert.doesNotMatch(prompts.get('stale settings'), /Baton capability update/);
+
+        const reopened = openHost();
+        const saved = { ...ws, mainCapabilityVersion: delivered.mainCapabilityVersion };
+        await send(reopened, saved, 'reopened');
+        assert.doesNotMatch(prompts.get('reopened'), /Baton capability update/);
+
+        const fresh = openHost();
+        const newChat = await send(fresh, { ...ws, sessionIds: {} }, 'new chat');
+        assert.match(prompts.get('new chat'), /You own the task end-to-end/);
+        assert.doesNotMatch(prompts.get('new chat'), /Baton capability update/);
+        assert.equal(newChat.mainCapabilityVersion, '1.1.0.0');
     });
 
     test('Codex first turn after preconnection includes policy edits made after thread start', async () => {

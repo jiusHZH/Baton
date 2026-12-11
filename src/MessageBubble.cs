@@ -22,6 +22,7 @@ namespace CollaborationChatPreview
         private readonly Border finalAccentBar;
         private Border contentPad;
         private readonly Button copyBtn;
+        private Button retryBtn;
         private readonly ContentControl progressChevron;
         private readonly TextBlock progressSummary;
         private readonly Border progressBodyHost;
@@ -37,7 +38,8 @@ namespace CollaborationChatPreview
 
         public ChatMessage Message { get { return message; } }
 
-        public MessageBubble(ChatMessage message, bool mainPane, Func<bool> onRead, Action<ChatMessage> onDispatchClick = null, string imageDirectory = null)
+        public MessageBubble(ChatMessage message, bool mainPane, Func<bool> onRead, Action<ChatMessage> onDispatchClick = null,
+            string imageDirectory = null, Action onRetry = null)
         {
             this.message = message;
             this.mainPane = mainPane;
@@ -56,6 +58,7 @@ namespace CollaborationChatPreview
                 HorizontalAlignment = HorizontalAlignment.Stretch;
                 bubble = BuildSystemEventPill(message);
                 Children.Add(bubble);
+                if (message.HasReplyActions) AddReplyActions(onRetry);
                 return;
             }
 
@@ -168,7 +171,7 @@ namespace CollaborationChatPreview
             };
 
             var header = new DockPanel { LastChildFill = true };
-            if (string.IsNullOrEmpty(message.ImageId))
+            if (string.IsNullOrEmpty(message.ImageId) && !message.HasReplyActions)
             {
                 copyBtn = BuildCopyButton();
                 DockPanel.SetDock(copyBtn, message.FromUser ? Dock.Left : Dock.Right);
@@ -234,8 +237,13 @@ namespace CollaborationChatPreview
                 return;
             }
 
-            MouseEnter += (sender, args) => { copyBtn.Opacity = 0.9; copyBtn.IsHitTestVisible = true; };
-            MouseLeave += (sender, args) => { copyBtn.Opacity = 0; copyBtn.IsHitTestVisible = false; };
+            if (message.HasReplyActions)
+                AddReplyActions(onRetry);
+            else
+            {
+                MouseEnter += (sender, args) => { copyBtn.Opacity = 0.9; copyBtn.IsHitTestVisible = true; };
+                MouseLeave += (sender, args) => { copyBtn.Opacity = 0; copyBtn.IsHitTestVisible = false; };
+            }
 
             UpdateHighlight();
         }
@@ -472,32 +480,70 @@ namespace CollaborationChatPreview
             return pill;
         }
 
-        private Button BuildCopyButton()
+        private void AddReplyActions(Action onRetry)
         {
+            var actions = new WrapPanel
+            {
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Margin = new Thickness(0, 3, 0, 0)
+            };
+            if (onRetry != null)
+            {
+                retryBtn = new Button
+                {
+                    Content = UiIcons.Label("refresh", "重试", 11.5),
+                    Padding = new Thickness(6, 1, 6, 1),
+                    MinHeight = 24,
+                    FontSize = 11.5,
+                    ToolTip = "在此窗格重新发送原消息"
+                };
+                retryBtn.SetResourceReference(Button.StyleProperty, "QuietButton");
+                retryBtn.SetResourceReference(Control.ForegroundProperty, "MutedBrush");
+                System.Windows.Automation.AutomationProperties.SetName(retryBtn, "重试");
+                retryBtn.Click += (sender, args) => onRetry();
+                actions.Children.Add(retryBtn);
+            }
+            actions.Children.Add(BuildCopyButton(true));
+            Children.Add(actions);
+        }
+
+        public void SetRetryEnabled(bool enabled)
+        {
+            if (retryBtn != null) retryBtn.IsEnabled = enabled;
+        }
+
+        private Button BuildCopyButton(bool labeled = false)
+        {
+            object copy = labeled ? UiIcons.Label("copy", "复制", 11.5, "MutedBrush")
+                : UiIcons.Icon("copy", 11.5, "MutedBrush", 1.8);
             var btn = new Button
             {
-                Content = UiIcons.Icon("copy", 11.5, "MutedBrush", 1.8),
+                Content = copy,
                 MinWidth = 22,
-                MinHeight = 20,
-                Padding = new Thickness(3, 1, 3, 1),
-                Margin = new Thickness(6, 0, 0, 0),
+                MinHeight = labeled ? 24 : 20,
+                Padding = new Thickness(labeled ? 6 : 3, 1, labeled ? 6 : 3, 1),
+                Margin = new Thickness(labeled ? 0 : 6, 0, 0, 0),
+                FontSize = 11.5,
                 ToolTip = "复制此条消息",
-                Opacity = 0,
-                IsHitTestVisible = false,
+                Opacity = labeled ? 1 : 0,
+                IsHitTestVisible = labeled,
                 VerticalAlignment = VerticalAlignment.Center
             };
             btn.SetResourceReference(Button.StyleProperty, "QuietButton");
+            if (labeled) btn.SetResourceReference(Control.ForegroundProperty, "MutedBrush");
+            System.Windows.Automation.AutomationProperties.SetName(btn, "复制");
             btn.Click += (sender, args) =>
             {
                 if (!ChatClipboard.CopyMessage(message.Text, presentation)) return;
-                btn.Content = UiIcons.Icon("check", 11.5, "CompleteBrush", 2.0);
+                btn.Content = labeled ? UiIcons.Label("check", "已复制", 11.5, "CompleteBrush")
+                    : UiIcons.Icon("check", 11.5, "CompleteBrush", 2.0);
                 if (copyResetTimer == null)
                 {
                     copyResetTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
                     copyResetTimer.Tick += (s2, e2) =>
                     {
                         copyResetTimer.Stop();
-                        btn.Content = UiIcons.Icon("copy", 11.5, "MutedBrush", 1.8);
+                        btn.Content = copy;
                     };
                 }
                 copyResetTimer.Stop();

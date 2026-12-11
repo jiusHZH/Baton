@@ -477,9 +477,14 @@ namespace CollaborationChatPreview
         {
             SshConfig draft = Draft();
             if (!ValidateDraft(draft, false, true)) return;
-            var picker = new SshFolderPicker(window, draft, onListDirectories);
-            string selected = picker.Show();
+            string selected = PickFolder(window, draft, onListDirectories);
             if (selected != null) dirBox.Text = selected;
+        }
+
+        public static string PickFolder(Window owner, SshConfig draft,
+            Action<SshConfig, Action<string, string[], string>> listDirectories)
+        {
+            return new SshFolderPicker(owner, draft, listDirectories).Show();
         }
 
         private void Commit(bool applyAll)

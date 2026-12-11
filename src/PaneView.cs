@@ -90,6 +90,7 @@ namespace CollaborationChatPreview
         private string currentSettingsCaption;
         private bool settingsAvailable = true;
         private readonly Func<bool> onRead;
+        private readonly Action<PaneView, string> onRetry;
         private readonly string imageDirectory;
         private readonly RowDefinition headerRow;
         private readonly RowDefinition composerSpacer;
@@ -109,6 +110,7 @@ namespace CollaborationChatPreview
         private AgentKind shownIcon;
         private ChatMessage streaming;
         private MessageBubble streamingBubble;
+        private string replyRetryText;
         private readonly ReplyStream previewReply = new ReplyStream();
         private readonly ReplyStream progressReply = new ReplyStream();
         private readonly ReplyStream finalReply = new ReplyStream();
@@ -138,10 +140,12 @@ namespace CollaborationChatPreview
         public TimeSpan RunElapsed { get { return runWatch.Elapsed; } }
         public string CurrentRunStatus { get { return currentRunStatus; } }
 
-        public PaneView(ChatPane pane, Action<PaneView, string> onMessage, Action<PaneView> onStop, Func<bool> onRead, string imageDirectory = null)
+        public PaneView(ChatPane pane, Action<PaneView, string> onMessage, Action<PaneView> onStop, Func<bool> onRead,
+            string imageDirectory, Action<PaneView, string> onRetry)
         {
             Data = pane;
             this.onRead = onRead;
+            this.onRetry = onRetry;
             this.imageDirectory = imageDirectory;
             using (Stream layout = typeof(PaneView).Assembly.GetManifestResourceStream("Pane.xaml"))
                 Container = (Border)XamlReader.Load(layout);
@@ -365,8 +369,20 @@ namespace CollaborationChatPreview
             stopButton.Click += (sender, args) => onStop(this);
             Container.SizeChanged += (sender, args) => ResizePane(args.NewSize.Height);
 
+            string legacyPrompt = null;
+            bool legacyOrderUncertain = false;
             foreach (ChatMessage message in Data.Messages)
-                messages.Children.Add(new MessageBubble(message, Data.IsMain, onRead, HandleDispatchClicked, imageDirectory));
+            {
+                messages.Children.Add(BuildMessageBubble(message, legacyOrderUncertain ? null : legacyPrompt));
+                if (message.FromUser && string.IsNullOrEmpty(message.TargetPaneId) && message.Speaker != "你 · 未发送")
+                {
+                    // Older transcripts recorded queued inputs before their turn started.
+                    if (legacyPrompt != null) legacyOrderUncertain = true;
+                    legacyPrompt = message.Text;
+                }
+                else if (message.HasReplyActions || message.Speaker == "协作工具 · 自动唤醒")
+                    legacyPrompt = null;
+            }
             Refresh();
             ScrollToEnd();
         }
@@ -963,12 +979,22 @@ namespace CollaborationChatPreview
             onMessage(this, text);
         }
 
+        private MessageBubble BuildMessageBubble(ChatMessage message, string legacyPrompt = null)
+        {
+            string text = message.RetryText ?? legacyPrompt;
+            Action retry = message.HasReplyActions && !string.IsNullOrWhiteSpace(text)
+                ? (Action)(() => onRetry(this, text)) : null;
+            var bubble = new MessageBubble(message, Data.IsMain, onRead, HandleDispatchClicked, imageDirectory, retry);
+            bubble.SetRetryEnabled(!busy);
+            return bubble;
+        }
+
         public void AddMessage(ChatMessage message)
         {
             if (message.FromUser) autoFollow = true;
             bool follow = message.FromUser || autoFollow || AtEnd();
             Data.Messages.Add(message);
-            var bubble = new MessageBubble(message, Data.IsMain, onRead, HandleDispatchClicked, imageDirectory);
+            var bubble = BuildMessageBubble(message);
             messages.Children.Add(bubble);
             Refresh();
             if (!isCollapsed) bubble.Configure(AvailableMessageWidth(), compact);
@@ -982,6 +1008,9 @@ namespace CollaborationChatPreview
 
         public void SetBusy(bool value)
         {
+            if (busy != value)
+                foreach (MessageBubble bubble in messages.Children.OfType<MessageBubble>())
+                    bubble.SetRetryEnabled(!value);
             busy = value;
             sendButton.Content = busy ? "追加" : "发送";
             sendButton.IsEnabled = !string.IsNullOrWhiteSpace(Composer.Text);
@@ -1278,10 +1307,11 @@ namespace CollaborationChatPreview
             }
         }
 
-        public void BeginReplyStream()
+        public void BeginReplyStream(string retryText)
         {
             if (streamingBubble != null) FinishStream(false);
             else ClearReplyStreams();
+            replyRetryText = retryText;
         }
 
         public bool AppendReplyDelta(string channel, int sequence, string delta)
@@ -1322,7 +1352,7 @@ namespace CollaborationChatPreview
             return true;
         }
 
-        public void FinishStream(bool success)
+        public string FinishStream(bool success)
         {
             DateTime started = streaming == null ? DateTime.UtcNow : streaming.CreatedAt;
             if (streamingBubble != null)
@@ -1345,7 +1375,7 @@ namespace CollaborationChatPreview
             }
             if (!success && streaming == null && finalReply.Text.Length != 0 && previewReply.Text.Length == 0)
             {
-                AddMessage(new ChatMessage { Speaker = Name, Kind = "assistant", Text = finalReply.Text.ToString(), CreatedAt = DateTime.UtcNow });
+                AddMessage(new ChatMessage { Speaker = Name, Kind = "partial", Text = finalReply.Text.ToString(), CreatedAt = DateTime.UtcNow });
             }
             if (success)
             {
@@ -1353,11 +1383,18 @@ namespace CollaborationChatPreview
                 if (!string.IsNullOrWhiteSpace(progress))
                     AddMessage(new ChatMessage { Speaker = Name + " · 进展", Kind = "progress", Text = progress, CreatedAt = started });
                 if (finalReply.Text.Length != 0)
-                    AddMessage(new ChatMessage { Speaker = Name, Kind = "assistant", Text = finalReply.Text.ToString(), CreatedAt = DateTime.UtcNow, IsFinalReply = Data.IsMain });
+                    AddMessage(new ChatMessage
+                    {
+                        Speaker = Name, Kind = "assistant", Text = finalReply.Text.ToString(),
+                        CreatedAt = DateTime.UtcNow, IsFinalReply = Data.IsMain, RetryText = replyRetryText ?? ""
+                    });
                 else
                     Refresh();
             }
             ClearReplyStreams();
+            string retryText = replyRetryText;
+            replyRetryText = null;
+            return retryText;
         }
 
         private void ClearReplyStreams()

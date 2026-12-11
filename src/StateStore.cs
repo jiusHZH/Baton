@@ -285,6 +285,7 @@ namespace CollaborationChatPreview
         [DataMember(EmitDefaultValue = false)] public string PendingContextHandoff;
         [DataMember(EmitDefaultValue = false)] public string SessionId;
         [DataMember(EmitDefaultValue = false)] public SessionBinding SessionBinding;
+        [DataMember(EmitDefaultValue = false)] public string MainCapabilityVersion;
         [DataMember(EmitDefaultValue = false)] public Dictionary<string, string> Preferences;
         [DataMember(EmitDefaultValue = false)] public string SettingsCaption;
         [DataMember(EmitDefaultValue = false)] public string LastQuotaSummary;
@@ -312,6 +313,17 @@ namespace CollaborationChatPreview
         [DataMember(EmitDefaultValue = false)] public string DispatchId;
         [DataMember(EmitDefaultValue = false)] public string ImageId;
         [DataMember(EmitDefaultValue = false)] public string ImageAlt;
+        // Null in older replies. Empty when a new reply has no prompt to resend.
+        [DataMember(EmitDefaultValue = false)] public string RetryText;
+
+        public bool HasReplyActions
+        {
+            get
+            {
+                return !FromUser && string.IsNullOrEmpty(ImageId) && string.IsNullOrEmpty(TargetPaneId)
+                    && !string.IsNullOrWhiteSpace(Text) && (IsFinalReply || Kind == "assistant" || RetryText != null);
+            }
+        }
     }
 
     [DataContract]
