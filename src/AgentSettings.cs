@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
+using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Threading;
@@ -26,9 +27,22 @@ namespace CollaborationChatPreview
             }
             var menu = CreateMenu(pane.SettingsButton);
             menu.Width = 296;
-            menu.Placement = PlacementMode.Bottom;
-            menu.VerticalOffset = 4;
+            menu.Placement = PlacementMode.Custom;
+            menu.VerticalOffset = 0;
+            menu.CustomPopupPlacementCallback = (popup, anchor, offset) => new[]
+            {
+                new CustomPopupPlacement(new Point(0, anchor.Height + 4), PopupPrimaryAxis.Horizontal),
+                new CustomPopupPlacement(new Point(0, -popup.Height - 4), PopupPrimaryAxis.Horizontal)
+            };
             if (RequestAgentSettings(pane, menu, null, null)) menu.IsOpen = true;
+        }
+
+        private static void ResetAgentSettingsMenu(ContextMenu menu, FrameworkElement heading)
+        {
+            // Replacing the focused row can make WPF leave menu mode and dismiss the popup.
+            if (menu.IsOpen && menu.IsKeyboardFocusWithin) menu.Focus();
+            menu.Items.Clear();
+            menu.Tag = heading;
         }
 
         private bool RequestAgentSettings(PaneView pane, ContextMenu menu, string key, string value)
@@ -40,8 +54,7 @@ namespace CollaborationChatPreview
                 SetStatus("请在该窗格空闲时更改设置。");
                 return false;
             }
-            menu.Tag = SurfaceMenus.Heading(pane.Name + " 设置", "当前窗格会话");
-            menu.Items.Clear();
+            ResetAgentSettingsMenu(menu, SurfaceMenus.Heading(pane.Name + " 设置", "当前窗格会话"));
             menu.Items.Add(new MenuItem { Header = key == null ? "正在读取原生选项…" : "正在应用选择…", IsEnabled = false });
             string id = Guid.NewGuid().ToString("N");
             long expectedEpoch = workspaceEpoch;
@@ -132,8 +145,7 @@ namespace CollaborationChatPreview
 
         private void FillAgentSettingsMenu(PaneView pane, ContextMenu menu, List<IDictionary<string, object>> fields, string error = null)
         {
-            menu.Tag = SurfaceMenus.Heading(pane.Name + " 设置", error ?? "当前窗格会话");
-            menu.Items.Clear();
+            ResetAgentSettingsMenu(menu, SurfaceMenus.Heading(pane.Name + " 设置", error ?? "当前窗格会话"));
             foreach (var field in fields)
             {
                 var choice = CurrentChoice(field);
@@ -162,8 +174,7 @@ namespace CollaborationChatPreview
         {
             string current = Read(field, "current");
             string key = Read(field, "id");
-            menu.Tag = SurfaceMenus.Heading(Read(field, "label"), pane.Name);
-            menu.Items.Clear();
+            ResetAgentSettingsMenu(menu, SurfaceMenus.Heading(Read(field, "label"), pane.Name));
             var back = new MenuItem { Header = "‹ 返回设置", StaysOpenOnClick = true };
             back.Click += (sender, args) => FillAgentSettingsMenu(pane, menu, fields);
             menu.Items.Add(back);

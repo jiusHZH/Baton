@@ -569,7 +569,7 @@ namespace CollaborationChatPreview
         {
             if (globalStatusDot == null) return;
             bool running = liveTurns.Count > 0 || pendingConnections.Count > 0 || connectionRun != null;
-            bool sleeping = !running && activeAsyncJobsCount > 0;
+            bool sleeping = !running && MainIsWaiting;
             string brushKey = isError ? "ErrorBrush"
                 : running ? "TransferBrush"
                 : sleeping ? "AttentionBrush"
@@ -607,7 +607,8 @@ namespace CollaborationChatPreview
 
         private PaneView CreatePane(ChatPane data)
         {
-            var pane = new PaneView(data, SendLive, StopLive, () => Persist(), store.ImageDirectory, RetryLive);
+            var pane = new PaneView(data, SendLive, StopLive, () => Persist(), store.ImageDirectory, RetryLive, EditLatestMessage,
+                store.AttachmentDirectory, error => { SetStatus(error); ShowToast(error, "warn"); });
             if (data.IsMain)
             {
                 PopulateWelcomeChoices(pane);
@@ -1627,6 +1628,11 @@ namespace CollaborationChatPreview
             menu.Tag = SurfaceMenus.Heading(pane.Name, pane.Data.IsMain ? "主控窗格" : "辅助并发窗格");
             AddMenuItem(menu, "重命名窗格…", () => RenamePane(pane));
             AddMenuItem(menu, focusedPane == pane.Data ? "还原分屏视图" : "放大占满工作区", () => ToggleExpandPane(pane));
+            if (pane.Data.IsMain && pane.Data.Agent != AgentKind.None)
+            {
+                var waitItem = AddMenuItem(menu, mainManualWaiting ? "取消手动等待" : "等待副 Agent 完成", ToggleMainWaiting);
+                waitItem.ToolTip = "等副 Agent 完成运行和排队任务，再把尚未同步的用户提问和最终回复交给主控审阅。若都已空闲且有待同步的问答，立即同步。";
+            }
             if (!IsCanvasMode() && !pane.Data.IsMain)
             {
                 var visiblePeers = visiblePanes.Where(p => !p.IsMain).ToList();

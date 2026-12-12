@@ -23,6 +23,7 @@ namespace CollaborationChatPreview
         private Border contentPad;
         private readonly Button copyBtn;
         private Button retryBtn;
+        private Button editBtn;
         private readonly ContentControl progressChevron;
         private readonly TextBlock progressSummary;
         private readonly Border progressBodyHost;
@@ -39,7 +40,7 @@ namespace CollaborationChatPreview
         public ChatMessage Message { get { return message; } }
 
         public MessageBubble(ChatMessage message, bool mainPane, Func<bool> onRead, Action<ChatMessage> onDispatchClick = null,
-            string imageDirectory = null, Action onRetry = null)
+            string imageDirectory = null, Action onRetry = null, Action onEdit = null)
         {
             this.message = message;
             this.mainPane = mainPane;
@@ -171,10 +172,10 @@ namespace CollaborationChatPreview
             };
 
             var header = new DockPanel { LastChildFill = true };
-            if (string.IsNullOrEmpty(message.ImageId) && !message.HasReplyActions)
+            if (!message.FromUser && string.IsNullOrEmpty(message.ImageId) && !string.IsNullOrEmpty(message.Text) && !message.HasReplyActions)
             {
                 copyBtn = BuildCopyButton();
-                DockPanel.SetDock(copyBtn, message.FromUser ? Dock.Left : Dock.Right);
+                DockPanel.SetDock(copyBtn, Dock.Right);
                 header.Children.Add(copyBtn);
             }
 
@@ -230,6 +231,23 @@ namespace CollaborationChatPreview
             }
             Children.Add(bubble);
 
+            if (message.Attachments != null && message.Attachments.Length != 0)
+            {
+                if (string.IsNullOrWhiteSpace(message.Text)) bubble.Visibility = Visibility.Collapsed;
+                var files = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
+                foreach (ChatAttachment attachment in message.Attachments)
+                {
+                    if (attachment == null || string.IsNullOrEmpty(attachment.Name)) continue;
+                    var name = UiIcons.Label("paperclip", attachment.Name, 11, "MutedBrush");
+                    name.Margin = new Thickness(5, 2, 5, 2);
+                    name.ToolTip = attachment.Name;
+                    files.Children.Add(name);
+                }
+                Children.Add(files);
+            }
+
+            if (message.FromUser) AddUserActions(onEdit);
+
             if (!string.IsNullOrEmpty(message.ImageId))
             {
                 bubble.Child = AgentImages.BuildThumbnail(imageDirectory, message.ImageId, message.ImageAlt);
@@ -239,7 +257,7 @@ namespace CollaborationChatPreview
 
             if (message.HasReplyActions)
                 AddReplyActions(onRetry);
-            else
+            else if (copyBtn != null)
             {
                 MouseEnter += (sender, args) => { copyBtn.Opacity = 0.9; copyBtn.IsHitTestVisible = true; };
                 MouseLeave += (sender, args) => { copyBtn.Opacity = 0; copyBtn.IsHitTestVisible = false; };
@@ -284,6 +302,11 @@ namespace CollaborationChatPreview
         {
             string targetName = ExtractDispatchTargetName(msg);
             string preview = (msg.Text ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
+            if (msg.Attachments != null && msg.Attachments.Length != 0)
+            {
+                string attachments = string.Join("、", Array.ConvertAll(msg.Attachments, file => file == null ? "" : file.Name));
+                preview = string.IsNullOrEmpty(preview) ? attachments : preview + " · " + attachments;
+            }
             if (preview.Length > 220) preview = preview.Substring(0, 219) + "…";
 
             var card = new Border
@@ -510,6 +533,41 @@ namespace CollaborationChatPreview
         public void SetRetryEnabled(bool enabled)
         {
             if (retryBtn != null) retryBtn.IsEnabled = enabled;
+        }
+
+        private void AddUserActions(Action onEdit)
+        {
+            var actions = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(0, 3, 0, 0)
+            };
+            if (!string.IsNullOrWhiteSpace(message.Text)) actions.Children.Add(BuildCopyButton(true));
+            if (onEdit != null)
+            {
+                editBtn = new Button
+                {
+                    Content = UiIcons.Icon("edit", 13, "MutedBrush", 1.8),
+                    MinWidth = 28,
+                    MinHeight = 24,
+                    Padding = new Thickness(6, 1, 6, 1),
+                    ToolTip = "回退并编辑此条消息",
+                    Visibility = Visibility.Collapsed
+                };
+                editBtn.SetResourceReference(Button.StyleProperty, "QuietButton");
+                System.Windows.Automation.AutomationProperties.SetName(editBtn, "回退并编辑消息");
+                editBtn.Click += (sender, args) => onEdit();
+                actions.Children.Add(editBtn);
+            }
+            if (actions.Children.Count != 0) Children.Add(actions);
+        }
+
+        public void SetEditState(bool visible, bool enabled)
+        {
+            if (editBtn == null) return;
+            editBtn.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+            editBtn.IsEnabled = enabled;
         }
 
         private Button BuildCopyButton(bool labeled = false)

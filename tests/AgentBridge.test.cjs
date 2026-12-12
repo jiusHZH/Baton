@@ -91,6 +91,7 @@ function wire(protocol, agent, main) {
             respond({ thread: { id: 'thread' } });
         }
         if (msg.method === 'thread/inject_items') { respond({}); }
+        if (['model/list', 'collaborationMode/list', 'permissionProfile/list'].includes(msg.method)) respond({ data: [] });
         if (msg.method === 'session/prompt') {
             const input = msg.params.prompt.at(-1).text;
             if (input === 'cancel') { pending = msg; return; }
@@ -1021,13 +1022,14 @@ if (process.argv[2] === 'wire') {
         const peers = new Map();
         const batches = new Map();
         const main = {};
-        const coordinator = new Coordinator(event => events.push(event), 'fixture', pane => ({
+        const coordinator = new Coordinator(event => events.push(event), 'fixture', (pane, _room, notify) => ({
             async connect() {
                 if (pane.id === 'main') await main.connect?.();
                 this.sessionId = 'ses-' + pane.id;
             },
             async checkConnection() { await main.probe?.(); return 'connected'; },
             async applySettings() { await main.settings?.(); return []; },
+            steer: options.steer,
             async prompt(text, origin) {
                 if (pane.id === 'main') {
                     prompts.push({ text, wake: origin?.systemWake });
@@ -1039,7 +1041,7 @@ if (process.argv[2] === 'wire') {
                     await main.prompt?.(text);
                     return 'received';
                 }
-                return new Promise((resolve, reject) => peers.set(pane.id, { resolve, reject }));
+                return new Promise((resolve, reject) => peers.set(pane.id, { resolve, reject, notify }));
             },
             stop() { peers.get(pane.id)?.reject(new Error('已停止。')); },
             close() {}
@@ -1047,7 +1049,15 @@ if (process.argv[2] === 'wire') {
         t.after(() => coordinator.close());
 
         return {
-            workspace, coordinator, events, main, peers,
+            workspace, coordinator, events, main, peers, prompts,
+            async exchange(pane, text, reply, viaMention = false) {
+                const previous = peers.get(pane);
+                const pending = coordinator.fromUser({ workspace, id: 'turn-' + events.length, text,
+                    pane: viaMention ? workspace.main : pane, targetPane: viaMention ? pane : undefined });
+                await waitForWake(() => peers.get(pane) !== previous);
+                peers.get(pane).resolve(reply);
+                await pending;
+            },
             send(text, jobs) {
                 if (jobs) batches.set(text, jobs);
                 return coordinator.fromUser({ workspace, id: text, pane: 'main', text });
@@ -1140,24 +1150,324 @@ if (process.argv[2] === 'wire') {
         await waitForWake(() => fixture.wakes().length === 4);
     });
 
-    test('async wake reports single cancellation and a completely cancelled batch', async t => {
+    test('stopping peers never wakes the main agent, even when it unblocks a batch', async t => {
         const fixture = wakeFixture(t);
         await fixture.send('cancel one', [['a', 'any']]);
         await waitForWake(() => fixture.peers.has('a'));
         fixture.stop('a');
-        await waitForWake(() => fixture.wakes().length === 1);
-        assert.match(fixture.wakes()[0], /### a \(.*\) · 已取消/);
 
-        await fixture.send('cancel both', [['b', 'all'], ['c', 'all']]);
+        await fixture.send('mixed batch', [['b', 'all'], ['c', 'all']]);
         await waitForWake(() => fixture.peers.size === 3);
-        fixture.stop('b');
-        const workspace = fixture.coordinator.rooms.get(fixture.workspace.id);
-        await waitForWake(() => [...workspace.asyncJobs.values()].some(job => job.targetPaneId === 'b' && job.status === 'cancelled'));
-        assert.deepEqual(fixture.coordinator.readyWakeJobs(workspace), []);
+        const room = fixture.coordinator.rooms.get(fixture.workspace.id);
+        fixture.peers.get('b').resolve('retained result');
+        await waitForWake(() => [...room.asyncJobs.values()].some(job => job.targetPaneId === 'b' && job.status === 'completed'));
         fixture.stop('c');
+        await waitForWake(() => [...room.asyncJobs.values()].some(job => job.targetPaneId === 'c' && job.status === 'cancelled'));
+        fixture.coordinator.sync(fixture.workspace);
+        await new Promise(resolve => setTimeout(resolve, 80));
+        assert.deepEqual(fixture.wakes(), []);
+        assert.equal(fixture.coordinator.listAsyncJobs(room).find(job => job.paneId === 'b')?.status, 'completed');
+    });
+
+    test('manual waiting after an idle peer discussion delivers all questions and final answers once', async t => {
+        const fixture = wakeFixture(t);
+        const { coordinator, workspace } = fixture;
+        const question = '最初的需求\n' + '测试'.repeat(180) + '保留末尾';
+        await fixture.exchange('a', question, 'FIRST_ANSWER');
+        await fixture.exchange('a', 'SECOND_QUESTION', 'SECOND_ANSWER', true);
+        await fixture.exchange('b', 'OTHER_QUESTION', 'OTHER_ANSWER');
+        await fixture.send('normal main message');
+        assert.deepEqual(fixture.prompts.map(p => p.text), ['normal main message']);
+        coordinator.setMainWaiting({ workspace, enabled: true });
+        await waitForWake(() => fixture.wakes().length === 1);
+        const prompt = fixture.wakes()[0];
+        assert.ok(prompt.includes(question));
+        assert.match(prompt, /保留末尾[\s\S]*FIRST_ANSWER[\s\S]*SECOND_QUESTION[\s\S]*SECOND_ANSWER/);
+        assert.match(prompt, /OTHER_QUESTION[\s\S]*OTHER_ANSWER/);
+        assert.equal(prompt.split('SECOND_ANSWER').length, 2);
+        coordinator.setMainWaiting({ workspace, enabled: true });
+        await fixture.exchange('a', 'NEW_QUESTION', 'NEW_ANSWER');
         await waitForWake(() => fixture.wakes().length === 2);
-        assert.match(fixture.wakes()[1], /### b \(.*\) · 已取消/);
-        assert.match(fixture.wakes()[1], /### c \(.*\) · 已取消/);
+        assert.match(fixture.wakes()[1], /NEW_QUESTION[\s\S]*NEW_ANSWER/);
+        assert.doesNotMatch(fixture.wakes()[1], /FIRST_ANSWER|SECOND_ANSWER|OTHER_ANSWER/);
+    });
+
+    test('automatic task wake includes pending user dialogue without progress, cancelled turns or duplicate results', async t => {
+        const fixture = wakeFixture(t);
+        const { coordinator, workspace, peers } = fixture;
+        await fixture.send('dispatch', [['a', 'all']]);
+        await waitForWake(() => peers.has('a'));
+        const cancelled = coordinator.fromUser({ workspace, pane: 'b', id: 'cancel', text: 'CANCELLED_INPUT' });
+        await waitForWake(() => peers.has('b'));
+        fixture.stop('b');
+        await cancelled;
+        const direct = coordinator.fromUser({ workspace, pane: 'c', id: 'direct', text: 'DIRECT_INPUT' });
+        await waitForWake(() => peers.has('c'));
+        peers.get('c').notify('presentation', { progress: 'PRIVATE_PROGRESS' });
+        peers.get('c').notify('liveStatus', { phase: 'tool', detail: 'TOOL_DETAIL' });
+        peers.get('c').resolve('DIRECT_FINAL');
+        await direct;
+        await new Promise(resolve => setTimeout(resolve, 70));
+        assert.deepEqual(fixture.wakes(), []);
+        peers.get('a').resolve('DELEGATED_RESULT');
+        await waitForWake(() => fixture.wakes().length === 1);
+        const prompt = fixture.wakes()[0];
+        assert.match(prompt, /DIRECT_INPUT[\s\S]*DIRECT_FINAL/);
+        assert.doesNotMatch(prompt, /PRIVATE_PROGRESS|TOOL_DETAIL|CANCELLED_INPUT/);
+        assert.equal(prompt.split('DELEGATED_RESULT').length, 2);
+        await fixture.send('again', [['d', 'all']]);
+        await waitForWake(() => peers.has('d'));
+        peers.get('d').resolve('NEXT_RESULT');
+        await waitForWake(() => fixture.wakes().length === 2);
+        assert.doesNotMatch(fixture.wakes()[1], /DIRECT_INPUT|DIRECT_FINAL|DELEGATED_RESULT/);
+    });
+
+    test('long peer discussions retain the latest decision inline and save all exchanges to the overflow file', async t => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'baton-dialog-'));
+        t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+        const fixture = wakeFixture(t, {
+            spillOutput: (job, pane, ssh) => spillAsyncJobOutput(job, pane, ssh, { ...process.env, BATON_OUTPUTS_DIR: dir })
+        });
+        await fixture.exchange('a', 'ORIGINAL_QUESTION', 'EARLY_ANSWER' + '🎈'.repeat(29000));
+        await fixture.exchange('a', 'FINAL_CHANGE', 'LATEST_DECISION');
+        fixture.coordinator.setMainWaiting({ workspace: fixture.workspace, enabled: true });
+        await waitForWake(() => fixture.wakes().length === 1);
+        const prompt = fixture.wakes()[0];
+        assert.match(prompt, /FINAL_CHANGE[\s\S]*LATEST_DECISION/);
+        assert.doesNotMatch(prompt, /[\uD800-\uDFFF]/u);
+        assert.ok(prompt.length <= WAKE_TOTAL_CHAR_BUDGET);
+        const [file] = fs.readdirSync(dir);
+        assert.ok(prompt.includes(file));
+        assert.match(fs.readFileSync(path.join(dir, file), 'utf8'), /ORIGINAL_QUESTION[\s\S]*EARLY_ANSWER[\s\S]*FINAL_CHANGE[\s\S]*LATEST_DECISION/);
+    });
+
+    test('peer dialogue records accepted steering and acknowledges only the turns in the delivered snapshot', async t => {
+        const fixture = wakeFixture(t, { steer: async () => true });
+        const { coordinator, workspace, peers, events, main } = fixture;
+        const first = coordinator.fromUser({ workspace, pane: 'a', id: 'one', text: 'FIRST_INPUT' });
+        await waitForWake(() => peers.has('a'));
+        peers.get('a').notify('accepted');
+        await coordinator.fromUser({ workspace, pane: 'a', id: 'two', text: 'STEER_INPUT' });
+        await waitForWake(() => events.some(e => e.type === 'steered'));
+        peers.get('a').resolve('FIRST_RESULT');
+        await first;
+        const finish = events.find(e => e.type === 'finish' && e.run === 'one');
+        assert.equal(finish.peerDialog, true);
+        assert.deepEqual(finish.steers, ['STEER_INPUT']);
+        let release;
+        main.prompt = () => new Promise(resolve => { release = resolve; });
+        coordinator.setMainWaiting({ workspace, enabled: true });
+        await waitForWake(() => release);
+        assert.match(fixture.wakes()[0], /FIRST_INPUT[\s\S]*STEER_INPUT[\s\S]*FIRST_RESULT/);
+        await fixture.exchange('a', 'LATER_INPUT', 'LATER_RESULT');
+        assert.ok(!events.some(e => e.type === 'peerDialogDelivered'));
+        main.prompt = null;
+        release();
+        await waitForWake(() => events.some(e => e.type === 'peerDialogDelivered'));
+        assert.deepEqual(events.find(e => e.type === 'peerDialogDelivered').runs, ['one']);
+        coordinator.setMainWaiting({ workspace, enabled: true });
+        await waitForWake(() => fixture.wakes().length === 2);
+        assert.match(fixture.wakes()[1], /LATER_INPUT[\s\S]*LATER_RESULT/);
+        assert.doesNotMatch(fixture.wakes()[1], /FIRST_INPUT|STEER_INPUT|FIRST_RESULT/);
+    });
+
+    test('restored peer questions survive a failed wake and a rewind removes only the discarded turn', async t => {
+        const fixture = wakeFixture(t);
+        const { coordinator, workspace, main, events } = fixture;
+        const a = workspace.panes.find(p => p.id === 'a');
+        a.pendingDialog = [
+            { run: 'saved', questions: ['SAVED_PROMPT', 'SAVED_STEER'], answer: 'SAVED_REPLY' },
+            { run: 'removed', questions: ['REMOVED_PROMPT'], answer: 'REMOVED_REPLY' }
+        ];
+        coordinator.sync(workspace);
+        coordinator.prepareMessageEdit({ workspace, pane: 'a', id: 'edit-peer' });
+        assert.equal(events.at(-1).ok, true);
+        a.pendingDialog.pop();
+        a.editingMessage = true;
+        coordinator.sync(workspace);
+        await fixture.exchange('a', 'EDITED_PROMPT', 'EDITED_REPLY');
+        a.editingMessage = false;
+        main.connect = () => { throw new Error('wake unavailable'); };
+        coordinator.setMainWaiting({ workspace, enabled: true });
+        await waitForWake(() => events.some(e => e.type === 'wakeError'));
+        assert.ok(!events.some(e => e.type === 'peerDialogDelivered'));
+        main.connect = null;
+        coordinator.sync(workspace);
+        await waitForWake(() => fixture.wakes().length === 1);
+        const prompt = fixture.wakes()[0];
+        assert.match(prompt, /SAVED_PROMPT[\s\S]*SAVED_STEER[\s\S]*SAVED_REPLY[\s\S]*EDITED_PROMPT[\s\S]*EDITED_REPLY/);
+        assert.doesNotMatch(prompt, /REMOVED/);
+        assert.equal(prompt.split('SAVED_REPLY').length, 2);
+        coordinator.sync(workspace);
+        coordinator.setMainWaiting({ workspace, enabled: true });
+        await new Promise(resolve => setTimeout(resolve, 80));
+        assert.equal(fixture.wakes().length, 1);
+    });
+
+    test('manual waiting includes restarted and queued peer turns and delivers a single review', async t => {
+        const fixture = wakeFixture(t);
+        const { coordinator, workspace, peers, events } = fixture;
+        const sendPeer = (pane, text) => coordinator.fromUser({ workspace, id: text, pane, text });
+        await fixture.send('dispatch', [['a', 'any'], ['b', 'any']]);
+        await waitForWake(() => peers.size === 2);
+        fixture.stop('b');
+        await waitForWake(() => events.some(event => event.type === 'link' && event.pane === 'b' && event.phase === 'cancelled'));
+        const stopped = peers.get('b');
+        const resumed = sendPeer('b', 'resume manually');
+        await waitForWake(() => peers.get('b') !== stopped);
+        coordinator.setMainWaiting({ workspace, enabled: true });
+        await sendPeer('b', 'queued follow-up');
+        peers.get('a').resolve('ASYNC_RESULT');
+        await new Promise(resolve => setTimeout(resolve, 80));
+        assert.deepEqual(fixture.wakes(), []);
+        const current = peers.get('b');
+        current.resolve('MIDWAY_RESULT');
+        await waitForWake(() => peers.get('b') !== current);
+        peers.get('b').resolve('FINAL_RESULT');
+        await resumed;
+        await waitForWake(() => fixture.wakes().length === 1);
+        assert.match(fixture.wakes()[0], /ASYNC_RESULT/);
+        assert.match(fixture.wakes()[0], /FINAL_RESULT/);
+        assert.match(fixture.wakes()[0], /resume manually[\s\S]*MIDWAY_RESULT[\s\S]*queued follow-up[\s\S]*FINAL_RESULT/);
+        assert.doesNotMatch(fixture.wakes()[0], /已取消/);
+        assert.equal(events.filter(event => event.type === 'asyncJobs').at(-1).manualWaiting, false);
+    });
+
+    test('manual waiting stays armed after a stop and wakes on a later real completion', async t => {
+        const fixture = wakeFixture(t);
+        const { coordinator, workspace, peers, events } = fixture;
+        const sendPeer = (pane, text) => coordinator.fromUser({ workspace, id: text, pane, text });
+        coordinator.setMainWaiting({ workspace, enabled: true });
+        const runA = sendPeer('a', 'start a');
+        const runB = sendPeer('b', 'start b');
+        await waitForWake(() => peers.size === 2);
+        peers.get('a').resolve('FIRST_RESULT');
+        await runA;
+        fixture.stop('b');
+        await runB;
+        coordinator.sync(workspace);
+        await new Promise(resolve => setTimeout(resolve, 80));
+        assert.deepEqual(fixture.wakes(), []);
+        assert.equal(events.filter(event => event.type === 'asyncJobs').at(-1).manualWaiting, true);
+        const stopped = peers.get('b');
+        const resumed = sendPeer('b', 'resume b');
+        await waitForWake(() => peers.get('b') !== stopped);
+        peers.get('b').resolve('RESUMED_RESULT');
+        await resumed;
+        await waitForWake(() => fixture.wakes().length === 1);
+        assert.match(fixture.wakes()[0], /FIRST_RESULT/);
+        assert.match(fixture.wakes()[0], /RESUMED_RESULT/);
+    });
+
+    test('disabling waiting defers delivery until the next wait, including across chat switches', async t => {
+        const fixture = wakeFixture(t);
+        const { coordinator, workspace, peers } = fixture;
+        const sendPeer = (pane, text) => coordinator.fromUser({ workspace, id: text, pane, text });
+        coordinator.setMainWaiting({ workspace, enabled: true });
+        const first = sendPeer('a', 'start a');
+        await waitForWake(() => peers.has('a'));
+        coordinator.setMainWaiting({ workspace, enabled: false });
+        peers.get('a').resolve('DISABLED_RESULT');
+        await first;
+        await new Promise(resolve => setTimeout(resolve, 70));
+        assert.deepEqual(fixture.wakes(), []);
+
+        coordinator.setMainWaiting({ workspace, enabled: true });
+        const second = sendPeer('b', 'start b');
+        await waitForWake(() => peers.has('b'));
+        coordinator.closeRoom(workspace.id);
+        peers.get('b').resolve('REOPEN_RESULT');
+        await second;
+        assert.equal(coordinator.rooms.has(workspace.id), false);
+        assert.deepEqual(fixture.wakes(), []);
+        coordinator.sync(workspace);
+        await waitForWake(() => fixture.wakes().length === 1);
+        assert.match(fixture.wakes()[0], /REOPEN_RESULT/);
+        assert.match(fixture.wakes()[0], /DISABLED_RESULT/);
+    });
+
+    test('editing opens a fresh provider session with the retained dialogue and edited input', async t => {
+        const workspace = { ...room, sessionIds: { codex: 'saved-thread' } };
+        const opened = [];
+        const events = [];
+        const prompts = [];
+        const closed = [];
+        const coordinator = new Coordinator(event => events.push(event), 'fixture', pane => ({
+            async connect(saved) {
+                if (this.sessionId) return;
+                this.sessionId = saved || 'new-thread';
+                opened.push(this.sessionId);
+            },
+            async prompt(text) { prompts.push({ sessionId: this.sessionId, text }); return 'answer'; },
+            close() { closed.push(this.sessionId); }
+        }));
+        t.after(() => coordinator.close());
+        await coordinator.fromUser({ workspace, pane: 'codex', id: 'before-edit', text: 'discarded prompt' });
+        coordinator.prepareMessageEdit({ workspace, pane: 'codex', id: 'edit' });
+        assert.equal(events.at(-1).type, 'messageEditReady');
+        assert.equal(events.at(-1).ok, true);
+        assert.deepEqual(closed, []);
+        const retained = '[消息编辑 · 回退后的对话]\n' + 'A'.repeat(6500) + '\nprevious reply';
+        const edited = {
+            ...workspace,
+            panes: workspace.panes.map(pane => ({ ...pane, editingMessage: pane.id === 'codex' })),
+            sessionIds: {},
+            contextHandoffs: { codex: retained }
+        };
+        coordinator.sync(edited);
+        assert.deepEqual(closed, ['saved-thread']);
+        await coordinator.fromUser({ workspace: edited, pane: 'codex', id: 'edited-turn', text: 'replacement prompt' });
+        assert.deepEqual(opened, ['saved-thread', 'new-thread']);
+        assert.equal(prompts[1].sessionId, 'new-thread');
+        assert.ok(prompts[1].text.startsWith(retained));
+        assert.match(prompts[1].text, /replacement prompt$/);
+        assert.doesNotMatch(prompts[1].text, /discarded prompt/);
+    });
+
+    test('editing cannot rewind while the pane is running and holds main wakeups while editing', async t => {
+        const fixture = wakeFixture(t);
+        const { coordinator, workspace, peers, events } = fixture;
+        await fixture.send('dispatch', [['a', 'any']]);
+        await waitForWake(() => peers.has('a'));
+        coordinator.prepareMessageEdit({ workspace, pane: 'a', id: 'busy-edit' });
+        assert.equal(events.find(event => event.run === 'busy-edit')?.ok, false);
+        coordinator.prepareMessageEdit({ workspace, pane: 'main', id: 'main-edit' });
+        assert.equal(events.find(event => event.run === 'main-edit')?.ok, true);
+        peers.get('a').resolve('completed while rewinding');
+        await new Promise(resolve => setTimeout(resolve, 65));
+        assert.deepEqual(fixture.wakes(), []);
+        const edited = {
+            ...workspace,
+            panes: workspace.panes.map(pane => ({ ...pane, editingMessage: pane.id === 'main' })),
+            contextHandoffs: { main: '[消息编辑 · 回退后的对话]' }
+        };
+        coordinator.sync(edited);
+        await new Promise(resolve => setTimeout(resolve, 65));
+        assert.deepEqual(fixture.wakes(), []);
+        await coordinator.fromUser({ workspace: edited, id: 'revised', pane: 'main', text: 'revised prompt' });
+        await waitForWake(() => fixture.wakes().length === 1);
+        assert.match(fixture.wakes()[0], /completed while rewinding/);
+    });
+
+    test('turns default to Codex workspace access in every approval mode', async () => {
+        const session = new AgentSession({ id: 'codex', agent: 'Codex' }, room, () => {}, null, () => ({ protocol: 'codex' }));
+        session.codexDefaults = { activePermissionProfile: { id: ':read-only' }, sandbox: { type: 'readOnly' } };
+        session.catalog = { models: [], modes: [], access: [
+            { id: ':workspace', allowed: true }, { id: ':read-only', allowed: true }
+        ] };
+        for (const approval of ['auto', 'manual', 'bypass']) {
+            const settings = await session.prepareSettings({ approval });
+            assert.equal(settings.permissions, ':workspace');
+            assert.equal(settings.sandboxPolicy, undefined);
+            assert.equal(settings.approvalPolicy, approval === 'bypass' ? 'never' : 'on-request');
+            const fields = await session.settingsFields({ approval });
+            assert.equal(fields.find(field => field.id === 'access').current, ':workspace');
+        }
+        assert.equal((await session.prepareSettings({ approval: 'manual', access: ':read-only' })).permissions, ':read-only');
+        session.catalog.access[0].allowed = false;
+        assert.equal((await session.prepareSettings({ approval: 'manual' })).sandboxPolicy, undefined);
+        session.catalog.access = [];
+        assert.equal((await session.prepareSettings({ approval: 'manual' })).sandboxPolicy?.type, 'workspaceWrite');
     });
 
     for (const operation of ['probe', 'settings']) {
@@ -1947,13 +2257,19 @@ if (process.argv[2] === 'wire') {
             const packet = JSON.parse(line);
             seen.push(packet);
             if (packet.type === 'ready') {
-                for (const data of ['null', '[]', '{"type":"connect","id":"bad","panes":[null],"workspace":[]}', '{"type":"listSshHosts","id":"good"}']) child.stdin.write(data + '\n');
+                const wait = JSON.stringify({ type: 'setMainWaiting', workspace: room, enabled: true });
+                const invalidWait = JSON.stringify({ type: 'setMainWaiting', workspace: room, enabled: 'yes' });
+                const edit = JSON.stringify({ type: 'prepareMessageEdit', workspace: room, pane: room.main, id: 'edit' });
+                for (const data of ['null', '[]', '{"type":"connect","id":"bad","panes":[null],"workspace":[]}', wait, invalidWait,
+                    edit, '{"type":"listSshHosts","id":"good"}']) child.stdin.write(data + '\n');
             }
             if (packet.run === 'good') child.stdin.end('{"type":"shutdown"}\n');
         });
         try {
             assert.equal(await exited, 0);
-            assert.equal(seen.filter(packet => packet.type === 'protocolError').length, 3);
+            assert.equal(seen.filter(packet => packet.type === 'protocolError').length, 4);
+            assert.ok(seen.some(packet => packet.type === 'asyncJobs' && packet.manualWaiting && packet.waitingPeerCount === 0));
+            assert.ok(seen.some(packet => packet.type === 'messageEditReady' && packet.run === 'edit' && packet.ok));
             assert.ok(seen.some(packet => packet.type === 'sshHostsResult' && packet.run === 'good'));
             assert.ok(seen.some(packet => packet.type === 'shutdownComplete'));
         } finally { clearTimeout(timeout); fs.rmSync(folder, { recursive: true, force: true }); }

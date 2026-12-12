@@ -43,6 +43,8 @@ const PANE_HARD_LIMIT = 9;
 const AGENT_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
 const AGENT_IMAGE_TURN_BYTES = 24 * 1024 * 1024;
 const AGENT_IMAGE_TURN_COUNT = 16;
+const USER_ATTACHMENT_LIMIT = 8;
+const USER_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
 const MAIN_CAPABILITY_UPDATES = [
     {
         version: '1.1.0.0',
@@ -418,7 +420,7 @@ function runProcess(command, args, options = {}) {
             reject(options.signal.reason || new Error('操作已取消。'));
             return;
         }
-        const hasInput = typeof options.input === 'string';
+        const hasInput = typeof options.input === 'string' || Buffer.isBuffer(options.input);
         const child = spawnLocal(command, args, {
             cwd: options.cwd,
             env: options.env || process.env,
@@ -611,7 +613,7 @@ function runRemoteCommand(sshConfig, command, env = process.env, timeout = 15000
     const marker = `__BATON_CMD_${randomBytes(6).toString('hex')}__`;
     const wrapped = `printf '${marker}\\n'; ${command}`;
     args.push(ssh.host, `bash -lc ${posixQuote(wrapped)}`);
-    return runProcess(sshExe, args, { env, timeout, signal: options.signal, maxOutput: options.maxOutput }).then(res => {
+    return runProcess(sshExe, args, { env, timeout, signal: options.signal, maxOutput: options.maxOutput, input: options.input }).then(res => {
         const idx = res.stdout.indexOf(`${marker}\n`);
         const crlfIdx = idx < 0 ? res.stdout.indexOf(`${marker}\r\n`) : -1;
         let stdout = res.stdout;
@@ -1100,6 +1102,15 @@ function unicodePrefix(text, limit) {
     return text.slice(0, text.codePointAt(end - 1) > 0xffff ? end - 1 : end);
 }
 
+function dialogExcerpt(text, limit) {
+    const gap = '\n\n[中间部分已省略，以下为最近的对话内容]\n\n';
+    if (text.length <= limit || limit <= gap.length) return unicodePrefix(text, limit);
+    const head = unicodePrefix(text, Math.floor((limit - gap.length) / 4));
+    let start = text.length - (limit - gap.length - head.length);
+    if (text.codePointAt(start - 1) > 0xffff) start++;
+    return head + gap + text.slice(start);
+}
+
 function clipText(value, max = 38) {
     const text = String(value || '').replace(/\s+/g, ' ').trim();
     if (!text) return '';
@@ -1512,6 +1523,39 @@ function rasterMimeType(bytes) {
     if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
     if (bytes.length >= 13 && /^GIF8[79]a$/.test(bytes.toString('ascii', 0, 6))) return 'image/gif';
     return null;
+}
+
+function userAttachments(value) {
+    if (value == null) return [];
+    if (!Array.isArray(value) || value.length > USER_ATTACHMENT_LIMIT || value.some(file =>
+        !isRecord(file) || typeof file.path !== 'string' || !path.isAbsolute(file.path) ||
+        typeof file.name !== 'string' || !file.name || /[\x00-\x1f\x7f]/.test(file.name) ||
+        file.name !== path.basename(file.path)))
+        throw new Error('消息附件格式无效。');
+    return value.map(({ name, path }) => ({ name, path }));
+}
+
+async function uploadUserAttachment(ssh, name, bytes, env, signal) {
+    const key = randomBytes(12).toString('hex');
+    const command = [
+        'set -e',
+        'umask 077',
+        `folder="$HOME/.cache/baton/attachments/${key}"`,
+        'mkdir -p -- "$folder"',
+        `target="$folder"/${posixQuote(name)}`,
+        'tmp=$(mktemp -- "$folder/.upload.XXXXXX")',
+        `trap 'rm -f -- "$tmp"' EXIT`,
+        'cat > "$tmp"',
+        `[ "$(wc -c < "$tmp")" -eq ${bytes.length} ]`,
+        'mv -- "$tmp" "$target"',
+        'printf "%s\\n" "$target"'
+    ].join('\n');
+    const result = await runRemoteCommand(ssh, command, env, 45000, { input: bytes, signal });
+    const remotePath = result.stdout.replace(/\r?\n$/, '');
+    if (result.code !== 0 || !path.posix.isAbsolute(remotePath) || /[\x00-\x1f]/.test(remotePath) ||
+        !remotePath.endsWith(`/.cache/baton/attachments/${key}/${name}`))
+        throw new Error('无法上传附件到 SSH / WSL：' + safeError(result.stderr || name));
+    return remotePath;
 }
 
 function agentImageBlock(block) {
@@ -2553,6 +2597,7 @@ class AgentSession {
         }
         const capabilities = await this.peer.call('initialize', { protocolVersion: 1, clientCapabilities,
             clientInfo: { name: 'baton', version: '2.0.0' } });
+        this.acceptsInputImages = capabilities?.agentCapabilities?.promptCapabilities?.image === true;
         const mcpEntry = this.reviewerMode ? null : (this.definition.remote ? this.definition.remoteMcp : this.mcp);
         const mcpServers = mcpEntry ? [{ name: mcpEntry.name, command: mcpEntry.command, args: mcpEntry.args, env: mcpEntry.env || [] }] : [];
         const params = { cwd: this.effectiveDirectory(), mcpServers };
@@ -2582,13 +2627,26 @@ class AgentSession {
         if (result?.models) this.acpModels = result.models;
     }
 
+    codexPermissionProfiles(refresh = false) {
+        if (!refresh && this.codexProfiles) return this.codexProfiles;
+        this.codexProfiles = this.peer.call('permissionProfile/list', { cwd: this.effectiveDirectory(), limit: 100 }, 5000)
+            .then(result => result.data || []).catch(() => []);
+        return this.codexProfiles;
+    }
+
+    defaultCodexProfile(profiles) {
+        const id = this.codexDefaults?.activePermissionProfile?.id;
+        const custom = id && !Object.hasOwn(ACCESS_NAMES, id) && profiles.find(profile => profile.id === id && profile.allowed);
+        return custom || profiles.find(profile => profile.id === ':workspace' && profile.allowed);
+    }
+
     async codexCatalog(refresh) {
         if (!refresh && this.catalog) return this.catalog;
         const list = (method, params = {}) => this.peer.call(method, params).then(result => result.data || []);
         const [models, modes, access] = await Promise.all([
             list('model/list', { limit: 100, ...(this.codexDefaults?.modelProvider ? { modelProvider: this.codexDefaults.modelProvider } : {}) }),
             list('collaborationMode/list').catch(() => []),
-            list('permissionProfile/list', { cwd: this.effectiveDirectory(), limit: 100 }).catch(() => [])
+            this.codexPermissionProfiles(refresh)
         ]);
         this.catalog = { models, modes, access };
         return this.catalog;
@@ -2644,13 +2702,14 @@ class AgentSession {
         const fallback = models.find(item => item.isDefault);
         const activeModel = preferences.model || defaults.model || fallback?.model || fallback?.id;
         const model = models.find(item => (item.model || item.id) === activeModel);
+        const defaultProfile = this.defaultCodexProfile(access);
         const fields = [
             this.codexModelField(models, activeModel),
             settingField('effort', preferences.effort || (preferences.model ? model?.defaultReasoningEffort : defaults.reasoningEffort) || model?.defaultReasoningEffort,
                 (model?.supportedReasoningEfforts || []).map(item => ({ value: item.reasoningEffort, label: EFFORT_NAMES[item.reasoningEffort] || item.reasoningEffort }))),
             settingField('mode', preferences.mode || defaults.collaborationMode?.mode || 'default',
                 modes.filter(item => item.mode && item.name).map(item => ({ value: item.mode, label: MODE_NAMES[item.mode] || item.name }))),
-            settingField('access', preferences.access || defaults.activePermissionProfile?.id ||
+            settingField('access', preferences.access || defaultProfile?.id || defaults.activePermissionProfile?.id ||
                 ({ readOnly: ':read-only', workspaceWrite: ':workspace', dangerFullAccess: ':danger-full-access' })[defaults.sandbox?.type],
                 access.filter(profile => profile.allowed === true).map(profile => ({ value: profile.id, label: ACCESS_NAMES[profile.id] || profile.name || profile.id }))),
             approval
@@ -2745,9 +2804,11 @@ class AgentSession {
             approvalPolicy: nativePolicy,
             approvalMode
         };
-        if (approvalMode === 'auto' && !preferences.access) {
-            const accessField = fields.find(field => field.id === 'access');
-            if (accessField?.choices.some(c => c.value === ':workspace')) options.permissions = ':workspace';
+        if (!preferences.access) {
+            const profiles = this.catalog?.access || await this.codexPermissionProfiles();
+            const profile = this.defaultCodexProfile(profiles);
+            if (profile) options.permissions = profile.id;
+            else if (!profiles.length) options.sandboxPolicy = { type: 'workspaceWrite', networkAccess: false };
         }
         let targetMode = preferences.mode;
         if (!targetMode && approvalMode === 'auto') {
@@ -2780,6 +2841,36 @@ class AgentSession {
             toolCount: turn.toolCount,
             detail: turn.timeline.length ? turn.timeline.join('\n') : label
         });
+    }
+
+    async attachmentInput(attachments, signal) {
+        const native = [];
+        const paths = [];
+        let inlineBytes = 0;
+        for (const attachment of attachments) {
+            signal.throwIfAborted();
+            let bytes;
+            try {
+                const info = await fs.promises.stat(attachment.path);
+                if (!info.isFile() || info.size > USER_ATTACHMENT_MAX_BYTES) throw new Error('附件超过大小上限或不是文件。');
+                bytes = await fs.promises.readFile(attachment.path, { signal });
+                if (bytes.length > USER_ATTACHMENT_MAX_BYTES) throw new Error('附件超过大小上限。');
+            } catch (error) {
+                throw new Error(`无法读取附件 ${attachment.name}：${safeError(error)}`);
+            }
+            const filePath = this.definition.remote
+                ? await uploadUserAttachment(this.workspace.ssh, attachment.name, bytes, this.definition.env || process.env, signal)
+                : attachment.path;
+            paths.push(JSON.stringify(filePath));
+            const mimeType = rasterMimeType(bytes);
+            if (mimeType && this.definition.protocol === 'codex') {
+                native.push({ type: 'localImage', path: filePath });
+            } else if (mimeType && this.acceptsInputImages && inlineBytes + bytes.length <= AGENT_IMAGE_MAX_BYTES) {
+                inlineBytes += bytes.length;
+                native.push({ type: 'image', mimeType, data: bytes.toString('base64') });
+            }
+        }
+        return [{ type: 'text', text: 'User attachments (read these files as needed):\n- ' + paths.join('\n- ') }, ...native];
     }
 
     async prompt(text, origin, roster, options = {}) {
@@ -2831,10 +2922,15 @@ class AgentSession {
             }
             if (context.length) input.push({ type: 'text', text: `[Collaboration Chat context]\n${context.join('\n')}\n[End Collaboration Chat context]\n\n` });
         }
-        input.push({ type: 'text', text });
         this.turn = turn;
         const guard = this.createTurnTimeout(turn, codex ? 'Codex' : (LABEL[this.agent] || 'Agent'));
         try {
+            if (origin?.attachments?.length) {
+                turn.attachmentUpload = new AbortController();
+                input.push(...await Promise.race([this.attachmentInput(origin.attachments, turn.attachmentUpload.signal), guard.promise]));
+            }
+            if (turn.cancelled) throw new Error('已停止。');
+            input.push({ type: 'text', text });
             if (codex) await this.promptCodex(input, turn, guard);
             else {
                 const rpcTimeout = this.reviewerMode ? MAIN_REVIEW_TIMEOUT + 5000 : (this.maxTimeoutMs > 0 ? this.maxTimeoutMs + 5000 : 0);
@@ -2873,6 +2969,7 @@ class AgentSession {
             return reply;
         } finally {
             turn.imageReadAbort?.abort();
+            turn.attachmentUpload?.abort();
             this.cancelQuestions(turn);
             guard.clear();
             this.turn = null;
@@ -2970,18 +3067,19 @@ class AgentSession {
         };
         turn.started = Promise.race([
             this.peer.call('turn/start', { threadId: this.sessionId,
-                input: input.map(block => ({ ...block, text_elements: [] })), ...wireOptions }, OPEN_TIMEOUT, setTurnId),
+                input: input.map(block => block.type === 'text' ? { ...block, text_elements: [] } : block), ...wireOptions }, OPEN_TIMEOUT, setTurnId),
             guard.promise
         ]);
         const started = await turn.started;
         if (!turn.id) setTurnId(started);
         if (turn.id) {
             if (!denyAllTools) {
-                const { model, effort, permissions, approvalPolicy, collaborationMode } = wireOptions;
+                const { model, effort, permissions, sandboxPolicy, approvalPolicy, collaborationMode } = wireOptions;
                 this.codexDefaults = { ...this.codexDefaults,
                     ...(model ? { model } : {}),
                     ...(effort ? { reasoningEffort: effort } : {}),
                     ...(permissions ? { activePermissionProfile: { id: permissions } } : {}),
+                    ...(sandboxPolicy ? { activePermissionProfile: null, sandbox: sandboxPolicy } : {}),
                     ...(approvalPolicy ? { approvalPolicy } : {}),
                     ...(collaborationMode ? { collaborationMode } : {})
                 };
@@ -3508,6 +3606,7 @@ class AgentSession {
         const active = this.turn;
         active.cancelled = true;
         active.imageReadAbort?.abort();
+        active.attachmentUpload?.abort();
         this.cancelQuestions(active);
         if (this.definition.protocol === 'acp') this.peer.notify('session/cancel', { sessionId: this.sessionId });
         else if (this.turn.id) this.peer.call('turn/interrupt', { threadId: this.sessionId, turnId: this.turn.id }).catch(() => {});
@@ -3516,6 +3615,7 @@ class AgentSession {
 
     close() {
         this.turn?.imageReadAbort?.abort();
+        this.turn?.attachmentUpload?.abort();
         this.cancelQuestions(this.turn);
         this.peer?.close();
     }
@@ -3532,6 +3632,7 @@ function normalizePanesFromSettings(settings) {
                 isMain: p.isMain === true,
                 useSsh: p.useSsh === true,
                 directory: typeof p.directory === 'string' ? p.directory.trim() : '',
+                editingMessage: p.editingMessage === true,
                 worktreePath: typeof p.worktreePath === 'string' ? p.worktreePath.trim() : '',
                 worktreeBranch: typeof p.worktreeBranch === 'string' ? p.worktreeBranch.trim() : '',
                 worktreeBaseDir: typeof p.worktreeBaseDir === 'string' ? p.worktreeBaseDir.trim() : '',
@@ -3570,7 +3671,7 @@ class Coordinator {
         this.wakeSpillTimeout = options?.wakeSpillTimeoutMs ?? WAKE_SPILL_TIMEOUT;
         this.handoffTimeoutMs = typeof options?.handoffTimeoutMs === 'number' && options.handoffTimeoutMs > 0 ? options.handoffTimeoutMs : 45000;
         this.rooms = new Map();
-        this.pendingRoomJobs = new Map();
+        this.pendingRoomWakes = new Map();
         this.approvals = new Map();
         this.questions = new Map();
         this.bindingAcks = new Map();
@@ -3701,10 +3802,12 @@ class Coordinator {
         if (!fs.statSync(settings.directory).isDirectory()) throw new Error('项目目录不存在。');
 
         let room = this.rooms.get(settings.id);
+        const opening = !room;
         const nextSsh = settings.ssh || null;
         const nextKnownProjects = Array.isArray(settings.knownProjects) ? settings.knownProjects.slice(0, 30) : [];
         const nextOrchestrator = normalizeOrchestrator(settings.orchestrator);
         if (!room) {
+            const savedWake = this.pendingRoomWakes.get(settings.id);
             this.rooms.set(settings.id, room = {
                 id: settings.id,
                 directory: settings.directory,
@@ -3725,18 +3828,21 @@ class Coordinator {
                 worktreeLocks: new Set(),
                 worktreeTransitions: new Map(),
                 mergedWorktrees: new Map(),
+                messageEditReservations: new Map(),
                 spawnReservations: new Map(),
                 sessionIds: { ...settings.sessionIds },
                 sessionBindings: { ...settings.sessionBindings },
                 contextHandoffs: settings.contextHandoffs && typeof settings.contextHandoffs === 'object' ? { ...settings.contextHandoffs } : {},
                 preferences: { ...settings.preferences },
                 lastTaskText: {},
-                asyncJobs: this.pendingRoomJobs.get(settings.id) || new Map(),
+                asyncJobs: savedWake?.jobs || new Map(),
+                peerDialogs: savedWake?.peerDialogs || new Map(),
+                manualWait: savedWake?.manualWait || null,
                 pendingWake: false,
                 preparingWake: false,
                 wakeTimer: null
             });
-            this.pendingRoomJobs.delete(settings.id);
+            this.pendingRoomWakes.delete(settings.id);
         }
 
         const prevPaneMap = new Map(room.panes.map(p => [p.id, p]));
@@ -3770,6 +3876,8 @@ class Coordinator {
             room.sessionIds = { ...settings.sessionIds };
             room.sessionBindings = { ...settings.sessionBindings };
             room.preferences = { ...settings.preferences };
+            room.peerDialogs.clear();
+            room.manualWait = null;
         } else {
             const incomingSessionIds = settings.sessionIds && typeof settings.sessionIds === 'object' ? settings.sessionIds : {};
             const incomingHandoffs = settings.contextHandoffs && typeof settings.contextHandoffs === 'object' ? settings.contextHandoffs : {};
@@ -3816,6 +3924,26 @@ class Coordinator {
                 if (pane) pane.worktreeParked = false;
             }
         }
+        for (const pane of panes) {
+            const rewinding = pane.editingMessage && room.messageEditReservations.has(pane.id);
+            // The desktop supplies persisted final replies on activation and on rewind.
+            // Ordinary settings updates can lag an accepted wake and must not replay it.
+            if (pane.id !== mainPane.id && (rewinding || opening || !prevPaneMap.has(pane.id))) {
+                const saved = settings.panes?.find(p => p.id === pane.id)?.pendingDialog;
+                if (Array.isArray(saved) && (rewinding || !room.peerDialogs.has(pane.id))) {
+                    const turns = saved.filter(turn => typeof turn?.run === 'string' && typeof turn.answer === 'string'
+                        && Array.isArray(turn.questions) && turn.questions.length && turn.questions.every(q => typeof q === 'string'));
+                    this.setPeerDialog(room, pane, turns);
+                }
+            }
+            if (!rewinding) continue;
+            clearTimeout(room.messageEditReservations.get(pane.id));
+            room.messageEditReservations.delete(pane.id);
+            room.sessions.get(pane.id)?.close();
+            room.sessions.delete(pane.id);
+            delete room.sessionIds[pane.id];
+            delete room.sessionBindings[pane.id];
+        }
         room.directory = settings.directory;
         room.main = mainPane.id;
         room.panes = panes;
@@ -3829,8 +3957,11 @@ class Coordinator {
             for (const pane of panes) {
                 if (room.turns.has(pane.id) || this.worktreeBlocked(room, pane.id)) continue;
                 const handoff = settings.contextHandoffs[pane.id];
-                if (typeof handoff === 'string' && handoff.trim()) room.contextHandoffs[pane.id] = handoff.trim().slice(0, 6000);
-                else delete room.contextHandoffs[pane.id];
+                if (typeof handoff === 'string' && handoff.trim()) {
+                    const retained = handoff.trim();
+                    const limit = retained.startsWith('[消息编辑 · 回退后的对话]') ? 24000 : 6000;
+                    room.contextHandoffs[pane.id] = unicodePrefix(retained, limit);
+                } else delete room.contextHandoffs[pane.id];
             }
         }
         if (settings.preferences && typeof settings.preferences === 'object') {
@@ -3849,7 +3980,36 @@ class Coordinator {
         const room = this.room(settings);
         room.pendingClose = false;
         void this.flush(room, room.main);
+        this.emitAsyncJobs(room);
         this.scheduleMainWake(room);
+    }
+
+    setMainWaiting({ workspace, enabled }) {
+        const room = this.room(workspace);
+        if (enabled) room.manualWait ||= { results: new Map(), paused: false };
+        else room.manualWait = null;
+        this.emitAsyncJobs(room);
+        this.scheduleMainWake(room);
+    }
+
+    prepareMessageEdit(packet) {
+        const room = this.room(packet.workspace);
+        const paneId = packet.pane;
+        const pane = this.pane(room, paneId);
+        const reply = (ok, text) => this.emit({
+            type: 'messageEditReady', workspace: room.id, pane: paneId, run: packet.id, ok, text
+        });
+        if (!pane || pane.worktreeParked || pane.editingMessage || room.messageEditReservations.has(paneId) ||
+            room.turns.has(paneId) || room.queued.has(paneId) || room.connecting.has(paneId) ||
+            room.configuring.has(paneId) || room.handoffs.has(paneId) || this.worktreeBlocked(room, paneId))
+            return reply(false, '请在此窗格空闲时回退消息。');
+        const timer = setTimeout(() => {
+            room.messageEditReservations.delete(paneId);
+            this.scheduleMainWake(room);
+        }, 15000);
+        timer.unref?.();
+        room.messageEditReservations.set(paneId, timer);
+        reply(true);
     }
 
     async fromUser(packet) {
@@ -3858,16 +4018,20 @@ class Coordinator {
             const paneId = packet.pane || packet.agent;
             const targetId = packet.targetPane || packet.target;
             const text = packet.text;
+            const attachments = userAttachments(packet.attachments);
+            packet = { ...packet, attachments: attachments.length ? attachments : undefined };
             if (!targetId && (room.turns.has(paneId) || room.queued.has(paneId)) && this.pane(room, paneId) &&
-                typeof text === 'string' && text.trim() && text.length <= 12000) {
+                typeof text === 'string' && (text.trim() || attachments.length) && text.length <= 12000) {
                 const queue = room.queued.get(paneId) || [];
                 if (queue.length >= 12) {
-                    this.emit({ type: 'submissionError', workspace: room.id, pane: paneId, agent: paneId, text: '排队消息已达 12 条。', draft: text });
+                    this.emit({ type: 'submissionError', workspace: room.id, pane: paneId, agent: paneId,
+                        text: '排队消息已达 12 条。', draft: text, draftAttachments: packet.attachments });
                     return;
                 }
                 room.queued.set(paneId, queue);
                 queue.push({ ...packet, pane: paneId, queued: true });
-                this.emit({ type: 'queued', workspace: room.id, pane: paneId, agent: paneId, text, remaining: queue.length });
+                this.emit({ type: 'queued', workspace: room.id, pane: paneId, agent: paneId, text,
+                    attachments: packet.attachments, remaining: queue.length });
                 void this.flush(room, paneId);
             } else {
                 await this.dispatch(room, { ...packet, pane: paneId, targetPane: targetId });
@@ -3879,15 +4043,18 @@ class Coordinator {
 
     async dispatch(room, packet) {
         try {
-            if (packet.targetPane) await this.delegate(room, room.main, packet.targetPane, packet.text, true, packet.id);
-            else await this.run(room, packet.pane, packet.text, packet.id, { restartParked: packet.restartParked === true }, packet.queued);
+            const attachments = packet.attachments;
+            if (packet.targetPane) await this.delegate(room, room.main, packet.targetPane, packet.text, true, packet.id, { attachments });
+            else await this.run(room, packet.pane, packet.text, packet.id, { restartParked: packet.restartParked === true, attachments }, packet.queued);
         } catch (error) { this.reportError(packet, error); }
     }
 
     reportError(packet, error) {
         const paneId = packet.targetPane || packet.target || packet.pane || packet.agent;
         if (!error.handled) this.emit({ type: packet.queued ? 'submissionError' : 'error', workspace: packet.workspace?.id,
-            pane: paneId, agent: paneId, run: packet.id, text: safeError(error) });
+            pane: paneId, agent: paneId, run: packet.id, text: safeError(error),
+            ...(packet.attachments?.length && { draft: packet.draftText ?? packet.text, draftPane: packet.pane || packet.agent,
+                draftAttachments: packet.attachments }) });
     }
 
     roster(room) {
@@ -3943,7 +4110,7 @@ class Coordinator {
                 }
                 if (!queue?.length) return;
                 const next = queue[0];
-                if (next.triedTurn === active.id) return;
+                if (next.attachments?.length || next.triedTurn === active.id) return;
                 next.triedTurn = active.id;
                 let sent;
                 try { sent = await session.steer(next.text); }
@@ -3952,7 +4119,10 @@ class Coordinator {
                 if (sent !== false) {
                     queue.shift();
                     if (!queue.length) room.queued.delete(paneId);
-                    if (sent === true) this.emit({ type: 'steered', workspace: room.id, pane: paneId, agent: paneId, remaining: queue.length });
+                    if (sent === true) {
+                        active.questions?.push(next.text);
+                        this.emit({ type: 'steered', workspace: room.id, pane: paneId, agent: paneId, remaining: queue.length });
+                    }
                     else this.emit({ type: 'submissionError', workspace: room.id, pane: paneId, agent: paneId, remaining: queue.length,
                         text: '插话是否送达无法确认，请查看当前回复。' });
                 } else if (room.turns.get(paneId) === active) return;
@@ -4004,6 +4174,7 @@ class Coordinator {
     openSession(room, paneId, { resumeParked = false, restartParked = false } = {}) {
         const pane = this.pane(room, paneId);
         if (!pane) return Promise.reject(new Error('找不到对应的 Agent 聊天框。'));
+        if (room.messageEditReservations.has(paneId)) return Promise.reject(new Error('正在回退此窗格的消息。'));
         if (this.worktreeBlocked(room, paneId)) return Promise.reject(new Error('窗格正在处理 Git Worktree 操作。'));
         if (pane.worktreeParked && !resumeParked) return Promise.reject(new Error('窗格已泊车，发送消息后才会恢复连接。'));
         if (!restartParked && !room.sessionIds[paneId] && (pane.worktreeParked || room.missingBindings.includes(paneId)))
@@ -4373,12 +4544,14 @@ class Coordinator {
     async run(room, paneId, text, runId, origin, queued = false) {
         const pane = this.pane(room, paneId);
         if (!pane) throw new Error('请先打开对应的 Agent 聊天框。');
+        if (room.messageEditReservations.has(paneId)) throw new Error('正在回退此窗格的消息。');
         if (this.worktreeBlocked(room, paneId)) throw new Error('窗格正在处理 Git Worktree 操作，请稍等。');
         if (room.handoffs?.has(paneId)) throw new Error(`${paneLabel(pane)} 正在生成交接单，请稍等。`);
         if (room.turns.has(paneId)) throw new Error(`${paneLabel(pane)} 正在回复，请等本轮结束。`);
         if (room.configuring.has(paneId)) throw new Error(`${paneLabel(pane)} 正在切换设置，请稍等。`);
         const maxLen = origin?.systemWake ? WAKE_PROMPT_CHAR_LIMIT : 12000;
-        if (typeof text !== 'string' || !text.trim() || text.length > maxLen) throw new Error(`消息必须在 1 到 ${maxLen} 个字符之间。`);
+        if (typeof text !== 'string' || (!text.trim() && !origin?.attachments?.length) || text.length > maxLen)
+            throw new Error(`请输入消息或添加附件，正文最多 ${maxLen} 个字符。`);
         const source = origin?.source;
         const manual = !origin?.systemWake && (!source || origin.manual === true);
         const restartParked = origin?.restartParked === true;
@@ -4393,14 +4566,18 @@ class Coordinator {
             cancelled: false,
             source,
             manual: origin?.manual,
+            questions: manual && paneId !== room.main ? [text] : null,
             asyncJobId: origin?.asyncJobId || null,
             systemWake: origin?.systemWake === true
         };
+        const startedAt = Date.now();
         room.turns.set(paneId, data);
+        if (pane.editingMessage) pane.editingMessage = false;
         if (!data.systemWake) room.lastTaskText[paneId] = text;
         const notify = (type, payload) => this.emit({ ...payload, type, workspace: room.id, pane: paneId, agent: paneId, run: runId, source });
         notify('start', {
             text,
+            attachments: origin?.attachments,
             queued,
             manual,
             restartParked,
@@ -4408,7 +4585,9 @@ class Coordinator {
             systemWake: data.systemWake || undefined,
             displaySummary: origin?.displaySummary || undefined
         });
+        if (paneId !== room.main && room.manualWait && !data.asyncJobId) this.emitAsyncJobs(room);
         let session;
+        let report;
         try {
             if (recovering) {
                 await this.checkParkedDirectory(room, pane);
@@ -4437,7 +4616,8 @@ class Coordinator {
             const handoff = typeof room.contextHandoffs?.[paneId] === 'string' && room.contextHandoffs[paneId].trim()
                 ? room.contextHandoffs[paneId].trim()
                 : '';
-            const promptText = handoff ? `${handoff}\n\n[用户最新指令]\n${text}` : text;
+            const inputText = text.trim() || !origin?.attachments?.length ? text : '请查看这条消息的附件。';
+            const promptText = handoff ? `${handoff}\n\n[用户最新指令]\n${inputText}` : inputText;
             const capabilityUpdate = paneId === room.main
                 ? pendingMainCapabilityUpdate(room.appVersion, room.mainCapabilityVersion) : null;
             const context = capabilityUpdate && resumingMain
@@ -4446,11 +4626,13 @@ class Coordinator {
             const reply = await session.prompt(promptText, origin, context, options);
             data.onWakeAccepted?.();
             if (data.cancelled) throw new Error('已停止。');
+            report = { status: 'completed', resultText: reply || '' };
             if (handoff) delete room.contextHandoffs[paneId];
             if (capabilityUpdate) room.mainCapabilityVersion = capabilityUpdate.version;
             emitReplyDeltas(data, 'progress', data.progress, delta => notify('reply', delta));
             emitReplyDeltas(data, 'final', reply, delta => notify('reply', delta));
-            notify('finish', { ok: true, handoffConsumed: Boolean(handoff), mainCapabilityVersion: capabilityUpdate?.version });
+            notify('finish', { ok: true, handoffConsumed: Boolean(handoff), mainCapabilityVersion: capabilityUpdate?.version,
+                ...(data.questions && { peerDialog: true, steers: data.questions.slice(1) }) });
             if (session.readQuota) {
                 void this.trackProbe(room, paneId, async () => {
                     if (this.pane(room, paneId)?.worktreeParked || this.worktreeBlocked(room, paneId)) return;
@@ -4465,6 +4647,7 @@ class Coordinator {
                 room.sessions.delete(paneId);
             }
             const shown = data.cancelled ? new Error('已停止。') : error;
+            report = { status: 'failed', errorText: safeError(shown) };
             notify('finish', { ok: false, text: safeError(shown), cancelled: data.cancelled,
                 ...(recovering && !data.cancelled ? { recoveryRequired: true, canRestart } : {}) });
             shown.handled = true;
@@ -4478,6 +4661,28 @@ class Coordinator {
             if (paneId === room.main) {
                 this.emitAsyncJobs(room);
                 this.scheduleMainWake(room);
+            } else if (!data.asyncJobId) {
+                if (!data.cancelled && report) {
+                    const wait = room.manualWait;
+                    if (wait) wait.paused = false;
+                    if (data.questions && report.status === 'completed') {
+                        const turns = room.peerDialogs.get(paneId)?.turns || [];
+                        this.setPeerDialog(room, pane, [...turns, { run: runId, questions: data.questions, answer: report.resultText }]);
+                        wait?.results.delete(paneId);
+                    } else if (wait) {
+                        wait.results.set(paneId, {
+                            ...this.peerTaskDetails(room, pane, text),
+                            id: 'job-' + randomBytes(6).toString('hex'),
+                            startedAt,
+                            finishedAt: Date.now(),
+                            ...report
+                        });
+                    }
+                }
+                if (room.manualWait) {
+                    this.emitAsyncJobs(room);
+                    this.scheduleMainWake(room);
+                }
             }
             this.finishPendingClose(room);
         }
@@ -4510,8 +4715,19 @@ class Coordinator {
             pane: room.main,
             agent: room.main,
             runningCount: running.length,
+            manualWaiting: Boolean(room.manualWait),
+            waitingPeerCount: room.manualWait ? this.runningPeerCount(room) : 0,
             jobs
         });
+    }
+
+    runningPeerCount(room) {
+        const busy = new Set([...room.turns.keys(), ...room.queued.keys()]);
+        for (const job of room.asyncJobs.values()) {
+            if (job.status === 'running') busy.add(job.targetPaneId);
+        }
+        busy.delete(room.main);
+        return busy.size;
     }
 
     paneModel(room, paneId) {
@@ -4539,6 +4755,7 @@ class Coordinator {
             worktreeParked: Boolean(p.worktreeParked),
             followsMain: !p.directory && !p.worktreePath,
             busy: room.turns.has(p.id) || room.queued.has(p.id) || room.configuring.has(p.id)
+                || p.editingMessage || room.messageEditReservations.has(p.id)
         }));
     }
 
@@ -4553,6 +4770,7 @@ class Coordinator {
             return JSON.stringify({
                 agents: openPeers,
                 activeAsyncJobs: this.listAsyncJobs(room),
+                manualWaitingForPeers: Boolean(room.manualWait),
                 activePeerCount: stats.activePeers.length,
                 parkedWorktreePeers: stats.parkedPeers.length,
                 totalPanes: room.panes.length,
@@ -4822,11 +5040,26 @@ class Coordinator {
         return rem ? `${mins}m${rem}s` : `${mins}m`;
     }
 
+    peerTaskDetails(room, pane, text) {
+        return {
+            targetPaneId: pane.id,
+            targetName: paneLabel(pane),
+            agent: pane.agent,
+            useSsh: Boolean(pane.useSsh),
+            worktreePath: pane.worktreePath || '',
+            worktreeBranch: pane.worktreeBranch || '',
+            worktreeBaseDir: pane.worktreeBaseDir || '',
+            worktreeSsh: pane.useSsh ? room.ssh : null,
+            taskSummary: clipText(text, 220)
+        };
+    }
+
     dispatchAsync(room, sourcePaneId, targetPaneId, text, routing = {}) {
         const active = room.turns.get(sourcePaneId);
         const sourcePane = this.pane(room, sourcePaneId);
         const targetPane = this.pane(room, targetPaneId);
         if (sourcePaneId !== room.main || targetPaneId === sourcePaneId || !targetPane) throw new Error('请先打开目标 Agent 窗格。' + this.roster(room));
+        if (targetPane.editingMessage || room.messageEditReservations.has(targetPaneId)) throw new Error('目标窗格正在编辑消息。');
         if (this.worktreeBlocked(room, targetPaneId)) throw new Error('窗格正在处理 Git Worktree 操作，请稍等。');
         if (room.turns.has(targetPaneId) || room.queued.has(targetPaneId) || room.configuring.has(targetPaneId) || room.handoffs?.has(targetPaneId)) throw new Error(`${paneLabel(targetPane)} 正在处理请求。`);
         if (!active || active.cancelled || active.replies >= 12) throw new Error('当前主 Agent 回合已结束或已达到单轮协作派发上限。');
@@ -4836,18 +5069,10 @@ class Coordinator {
         const jobId = 'job-' + randomBytes(6).toString('hex');
         const wakeOn = routing.wakeOn === 'any' ? 'any' : 'all';
         const job = {
+            ...this.peerTaskDetails(room, targetPane, text),
             id: jobId,
             batchId: active.id,
             sourcePaneId,
-            targetPaneId,
-            targetName: paneLabel(targetPane),
-            agent: targetPane.agent,
-            useSsh: Boolean(targetPane.useSsh),
-            worktreePath: targetPane.worktreePath || '',
-            worktreeBranch: targetPane.worktreeBranch || '',
-            worktreeBaseDir: targetPane.worktreeBaseDir || '',
-            worktreeSsh: targetPane.useSsh ? room.ssh : null,
-            taskSummary: clipText(text, 220),
             wakeOn,
             startedAt: Date.now(),
             finishedAt: null,
@@ -4857,6 +5082,10 @@ class Coordinator {
             notifiedMain: false
         };
         room.asyncJobs.set(jobId, job);
+        for (const item of room.asyncJobs.values()) {
+            if (item.batchId === active.id && item.status === 'completed' && item.wakeOn === 'all' && !item.notifiedMain)
+                item.readyForWake = false;
+        }
 
         const link = (phase, body) => this.emit({ type: 'link', workspace: room.id, source: sourcePaneId, pane: targetPaneId, agent: targetPaneId, run: jobId, phase, text: body, async: true });
         link('sending', text);
@@ -4874,16 +5103,14 @@ class Coordinator {
             job.resultText = result || '';
             job.finishedAt = Date.now();
             link('returning');
-            this.emitAsyncJobs(room);
-            this.evaluateAsyncWake(room, job);
+            this.finishAsyncJob(room, job);
         }, error => {
             const cancelled = error?.message === '已停止。';
             job.status = cancelled ? 'cancelled' : 'failed';
             job.errorText = safeError(error);
             job.finishedAt = Date.now();
             link(cancelled ? 'cancelled' : 'failed', job.errorText);
-            this.emitAsyncJobs(room);
-            this.evaluateAsyncWake(room, job);
+            this.finishAsyncJob(room, job);
         });
 
         return JSON.stringify({
@@ -4897,14 +5124,61 @@ class Coordinator {
         });
     }
 
-    readyWakeJobs(room) {
-        const jobs = [...room.asyncJobs.values()];
-        const runningBatches = new Set(jobs.filter(job => job.status === 'running').map(job => job.batchId));
-        return jobs.filter(job => job.status !== 'running' && !job.notifiedMain &&
-            (job.status === 'failed' || job.wakeOn === 'any' || !runningBatches.has(job.batchId)));
+    setPeerDialog(room, pane, turns) {
+        if (!turns.length) {
+            room.peerDialogs.delete(pane.id);
+            return;
+        }
+        // Keep a stable snapshot while a wake is being prepared or awaiting acceptance.
+        room.peerDialogs.set(pane.id, {
+            ...this.peerTaskDetails(room, pane, '用户与副 Agent 的对话'),
+            id: 'dialog-' + randomBytes(6).toString('hex'),
+            status: 'completed', turns, finishedAt: Date.now()
+        });
     }
 
-    evaluateAsyncWake(room) {
+    acceptPeerDialog(room, job) {
+        const pane = job.targetPaneId;
+        const runs = job.turns.map(turn => turn.run);
+        const delivered = new Set(runs);
+        const current = room.peerDialogs.get(pane);
+        if (current) {
+            const turns = current.turns.filter(turn => !delivered.has(turn.run));
+            if (turns.length) room.peerDialogs.set(pane, { ...current, turns });
+            else room.peerDialogs.delete(pane);
+        }
+        this.emit({ type: 'peerDialogDelivered', workspace: room.id, pane, runs });
+    }
+
+    readyWakeJobs(room) {
+        const wait = room.manualWait;
+        if (wait && (wait.paused || this.runningPeerCount(room) > 0)) return [];
+        const jobs = [...room.asyncJobs.values()].filter(job => job.status !== 'running' && !job.notifiedMain && (wait || job.readyForWake));
+        // Direct chats can satisfy a manual wait, but never initiate automatic wakes.
+        if (!wait && !jobs.length) return [];
+        if (wait) jobs.push(...wait.results.values());
+        for (const pane of room.panes) {
+            const dialog = room.peerDialogs.get(pane.id);
+            if (dialog && !room.messageEditReservations.has(pane.id)) jobs.push(dialog);
+        }
+        return jobs;
+    }
+
+    finishAsyncJob(room, job) {
+        if (job.status === 'cancelled') {
+            job.notifiedMain = true;
+            this.pruneAsyncJobs(room);
+        } else {
+            if (room.manualWait) room.manualWait.paused = false;
+            const batch = [...room.asyncJobs.values()].filter(item => item.batchId === job.batchId);
+            // A stop can empty a batch, but only a real result can schedule its review.
+            if (batch.every(item => item.status !== 'running')) {
+                for (const item of batch) item.readyForWake = true;
+            } else if (job.status === 'failed' || job.wakeOn === 'any') {
+                job.readyForWake = true;
+            }
+        }
+        this.emitAsyncJobs(room);
         this.scheduleMainWake(room);
         this.finishPendingClose(room);
     }
@@ -4912,6 +5186,7 @@ class Coordinator {
     mainAvailableForWake(room) {
         const paneId = room.main;
         return this.rooms.get(room.id) === room && !this.closing && !room.pendingClose &&
+            !this.pane(room, paneId)?.editingMessage && !room.messageEditReservations.has(paneId) &&
             !room.turns.has(paneId) && !room.queued.has(paneId) && !room.connecting.has(paneId) &&
             !room.configuring.has(paneId) && !room.probing.has(paneId) && !room.handoffs?.has(paneId) && !this.worktreeBlocked(room, paneId);
     }
@@ -4938,22 +5213,29 @@ class Coordinator {
         const main = room.main;
         const mainPane = this.pane(room, main);
         const ssh = mainPane?.useSsh ? room.ssh : null;
+        const manualWait = room.manualWait;
         room.preparingWake = true;
         let accepted = false;
         let failed = false;
         try {
-            const { prompt, displaySummary, spillErrors, worktreeErrors } = await this.prepareWake(room, jobs, mainPane, ssh);
+            const { prompt, displaySummary, spillErrors, worktreeErrors } = await this.prepareWake(room, jobs, mainPane, ssh, Boolean(manualWait));
             const current = this.pane(room, main);
             if (room.main !== main || current?.useSsh !== mainPane?.useSsh
                 || (current?.useSsh && JSON.stringify(room.ssh) !== JSON.stringify(ssh))
-                || !this.mainAvailableForWake(room)) return;
+                || room.manualWait !== manualWait || !this.mainAvailableForWake(room)) return;
+            const ready = this.readyWakeJobs(room);
+            if (ready.length !== jobs.length || ready.some((job, i) => job !== jobs[i])) return;
             await this.run(room, main, prompt, 'wake-' + randomBytes(6).toString('hex'), {
                 systemWake: true,
                 displaySummary,
                 onWakeAccepted: () => {
                     if (accepted) return;
                     accepted = true;
-                    for (const job of jobs) job.notifiedMain = true;
+                    for (const job of jobs) {
+                        if (job.turns) this.acceptPeerDialog(room, job);
+                        else job.notifiedMain = true;
+                    }
+                    if (room.manualWait === manualWait) room.manualWait = null;
                     room.pendingWake = this.readyWakeJobs(room).length > 0;
                     this.pruneAsyncJobs(room);
                     this.emitAsyncJobs(room);
@@ -4977,7 +5259,7 @@ class Coordinator {
         this.emit({ type: 'wakeError', workspace: room.id, pane: room.main, agent: room.main, text });
     }
 
-    async prepareWake(room, jobs, mainPane, ssh) {
+    async prepareWake(room, jobs, mainPane, ssh, manualWaiting) {
         const worktrees = await Promise.allSettled(jobs.map(async job => {
             if (!job.worktreePath || job.status !== 'completed') return null;
             const controller = new AbortController();
@@ -4995,7 +5277,8 @@ class Coordinator {
             } finally { clearTimeout(timer); }
         }));
         const worktreeErrors = [];
-        const preface = '[系统事件驱动自动唤醒 · 异步副 Agent 任务结果汇总]';
+        const preface = manualWaiting ? '[用户已开启等待 · 副 Agent 任务结果汇总]'
+            : '[系统事件驱动自动唤醒 · 异步副 Agent 任务结果汇总]';
         const stillRunning = [...room.asyncJobs.values()].filter(job => job.status === 'running');
         const tail = [];
         if (stillRunning.length) {
@@ -5005,9 +5288,7 @@ class Coordinator {
         tail.push('以上为本次事件唤醒的全部状态更新，请据此自主推进后续处理或回复用户。');
 
         const entries = jobs.map((job, index) => {
-            const dur = this.formatElapsed((job.finishedAt || Date.now()) - job.startedAt);
-            const state = job.status === 'completed' ? '已完成' : job.status === 'failed' ? '执行失败' : '已取消';
-            const name = clipText(job.targetName, 120);
+            const name = clipText(job.turns ? paneLabel(this.pane(room, job.targetPaneId)) : job.targetName, 120);
             const worktree = worktrees[index];
             const count = worktree.value?.fileCount;
             if (worktree.status === 'rejected') worktreeErrors.push(`${name}（${safeError(worktree.reason)}）`);
@@ -5016,6 +5297,17 @@ class Coordinator {
             const wtInfo = job.worktreeBranch
                 ? ` | Worktree 分支: ${clipText(job.worktreeBranch, 220)}${worktreeStatus}`
                 : worktreeStatus;
+            if (job.turns) {
+                const summary = `${name}（${job.turns.length} 轮对话）`;
+                const header = `### ${summary}${wtInfo}\n以下是已完成的历史问答，供理解需求和结论，请勿逐条重答。`;
+                const text = job.turns.map(turn => [
+                    ...turn.questions.map(question => '用户：' + (question.trim() ? question : '（仅附件）')),
+                    `${name} 最终回复：${turn.answer || '（无正文回复）'}`
+                ].join('\n')).join('\n\n');
+                return { job: { ...job, targetName: name, resultText: text }, header, text, summary };
+            }
+            const dur = this.formatElapsed((job.finishedAt || Date.now()) - job.startedAt);
+            const state = job.status === 'completed' ? '已完成' : job.status === 'failed' ? '执行失败' : '已取消';
             const header = `### ${name} (${job.id}) · ${state} · 耗时 ${dur}${wtInfo}\n原任务摘要：${job.taskSummary}`;
             const text = job.status === 'completed' ? (job.resultText || '（无正文回复）') : `错误/终止原因：${job.errorText || '未知错误'}`;
             return { job, header, text, summary: `${name}（${state} · ${dur}）` };
@@ -5046,9 +5338,11 @@ class Coordinator {
                 spillErrors.push(`${entry.job.targetName}（${clipText(spill.error, 300)}）`);
             }
             const suffix = `\n\n[输出超长已截断：完整原文共 ${entry.text.length} 字符，${note}]`;
-            return entry.header + '\n' + unicodePrefix(entry.text, entry.limit - suffix.length).trimEnd() + suffix;
+            const excerpt = entry.job.turns ? dialogExcerpt : unicodePrefix;
+            return entry.header + '\n' + excerpt(entry.text, entry.limit - suffix.length).trimEnd() + suffix;
         });
-        const displaySummary = `🔔 后台副 Agent 任务更新：${entries.map(entry => entry.summary).join('、')}${stillRunning.length ? `（另有 ${stillRunning.length} 个后台运行中）` : ''}，已自动唤醒主控继续审阅。`;
+        const title = manualWaiting ? '副 Agent 等待结束' : '后台副 Agent 任务更新';
+        const displaySummary = `🔔 ${title}：${entries.map(entry => entry.summary).join('、')}${stillRunning.length ? `（另有 ${stillRunning.length} 个后台运行中）` : ''}，已自动唤醒主控继续审阅。`;
         return { prompt: [preface, ...sections, ...tail].join('\n\n'), displaySummary, spillErrors, worktreeErrors };
     }
 
@@ -5089,12 +5383,16 @@ class Coordinator {
         const sourcePane = this.pane(room, sourcePaneId);
         const targetPane = this.pane(room, targetPaneId);
         if (sourcePaneId !== room.main || targetPaneId === sourcePaneId || !targetPane) throw new Error('请先打开目标 Agent 窗格。' + this.roster(room));
+        if (targetPane.editingMessage || room.messageEditReservations.has(targetPaneId)) throw new Error('目标窗格正在编辑消息。');
         if (this.worktreeBlocked(room, targetPaneId)) throw new Error('窗格正在处理 Git Worktree 操作，请稍等。');
         if (room.turns.has(targetPaneId) || room.queued.has(targetPaneId) || room.configuring.has(targetPaneId) || room.handoffs?.has(targetPaneId)) throw new Error(`${paneLabel(targetPane)} 正在处理请求。`);
         if (!manual && (!active || active.cancelled || active.replies >= 12)) throw new Error('当前主 Agent 回合已结束或已达到 12 次协作上限。');
-        if (typeof text !== 'string' || !text.trim() || text.length > 10000) throw new Error('协作消息必须在 1 到 10000 个字符之间。');
+        const attachments = manual ? routing.attachments : undefined;
+        if (typeof text !== 'string' || (!text.trim() && !attachments?.length) || text.length > 10000)
+            throw new Error('请输入协作消息或添加附件，正文最多 10000 个字符。');
         if (!manual) active.replies++;
-        const link = (phase, body) => this.emit({ type: 'link', workspace: room.id, source: sourcePaneId, pane: targetPaneId, agent: targetPaneId, run: requestId, phase, text: body });
+        const link = (phase, body) => this.emit({ type: 'link', workspace: room.id, source: sourcePaneId, pane: targetPaneId,
+            agent: targetPaneId, run: requestId, phase, text: body, attachments: phase === 'sending' ? attachments : undefined });
         link('sending', text);
         try {
             const result = await this.run(room, targetPaneId, text, requestId, {
@@ -5102,7 +5400,8 @@ class Coordinator {
                 sourceName: paneLabel(sourcePane),
                 manual,
                 taskType: routing.taskType,
-                workspaceHint: routing.workspaceHint
+                workspaceHint: routing.workspaceHint,
+                attachments
             });
             link('returning');
             return result;
@@ -5118,11 +5417,15 @@ class Coordinator {
         if (!room || !paneId) return;
         if (packet.run && room.turns.get(paneId)?.id !== packet.run) return;
         const queued = room.queued.get(paneId);
+        const active = room.turns.has(paneId);
+        const pauseWait = room.manualWait && paneId !== room.main && (active || queued?.length);
+        if (pauseWait) room.manualWait.paused = true;
         if (queued?.length) {
             room.queued.delete(paneId);
             this.emit({ type: 'queueCleared', workspace: room.id, pane: paneId, agent: paneId, remaining: 0 });
         }
         this.cancelTurn(room, paneId);
+        if (pauseWait && !active) this.emitAsyncJobs(room);
         if (paneId === room.main) this.cancelDelegations(room, paneId);
         this.finishPendingClose(room);
     }
@@ -5239,13 +5542,14 @@ class Coordinator {
         if (room.turns.size || room.connecting.size || room.queued.size || room.flushing.size || room.configuring.size ||
             room.handoffs?.size || room.probing?.size || room.worktreeLocks?.size || room.spawnReservations?.size || room.preparingWake || runningJobs) return;
         if (room.wakeTimer) { clearTimeout(room.wakeTimer); room.wakeTimer = null; }
+        for (const timer of room.messageEditReservations.values()) clearTimeout(timer);
         for (const session of room.sessions.values()) session.close();
         const pending = new Map([...room.asyncJobs].filter(([, job]) => !job.notifiedMain));
-        if (pending.size) {
-            this.pendingRoomJobs.set(room.id, pending);
-            while (this.pendingRoomJobs.size > 30) {
-                const oldestKey = this.pendingRoomJobs.keys().next().value;
-                this.pendingRoomJobs.delete(oldestKey);
+        if (pending.size || room.manualWait || room.peerDialogs.size) {
+            this.pendingRoomWakes.set(room.id, { jobs: pending, manualWait: room.manualWait, peerDialogs: room.peerDialogs });
+            while (this.pendingRoomWakes.size > 30) {
+                const oldestKey = this.pendingRoomWakes.keys().next().value;
+                this.pendingRoomWakes.delete(oldestKey);
             }
         }
         this.rooms.delete(room.id);
@@ -5269,10 +5573,11 @@ class Coordinator {
         for (const room of this.rooms.values()) {
             if (room.wakeTimer) { clearTimeout(room.wakeTimer); room.wakeTimer = null; }
             room.queued.clear();
+            for (const timer of room.messageEditReservations.values()) clearTimeout(timer);
             for (const session of room.sessions.values()) session.close();
         }
         this.rooms.clear();
-        this.pendingRoomJobs.clear();
+        this.pendingRoomWakes.clear();
     }
 }
 
@@ -5304,7 +5609,7 @@ const TOOL_LIST = [
                 message: { type: 'string', description: 'Scoped task instructions and expected deliverable' },
                 task_type: { type: 'string', enum: ['chat', 'project'], description: 'Optional routing hint: "chat" for discussion/knowledge or "project" for workspace work (hybrid tasks may combine with workspace_hint)' },
                 workspace_hint: { type: 'string', description: 'Optional directory or project path hint' },
-                wake_on: { type: 'string', enum: ['all', 'any'], description: 'Default "all": wake once when all jobs in this batch finish; "any": wake as soon as this job finishes. Failures always wake immediately.' }
+                wake_on: { type: 'string', enum: ['all', 'any'], description: 'Default "all": wake when a result completes the batch. "any": wake on this result. Failures can wake early, and stopped jobs are silent. When the user enables manual waiting, all peers must finish before review.' }
             },
             required: ['agent', 'message'],
             additionalProperties: false
@@ -5489,6 +5794,8 @@ function runHost(endpoint) {
                         case 'closePaneResult': return host.closePaneResult(packet);
                         case 'sessionBound': return host.bindingAck(packet);
                         case 'sync': return host.sync(packet.workspace);
+                        case 'setMainWaiting': return host.setMainWaiting(packet);
+                        case 'prepareMessageEdit': return host.prepareMessageEdit(packet);
                         case 'stop': return host.stop(packet);
                         case 'closeWorkspace': return host.closeRoom(packet.workspace);
                     }
@@ -5501,10 +5808,10 @@ function runHost(endpoint) {
 
 function validateHostPacket(packet) {
     const types = ['send', 'connect', 'refreshTelemetry', 'worktree', 'generateHandoff', 'testSsh', 'listSshDirectories', 'listSshHosts', 'detectAgents',
-        'agentSettings', 'approvalDecision', 'questionDecision', 'spawnResult', 'closePaneResult', 'sessionBound', 'sync', 'stop', 'closeWorkspace', 'shutdown'];
+        'agentSettings', 'approvalDecision', 'questionDecision', 'spawnResult', 'closePaneResult', 'sessionBound', 'sync', 'setMainWaiting', 'prepareMessageEdit', 'stop', 'closeWorkspace', 'shutdown'];
     if (!isRecord(packet) || !types.includes(packet.type)) throw new Error('消息必须包含有效的 type 字段。');
     const { type, workspace } = packet;
-    if (['send', 'connect', 'refreshTelemetry', 'generateHandoff', 'agentSettings', 'sync'].includes(type)) {
+    if (['send', 'connect', 'refreshTelemetry', 'generateHandoff', 'agentSettings', 'sync', 'setMainWaiting', 'prepareMessageEdit'].includes(type)) {
         if (!isRecord(workspace) || !hasId(workspace.id) || !hasId(workspace.directory)) throw new Error('工作区参数无效。');
         if (workspace.panes != null) requireObjectEntries(workspace.panes, '窗格列表', pane => isRecord(pane) && hasId(pane.id) && AGENTS.includes(pane.agent));
         if (workspace.agents != null) requireObjectEntries(workspace.agents, 'Agent 列表', agent => AGENTS.includes(agent));
@@ -5518,7 +5825,7 @@ function validateHostPacket(packet) {
     if (['worktree', 'closeWorkspace', 'stop', 'sessionBound'].includes(type) && !hasId(workspace)) throw new Error('工作区编号无效。');
     if (type === 'questionDecision' && ![workspace, packet.pane, packet.run, packet.id].every(hasId))
         throw new Error('问题答复的工作区、窗格、回合或请求编号无效。');
-    if (['send', 'connect', 'worktree', 'generateHandoff', 'testSsh', 'listSshDirectories', 'listSshHosts', 'detectAgents', 'agentSettings', 'approvalDecision', 'spawnResult', 'closePaneResult'].includes(type) && !hasId(packet.id))
+    if (['send', 'connect', 'worktree', 'generateHandoff', 'testSsh', 'listSshDirectories', 'listSshHosts', 'detectAgents', 'agentSettings', 'approvalDecision', 'spawnResult', 'closePaneResult', 'prepareMessageEdit'].includes(type) && !hasId(packet.id))
         throw new Error('请求编号无效。');
     if (type === 'connect' && packet.panes != null) requireObjectEntries(packet.panes, '连接请求窗格列表', hasId);
     if (['send', 'worktree', 'generateHandoff', 'agentSettings', 'stop', 'sessionBound'].includes(type) && !hasId(packet.pane || packet.agent)) throw new Error('窗格编号无效。');
@@ -5528,6 +5835,8 @@ function validateHostPacket(packet) {
     if (type === 'agentSettings' && packet.change != null && !isRecord(packet.change)) throw new Error('设置变更参数无效。');
     if (type === 'spawnResult' && packet.ok === true && !isRecord(packet.pane)) throw new Error('创建窗格回复格式无效。');
     if (type === 'approvalDecision' && typeof packet.allow !== 'boolean') throw new Error('审批决定必须为布尔值。');
+    if (type === 'setMainWaiting' && typeof packet.enabled !== 'boolean') throw new Error('主控等待开关必须为布尔值。');
+    if (type === 'prepareMessageEdit' && !hasId(packet.pane)) throw new Error('窗格编号无效。');
 }
 
 if (require.main === module) {

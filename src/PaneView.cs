@@ -90,8 +90,11 @@ namespace CollaborationChatPreview
         private string currentSettingsCaption;
         private bool settingsAvailable = true;
         private readonly Func<bool> onRead;
-        private readonly Action<PaneView, string> onRetry;
+        private readonly Action<PaneView, ChatInput> onRetry;
+        private readonly Action<PaneView, ChatMessage> onEdit;
+        private MessageBubble editableBubble;
         private readonly string imageDirectory;
+        private readonly ComposerAttachments attachmentDraft;
         private readonly RowDefinition headerRow;
         private readonly RowDefinition composerSpacer;
         private readonly TextBlock emptyConversation;
@@ -110,7 +113,7 @@ namespace CollaborationChatPreview
         private AgentKind shownIcon;
         private ChatMessage streaming;
         private MessageBubble streamingBubble;
-        private string replyRetryText;
+        private ChatInput replyInput;
         private readonly ReplyStream previewReply = new ReplyStream();
         private readonly ReplyStream progressReply = new ReplyStream();
         private readonly ReplyStream finalReply = new ReplyStream();
@@ -140,12 +143,14 @@ namespace CollaborationChatPreview
         public TimeSpan RunElapsed { get { return runWatch.Elapsed; } }
         public string CurrentRunStatus { get { return currentRunStatus; } }
 
-        public PaneView(ChatPane pane, Action<PaneView, string> onMessage, Action<PaneView> onStop, Func<bool> onRead,
-            string imageDirectory, Action<PaneView, string> onRetry)
+        public PaneView(ChatPane pane, Action<PaneView, ChatInput> onMessage, Action<PaneView> onStop, Func<bool> onRead,
+            string imageDirectory, Action<PaneView, ChatInput> onRetry, Action<PaneView, ChatMessage> onEdit,
+            string attachmentDirectory, Action<string> onAttachmentError)
         {
             Data = pane;
             this.onRead = onRead;
             this.onRetry = onRetry;
+            this.onEdit = onEdit;
             this.imageDirectory = imageDirectory;
             using (Stream layout = typeof(PaneView).Assembly.GetManifestResourceStream("Pane.xaml"))
                 Container = (Border)XamlReader.Load(layout);
@@ -307,10 +312,13 @@ namespace CollaborationChatPreview
             }
             UpdateBorderFocusStyle();
 
+            attachmentDraft = new ComposerAttachments(Composer, inputArea, Element<ScrollViewer>("AttachmentTray"),
+                Element<WrapPanel>("AttachmentChips"), Element<Button>("AttachButton"), attachmentDirectory,
+                RefreshSendButton, onAttachmentError);
             Composer.TextChanged += (sender, args) =>
             {
                 UpdatePlaceholderVisibility();
-                sendButton.IsEnabled = !string.IsNullOrWhiteSpace(Composer.Text);
+                RefreshSendButton();
                 UpdateCharCounter();
                 if (Data.IsMain && !suppressMentionRefresh) RefreshMentionPopup();
             };
@@ -383,6 +391,8 @@ namespace CollaborationChatPreview
                 else if (message.HasReplyActions || message.Speaker == "协作工具 · 自动唤醒")
                     legacyPrompt = null;
             }
+            UpdateEditAction();
+            if (Data.EditDraft != null) SetDraft(new ChatInput(Data.EditDraft.Text, Data.EditDraft.Attachments));
             Refresh();
             ScrollToEnd();
         }
@@ -971,20 +981,35 @@ namespace CollaborationChatPreview
             }
         }
 
-        private void Send(Action<PaneView, string> onMessage)
+        public bool HasDraft
         {
-            string text = Composer.Text;
-            if (Data.Agent == AgentKind.None || string.IsNullOrWhiteSpace(text)) return;
+            get { return attachmentDraft.Any || !string.IsNullOrWhiteSpace(Composer.Text); }
+        }
+
+        public void SetDraft(ChatInput input)
+        {
+            Composer.Text = input == null ? "" : input.Text;
+            attachmentDraft.Replace(input == null ? null : input.Attachments);
+        }
+
+        private void RefreshSendButton()
+        {
+            sendButton.IsEnabled = Data.Agent != AgentKind.None && HasDraft;
+        }
+
+        private void Send(Action<PaneView, ChatInput> onMessage)
+        {
+            if (Data.Agent == AgentKind.None || !HasDraft) return;
             CloseMentionPopup();
-            onMessage(this, text);
+            onMessage(this, new ChatInput(Composer.Text, attachmentDraft.Snapshot()));
         }
 
         private MessageBubble BuildMessageBubble(ChatMessage message, string legacyPrompt = null)
         {
-            string text = message.RetryText ?? legacyPrompt;
-            Action retry = message.HasReplyActions && !string.IsNullOrWhiteSpace(text)
-                ? (Action)(() => onRetry(this, text)) : null;
-            var bubble = new MessageBubble(message, Data.IsMain, onRead, HandleDispatchClicked, imageDirectory, retry);
+            var input = new ChatInput(message.RetryText ?? legacyPrompt, message.RetryAttachments);
+            Action retry = message.HasReplyActions && input.HasContent ? (Action)(() => onRetry(this, input)) : null;
+            Action edit = message.CanEdit ? (Action)(() => onEdit(this, message)) : null;
+            var bubble = new MessageBubble(message, Data.IsMain, onRead, HandleDispatchClicked, imageDirectory, retry, edit);
             bubble.SetRetryEnabled(!busy);
             return bubble;
         }
@@ -996,6 +1021,7 @@ namespace CollaborationChatPreview
             Data.Messages.Add(message);
             var bubble = BuildMessageBubble(message);
             messages.Children.Add(bubble);
+            if (message.CanEdit) UpdateEditAction();
             Refresh();
             if (!isCollapsed) bubble.Configure(AvailableMessageWidth(), compact);
             if (follow) ScrollToEnd();
@@ -1012,8 +1038,9 @@ namespace CollaborationChatPreview
                 foreach (MessageBubble bubble in messages.Children.OfType<MessageBubble>())
                     bubble.SetRetryEnabled(!value);
             busy = value;
+            if (editableBubble != null) editableBubble.SetEditState(Data.EditDraft == null, !busy);
             sendButton.Content = busy ? "追加" : "发送";
-            sendButton.IsEnabled = !string.IsNullOrWhiteSpace(Composer.Text);
+            RefreshSendButton();
             sendButton.ToolTip = busy ? "追加消息 (Enter) · 换行 (Shift+Enter)" : "发送 (Enter) · 换行 (Shift+Enter)";
             stopButton.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
             SettingsButton.IsEnabled = !busy;
@@ -1022,6 +1049,29 @@ namespace CollaborationChatPreview
             WorktreeButton.IsEnabled = !busy;
             RefreshSettingsCaption();
             SyncHeaderStatusVisual();
+        }
+
+        private void UpdateEditAction()
+        {
+            if (editableBubble != null) editableBubble.SetEditState(false, false);
+            editableBubble = messages.Children.OfType<MessageBubble>().LastOrDefault(bubble => bubble.Message.CanEdit);
+            if (editableBubble != null) editableBubble.SetEditState(Data.EditDraft == null, !busy);
+        }
+
+        public void RewindToDraft(int index, ChatMessage message)
+        {
+            var removed = new HashSet<ChatMessage>(Data.Messages.Skip(index));
+            foreach (MessageBubble bubble in messages.Children.OfType<MessageBubble>().Where(bubble => removed.Contains(bubble.Message)).ToList())
+                messages.Children.Remove(bubble);
+            Data.Messages.RemoveRange(index, Data.Messages.Count - index);
+            Data.EditDraft = message;
+            UpdateEditAction();
+            SetDraft(new ChatInput(message.Text, message.Attachments));
+            autoFollow = true;
+            Refresh();
+            ScrollToEnd();
+            Composer.Focus();
+            Composer.CaretIndex = Composer.Text.Length;
         }
 
         public void ShowAgentQuestion(AgentQuestionCard card)
@@ -1307,11 +1357,11 @@ namespace CollaborationChatPreview
             }
         }
 
-        public void BeginReplyStream(string retryText)
+        public void BeginReplyStream(ChatInput input)
         {
             if (streamingBubble != null) FinishStream(false);
             else ClearReplyStreams();
-            replyRetryText = retryText;
+            replyInput = input;
         }
 
         public bool AppendReplyDelta(string channel, int sequence, string delta)
@@ -1352,7 +1402,7 @@ namespace CollaborationChatPreview
             return true;
         }
 
-        public string FinishStream(bool success)
+        public ChatInput FinishStream(bool success, string pendingDialogRun = null, string[] pendingDialogSteers = null)
         {
             DateTime started = streaming == null ? DateTime.UtcNow : streaming.CreatedAt;
             if (streamingBubble != null)
@@ -1386,15 +1436,18 @@ namespace CollaborationChatPreview
                     AddMessage(new ChatMessage
                     {
                         Speaker = Name, Kind = "assistant", Text = finalReply.Text.ToString(),
-                        CreatedAt = DateTime.UtcNow, IsFinalReply = Data.IsMain, RetryText = replyRetryText ?? ""
+                        CreatedAt = DateTime.UtcNow, IsFinalReply = Data.IsMain,
+                        PendingDialogRun = pendingDialogRun, PendingDialogSteers = pendingDialogSteers,
+                        RetryText = replyInput == null ? "" : replyInput.Text,
+                        RetryAttachments = replyInput == null || replyInput.Attachments.Length == 0 ? null : replyInput.Attachments
                     });
                 else
                     Refresh();
             }
             ClearReplyStreams();
-            string retryText = replyRetryText;
-            replyRetryText = null;
-            return retryText;
+            ChatInput input = replyInput;
+            replyInput = null;
+            return input;
         }
 
         private void ClearReplyStreams()

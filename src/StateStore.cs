@@ -283,6 +283,7 @@ namespace CollaborationChatPreview
         [DataMember(EmitDefaultValue = false)] public bool WorktreeParked;
         [DataMember(EmitDefaultValue = false)] public CanvasNodeState CanvasNode;
         [DataMember(EmitDefaultValue = false)] public string PendingContextHandoff;
+        [DataMember(EmitDefaultValue = false)] public ChatMessage EditDraft;
         [DataMember(EmitDefaultValue = false)] public string SessionId;
         [DataMember(EmitDefaultValue = false)] public SessionBinding SessionBinding;
         [DataMember(EmitDefaultValue = false)] public string MainCapabilityVersion;
@@ -315,6 +316,20 @@ namespace CollaborationChatPreview
         [DataMember(EmitDefaultValue = false)] public string ImageAlt;
         // Null in older replies. Empty when a new reply has no prompt to resend.
         [DataMember(EmitDefaultValue = false)] public string RetryText;
+        // Pending peer Q&A reuses RetryText and Text. Only accepted in-turn follow-ups need extra text.
+        [DataMember(EmitDefaultValue = false)] public string PendingDialogRun;
+        [DataMember(EmitDefaultValue = false)] public string[] PendingDialogSteers;
+        [DataMember(EmitDefaultValue = false)] public ChatAttachment[] Attachments;
+        [DataMember(EmitDefaultValue = false)] public ChatAttachment[] RetryAttachments;
+
+        public bool CanEdit
+        {
+            get
+            {
+                return FromUser && string.IsNullOrEmpty(DispatchId) && string.IsNullOrEmpty(TargetPaneId)
+                    && Speaker != "你 · 未发送" && (!string.IsNullOrWhiteSpace(Text) || (Attachments != null && Attachments.Length != 0));
+            }
+        }
 
         public bool HasReplyActions
         {
@@ -342,6 +357,7 @@ namespace CollaborationChatPreview
         private readonly string mutexName;
 
         public string ImageDirectory { get { return Path.Combine(directory, "images"); } }
+        public string AttachmentDirectory { get { return Path.Combine(directory, "attachments"); } }
 
         public StateStore(string directory)
         {

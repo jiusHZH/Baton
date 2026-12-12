@@ -67,6 +67,12 @@ With Windows interop enabled in WSL2, you can also run `bash ./scripts/build-wsl
 
 ## Common workflows
 
+### Bring the lead up to date on a peer discussion
+
+Open the lead pane menu and choose **Wait for peers to finish** (`等待副 Agent 完成`). If all peers are idle, the lead receives pending exchanges immediately. Otherwise, it waits for running and queued tasks to finish. Background tasks also deliver pending exchanges when they wake the lead. Switching panes or sending a normal message to the lead does not trigger a sync.
+
+The lead receives your questions and the corresponding final replies from open peer panes in this conversation, including messages sent using `@`. Baton skips previously delivered exchanges, reasoning, progress updates, tool calls, and attachment contents. Long discussions share the task report’s size limits. When possible, Baton saves the full text and includes a path to it.
+
 ### Configure the model policy
 
 Open **Model Policy** (`模型策略`) in the toolbar to set whether the lead can start peers automatically and how many can run at once. Select a harness to configure its priority, preferred model, and approval mode.
