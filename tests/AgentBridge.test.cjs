@@ -231,6 +231,63 @@ if (process.argv[2] === 'wire') {
         assert.equal(calls.filter(([id]) => id === 'antigravity-3').length, 1);
     });
 
+    test('read_agent_history reads a page for the active lead without running or acknowledging the peer', async t => {
+        const schema = TOOL_LIST.find(tool => tool.name === 'read_agent_history');
+        assert.equal(schema?.annotations.readOnlyHint, true);
+        assert.deepEqual(schema.inputSchema.required, ['agent']);
+        assert.equal(isInternalCollaborationTool({ name: 'mcp__local_collaboration__read_agent_history' }, true), true);
+        assert.equal(isInternalCollaborationTool({ name: 'mcp__local_collaboration__read_agent_history' }, false), false);
+        const events = [];
+        const coordinator = new Coordinator(e => events.push(e), 'fixture');
+        t.after(() => coordinator.close());
+        const current = coordinator.room(room);
+        current.turns.set(room.main, { id: 'lead-turn', replies: 0 });
+        current.turns.set('dsh', { id: 'peer-turn' });
+        const read = args => coordinator.tool(room.id, room.main, 'read_agent_history', args);
+        await assert.rejects(coordinator.tool(room.id, 'dsh', 'read_agent_history', { agent: 'workbuddy' }), /主 Agent/);
+        for (const args of [{ agent: room.main }, { agent: 'absent' }, { agent: 'dsh', limit: 0 },
+            { agent: 'dsh', limit: 51 }, { agent: 'dsh', cursor: '-1' }]) await assert.rejects(read(args));
+        assert.equal(events.length, 0);
+        const pending = read({ agent: 'DSH', limit: 2 });
+        const request = events.at(-1);
+        assert.equal(request.type, 'peerHistoryRequest');
+        assert.equal(request.workspace, room.id);
+        assert.equal(request.pane, 'dsh');
+        assert.equal(request.run, 'lead-turn');
+        assert.equal(request.limit, 2);
+        const result = { ...request, type: 'peerHistoryResult', ok: true, text: 'WRONG' };
+        coordinator.peerHistoryResult({ ...result, workspace: 'other' });
+        coordinator.peerHistoryResult({ ...result, run: 'stale' });
+        coordinator.peerHistoryResult({ ...result, pane: 'workbuddy' });
+        coordinator.peerHistoryResult({ ...result, text: 'earlier question and conclusion', nextCursor: '4:0' });
+        const page = JSON.parse(await pending);
+        assert.equal(page.paneId, 'dsh');
+        assert.equal(page.history, 'earlier question and conclusion');
+        const earlier = read({ agent: page.paneId, cursor: page.nextCursor });
+        const second = events.at(-1);
+        assert.equal(second.cursor, '4:0');
+        coordinator.peerHistoryResult({ ...second, ok: true, text: '' });
+        assert.equal(JSON.parse(await earlier).nextCursor, null);
+        assert.deepEqual(events.map(e => e.type), ['peerHistoryRequest', 'peerHistoryRequest']);
+        assert.equal(current.turns.get(room.main).replies, 0);
+        assert.equal(current.sessions.size, 0);
+    });
+
+    test('history requests reject ambiguous targets and stop with the main turn', async t => {
+        const events = [];
+        const coordinator = new Coordinator(e => events.push(e), 'fixture');
+        t.after(() => coordinator.close());
+        const current = coordinator.room({ ...room, panes: [...room.panes,
+            { id: 'p1', name: 'Review', agent: 'Codex' }, { id: 'p2', name: 'Review', agent: 'Codex' }] });
+        current.turns.set(room.main, { id: 'lead', replies: 0 });
+        const read = agent => coordinator.tool(room.id, room.main, 'read_agent_history', { agent });
+        await assert.rejects(read('Review'), /list_agents/);
+        const result = read('p2');
+        coordinator.stop({ workspace: room.id, pane: room.main });
+        await assert.rejects(result, /已停止/);
+        assert.equal(events.filter(e => e.type === 'peerHistoryRequest').length, 1);
+    });
+
     test('list_agents reports each open pane’s selected model and observes native model changes', async () => {
         const ws = { ...room, main: 'antigravity' };
         const coordinator = new Coordinator(() => {}, 'fixture');
@@ -1169,6 +1226,35 @@ if (process.argv[2] === 'wire') {
         assert.equal(fixture.coordinator.listAsyncJobs(room).find(job => job.paneId === 'b')?.status, 'completed');
     });
 
+    test('manual review with idle peers reads prior context once, even without new results', async t => {
+        const fixture = wakeFixture(t);
+        const { coordinator, workspace, events } = fixture;
+        await fixture.send('check the earlier decision');
+        coordinator.setMainWaiting({ workspace, enabled: true, idleContext: 'SAVED_QUESTION\nSAVED_CONCLUSION' });
+        await waitForWake(() => fixture.wakes().length === 1);
+        assert.match(fixture.wakes()[0], /SAVED_QUESTION\nSAVED_CONCLUSION/);
+        assert.equal(events.filter(e => e.type === 'asyncJobs').at(-1).manualWaiting, false);
+        coordinator.sync(workspace);
+        await new Promise(resolve => setTimeout(resolve, 90));
+        assert.equal(fixture.wakes().length, 1);
+        assert.equal(events.some(e => e.type === 'peerDialogDelivered'), false);
+    });
+
+    test('manual review works with only the lead pane and can be cancelled before delivery', async t => {
+        const fixture = wakeFixture(t);
+        const { coordinator, workspace, events } = fixture;
+        workspace.panes = workspace.panes.slice(0, 1);
+        coordinator.setMainWaiting({ workspace, enabled: true });
+        coordinator.setMainWaiting({ workspace, enabled: false });
+        await new Promise(resolve => setTimeout(resolve, 90));
+        assert.deepEqual(fixture.wakes(), []);
+        coordinator.setMainWaiting({ workspace, enabled: true });
+        await waitForWake(() => fixture.wakes().length === 1);
+        assert.match(fixture.wakes()[0], /已有对话/);
+        assert.doesNotMatch(fixture.wakes()[0], /已完成|已失败|undefined|NaN/);
+        assert.equal(events.filter(e => e.type === 'asyncJobs').at(-1).manualWaiting, false);
+    });
+
     test('manual waiting after an idle peer discussion delivers all questions and final answers once', async t => {
         const fixture = wakeFixture(t);
         const { coordinator, workspace } = fixture;
@@ -1178,9 +1264,10 @@ if (process.argv[2] === 'wire') {
         await fixture.exchange('b', 'OTHER_QUESTION', 'OTHER_ANSWER');
         await fixture.send('normal main message');
         assert.deepEqual(fixture.prompts.map(p => p.text), ['normal main message']);
-        coordinator.setMainWaiting({ workspace, enabled: true });
+        coordinator.setMainWaiting({ workspace, enabled: true, idleContext: 'OLDER_HISTORY' });
         await waitForWake(() => fixture.wakes().length === 1);
         const prompt = fixture.wakes()[0];
+        assert.doesNotMatch(prompt, /OLDER_HISTORY/);
         assert.ok(prompt.includes(question));
         assert.match(prompt, /保留末尾[\s\S]*FIRST_ANSWER[\s\S]*SECOND_QUESTION[\s\S]*SECOND_ANSWER/);
         assert.match(prompt, /OTHER_QUESTION[\s\S]*OTHER_ANSWER/);
@@ -1241,13 +1328,80 @@ if (process.argv[2] === 'wire') {
         assert.match(fs.readFileSync(path.join(dir, file), 'utf8'), /ORIGINAL_QUESTION[\s\S]*EARLY_ANSWER[\s\S]*FINAL_CHANGE[\s\S]*LATEST_DECISION/);
     });
 
+    for (const mode of ['accepted', 'rejected', 'acp']) {
+        test('pane follow-ups queue by default and only explicit input may steer (' + mode + ')', async t => {
+            const attempts = [];
+            const { coordinator, workspace, peers, events } = wakeFixture(t, {
+                steer: async text => { attempts.push(text); return mode === 'accepted'; }
+            });
+            if (mode === 'acp') workspace.panes[1].agent = 'Antigravity';
+            const send = (text, steer) => coordinator.fromUser({ workspace, pane: 'a', id: text, text, steer });
+            const first = send('first');
+            await waitForWake(() => peers.has('a'));
+            peers.get('a').notify('accepted');
+            await send('ordinary');
+            assert.deepEqual(attempts, []);
+            await send('urgent', true);
+            await send('last');
+            const expected = mode === 'acp' ? [] : ['urgent'];
+            assert.deepEqual(attempts, expected);
+            assert.equal(events.filter(e => e.type === 'steered').length, mode === 'accepted' ? 1 : 0);
+            if (mode === 'rejected') assert.ok(events.some(e => e.type === 'steerQueued'));
+            const runs = mode === 'accepted' ? ['first', 'ordinary', 'last'] : ['first', 'ordinary', 'urgent', 'last'];
+            for (const run of runs) {
+                await waitForWake(() => events.some(e => e.type === 'start' && e.run === run));
+                const peer = peers.get('a');
+                peer.notify('accepted');
+                peer.resolve('reply to ' + run);
+                await waitForWake(() => events.some(e => e.type === 'finish' && e.run === run));
+            }
+            await first;
+            assert.deepEqual(events.filter(e => e.type === 'start').map(e => e.run), runs);
+            assert.deepEqual(attempts, expected);
+        });
+    }
+
+    test('pane follow-ups keep a late steer acknowledgement in the completed dialogue', async t => {
+        let acknowledge;
+        const { coordinator, workspace, peers, events } = wakeFixture(t, {
+            steer: () => new Promise(resolve => { acknowledge = resolve; })
+        });
+        const first = coordinator.fromUser({ workspace, pane: 'a', id: 'first', text: 'question' });
+        await waitForWake(() => peers.has('a'));
+        peers.get('a').notify('accepted');
+        await coordinator.fromUser({ workspace, pane: 'a', id: 'two', text: 'extra', steer: true, steerRun: 'first' });
+        peers.get('a').resolve('response');
+        await new Promise(resolve => setImmediate(resolve));
+        acknowledge(true);
+        await first;
+        assert.deepEqual(events.find(e => e.type === 'finish' && e.run === 'first').steers, ['extra']);
+    });
+
+    test('pane follow-ups never insert a stale request into a different turn', async t => {
+        const attempts = [];
+        const { coordinator, workspace, peers, events } = wakeFixture(t, {
+            steer: async text => { attempts.push(text); return true; }
+        });
+        const first = coordinator.fromUser({ workspace, pane: 'a', id: 'current', text: 'question' });
+        await waitForWake(() => peers.has('a'));
+        const peer = peers.get('a');
+        peer.notify('accepted');
+        await coordinator.fromUser({ workspace, pane: 'a', id: 'extra', text: 'extra', steer: true, steerRun: 'previous' });
+        peer.resolve('response');
+        await first;
+        assert.deepEqual(attempts, []);
+        await waitForWake(() => peers.get('a') !== peer);
+        peers.get('a').resolve('next');
+        await waitForWake(() => events.some(e => e.type === 'finish' && e.run === 'extra'));
+    });
+
     test('peer dialogue records accepted steering and acknowledges only the turns in the delivered snapshot', async t => {
         const fixture = wakeFixture(t, { steer: async () => true });
         const { coordinator, workspace, peers, events, main } = fixture;
         const first = coordinator.fromUser({ workspace, pane: 'a', id: 'one', text: 'FIRST_INPUT' });
         await waitForWake(() => peers.has('a'));
         peers.get('a').notify('accepted');
-        await coordinator.fromUser({ workspace, pane: 'a', id: 'two', text: 'STEER_INPUT' });
+        await coordinator.fromUser({ workspace, pane: 'a', id: 'two', text: 'STEER_INPUT', steer: true });
         await waitForWake(() => events.some(e => e.type === 'steered'));
         peers.get('a').resolve('FIRST_RESULT');
         await first;
@@ -1300,8 +1454,9 @@ if (process.argv[2] === 'wire') {
         assert.equal(prompt.split('SAVED_REPLY').length, 2);
         coordinator.sync(workspace);
         coordinator.setMainWaiting({ workspace, enabled: true });
-        await new Promise(resolve => setTimeout(resolve, 80));
-        assert.equal(fixture.wakes().length, 1);
+        await waitForWake(() => fixture.wakes().length === 2);
+        assert.doesNotMatch(fixture.wakes()[1], /SAVED_REPLY|EDITED_REPLY|REMOVED/);
+        assert.equal(events.filter(e => e.type === 'peerDialogDelivered').length, 1);
     });
 
     test('manual waiting includes restarted and queued peer turns and delivers a single review', async t => {
@@ -1349,6 +1504,7 @@ if (process.argv[2] === 'wire') {
         await new Promise(resolve => setTimeout(resolve, 80));
         assert.deepEqual(fixture.wakes(), []);
         assert.equal(events.filter(event => event.type === 'asyncJobs').at(-1).manualWaiting, true);
+        assert.equal(events.filter(event => event.type === 'asyncJobs').at(-1).manualWaitPaused, true);
         const stopped = peers.get('b');
         const resumed = sendPeer('b', 'resume b');
         await waitForWake(() => peers.get('b') !== stopped);
@@ -1386,6 +1542,29 @@ if (process.argv[2] === 'wire') {
         assert.match(fixture.wakes()[0], /DISABLED_RESULT/);
     });
 
+    test('cancelling an edit preserves the original provider session, pending questions and binding', async t => {
+        const { coordinator, workspace, events } = wakeFixture(t);
+        workspace.sessionIds = { a: 'original' };
+        workspace.sessionBindings = { a: { host: 'original-host' } };
+        const pane = workspace.panes[1];
+        pane.pendingDialog = [{ run: 'saved', questions: ['question'], answer: 'answer' }];
+        const room = coordinator.room(workspace);
+        let closed = false;
+        room.sessions.set('a', { close() { closed = true; } });
+        coordinator.prepareMessageEdit({ workspace, pane: 'a', id: 'edit' });
+        assert.equal(events.at(-1).ok, true);
+        pane.editingMessage = true;
+        coordinator.sync(workspace);
+        assert.equal(room.messageEditReservations.has('a'), false);
+        assert.equal(closed, false);
+        pane.editingMessage = false;
+        coordinator.sync(workspace);
+        assert.equal(closed, false);
+        assert.equal(room.sessionIds.a, 'original');
+        assert.equal(room.sessionBindings.a.host, 'original-host');
+        assert.equal(room.peerDialogs.get('a').turns[0].answer, 'answer');
+    });
+
     test('editing opens a fresh provider session with the retained dialogue and edited input', async t => {
         const workspace = { ...room, sessionIds: { codex: 'saved-thread' } };
         const opened = [];
@@ -1414,9 +1593,10 @@ if (process.argv[2] === 'wire') {
             sessionIds: {},
             contextHandoffs: { codex: retained }
         };
-        coordinator.sync(edited);
-        assert.deepEqual(closed, ['saved-thread']);
+        coordinator.sync({ ...workspace, panes: edited.panes });
+        assert.deepEqual(closed, []);
         await coordinator.fromUser({ workspace: edited, pane: 'codex', id: 'edited-turn', text: 'replacement prompt' });
+        assert.deepEqual(closed, ['saved-thread']);
         assert.deepEqual(opened, ['saved-thread', 'new-thread']);
         assert.equal(prompts[1].sessionId, 'new-thread');
         assert.ok(prompts[1].text.startsWith(retained));
@@ -2405,6 +2585,18 @@ if (process.argv[2] === 'wire') {
         assert.match(prompts.get('new chat'), /You own the task end-to-end/);
         assert.doesNotMatch(prompts.get('new chat'), /Baton capability update/);
         assert.equal(newChat.mainCapabilityVersion, '1.1.0.0');
+
+        const updated = { ...saved, appVersion: '1.2.0.0' };
+        const nextVersion = openHost();
+        const first = await send(nextVersion, updated, 'history tool');
+        assert.match(prompts.get('history tool'), /Baton capability update \(1\.2\.0\.0\)[\s\S]*read_agent_history/);
+        assert.doesNotMatch(prompts.get('history tool'), /Baton capability update \(1\.1\.0\.0\)/);
+        assert.equal(first.mainCapabilityVersion, '1.2.0.0');
+        await send(nextVersion, updated, 'history tool again');
+        assert.doesNotMatch(prompts.get('history tool again'), /Baton capability update/);
+        await send(openHost(), { ...updated, sessionIds: {} }, 'fresh instructions');
+        assert.match(prompts.get('fresh instructions'), /read_agent_history/);
+        assert.doesNotMatch(prompts.get('fresh instructions'), /Baton capability update/);
     });
 
     test('Codex first turn after preconnection includes policy edits made after thread start', async () => {

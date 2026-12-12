@@ -48,7 +48,7 @@ namespace CollaborationChatPreview
         public readonly UniformGrid AgentChoices;
         public readonly StackPanel RecentProjectsHost;
         public readonly WrapPanel RecentProjectPills;
-        public readonly TextBox Composer;
+        public readonly MessageComposer Composer;
 
         public Action<PaneView> OnRenameRequested;
         public Action<PaneView> OnFoldToggled;
@@ -70,7 +70,13 @@ namespace CollaborationChatPreview
         private readonly TextBlock collapsedWorktreeText;
         private readonly TextBlock placeholder;
         private readonly TextBlock charCounter;
+        private readonly StackPanel sendActions;
+        private readonly Button steerButton;
         private readonly Button sendButton;
+        private readonly DockPanel editBanner;
+        private readonly Button cancelEditButton;
+        private ChatInput draftBeforeEdit;
+        public event Action EditCancelled;
         private readonly Button stopButton;
         private readonly Border telemetryBar;
         private readonly ContentControl runtimeIconHost;
@@ -185,8 +191,14 @@ namespace CollaborationChatPreview
             AgentChoices = Element<UniformGrid>("AgentChoices");
             RecentProjectsHost = Element<StackPanel>("RecentProjectsHost");
             RecentProjectPills = Element<WrapPanel>("RecentProjectPills");
-            Composer = Element<TextBox>("Composer");
+            Composer = new MessageComposer();
+            Element<Border>("ComposerHost").Child = Composer;
+            sendActions = Element<StackPanel>("SendActions");
+            steerButton = Element<Button>("SteerButton");
             sendButton = Element<Button>("SendButton");
+            editBanner = Element<DockPanel>("EditBanner");
+            cancelEditButton = Element<Button>("CancelEditButton");
+            cancelEditButton.Click += (sender, args) => CancelEdit();
             stopButton = Element<Button>("StopButton");
             scroll = Element<ScrollViewer>("MessageScroll");
             messages = Element<StackPanel>("Messages");
@@ -369,11 +381,15 @@ namespace CollaborationChatPreview
                         return;
                     }
                 }
-                if (args.Key != Key.Enter || Keyboard.Modifiers != ModifierKeys.None) return;
+                if (args.Key == Key.Escape && CancelEdit()) { args.Handled = true; return; }
+                if (args.Key != Key.Enter) return;
+                bool steer = busy && Keyboard.Modifiers == ModifierKeys.Control;
+                if (!steer && Keyboard.Modifiers != ModifierKeys.None) return;
                 args.Handled = true;
-                Send(onMessage);
+                Send(onMessage, steer);
             };
             sendButton.Click += (sender, args) => Send(onMessage);
+            steerButton.Click += (sender, args) => Send(onMessage, true);
             stopButton.Click += (sender, args) => onStop(this);
             Container.SizeChanged += (sender, args) => ResizePane(args.NewSize.Height);
 
@@ -391,7 +407,7 @@ namespace CollaborationChatPreview
                 else if (message.HasReplyActions || message.Speaker == "协作工具 · 自动唤醒")
                     legacyPrompt = null;
             }
-            UpdateEditAction();
+            RefreshEditState();
             if (Data.EditDraft != null) SetDraft(new ChatInput(Data.EditDraft.Text, Data.EditDraft.Attachments));
             Refresh();
             ScrollToEnd();
@@ -655,8 +671,7 @@ namespace CollaborationChatPreview
             suppressMentionRefresh = true;
             try
             {
-                Composer.Text = insert + rest;
-                Composer.CaretIndex = insert.Length;
+                Composer.ReplaceMention(caret, insert);
             }
             finally
             {
@@ -995,22 +1010,38 @@ namespace CollaborationChatPreview
         private void RefreshSendButton()
         {
             sendButton.IsEnabled = Data.Agent != AgentKind.None && HasDraft;
+            steerButton.Visibility = CanSteer ? Visibility.Visible : Visibility.Collapsed;
+            steerButton.IsEnabled = CanSteer && HasDraft;
         }
 
-        private void Send(Action<PaneView, ChatInput> onMessage)
+        private bool CanSteer
+        {
+            get { return busy && Data.Agent == AgentKind.Codex && !attachmentDraft.Any; }
+        }
+
+        private void Send(Action<PaneView, ChatInput> onMessage, bool steer = false)
         {
             if (Data.Agent == AgentKind.None || !HasDraft) return;
             CloseMentionPopup();
-            onMessage(this, new ChatInput(Composer.Text, attachmentDraft.Snapshot()));
+            onMessage(this, new ChatInput(Composer.Text, attachmentDraft.Snapshot(), steer && CanSteer));
         }
 
         private MessageBubble BuildMessageBubble(ChatMessage message, string legacyPrompt = null)
         {
-            var input = new ChatInput(message.RetryText ?? legacyPrompt, message.RetryAttachments);
-            Action retry = message.HasReplyActions && input.HasContent ? (Action)(() => onRetry(this, input)) : null;
+            Action retry = null;
+            if (message.HasReplyActions && onRetry != null)
+            {
+                var input = new ChatInput(message.RetryText ?? legacyPrompt, message.RetryAttachments);
+                // Wake reports and some older replies have no replayable user prompt.
+                // Identify the answer in the current session without replaying a dispatch.
+                if (!input.HasContent)
+                    input = new ChatInput("请根据已有对话重新生成下面这条回答。只更新回答，不要重复执行任务或派发操作。原回答开头：\n"
+                        + LiveBridge.SafeSubstring(message.Text, 240));
+                retry = () => onRetry(this, input);
+            }
             Action edit = message.CanEdit ? (Action)(() => onEdit(this, message)) : null;
             var bubble = new MessageBubble(message, Data.IsMain, onRead, HandleDispatchClicked, imageDirectory, retry, edit);
-            bubble.SetRetryEnabled(!busy);
+            bubble.SetRetryEnabled(!busy && Data.EditDraft == null);
             return bubble;
         }
 
@@ -1036,12 +1067,13 @@ namespace CollaborationChatPreview
         {
             if (busy != value)
                 foreach (MessageBubble bubble in messages.Children.OfType<MessageBubble>())
-                    bubble.SetRetryEnabled(!value);
+                    bubble.SetRetryEnabled(!value && Data.EditDraft == null);
             busy = value;
+            cancelEditButton.IsEnabled = !busy;
             if (editableBubble != null) editableBubble.SetEditState(Data.EditDraft == null, !busy);
-            sendButton.Content = busy ? "追加" : "发送";
+            sendButton.Content = busy ? "排队" : Data.EditDraft != null ? "发送修改" : "发送";
             RefreshSendButton();
-            sendButton.ToolTip = busy ? "追加消息 (Enter) · 换行 (Shift+Enter)" : "发送 (Enter) · 换行 (Shift+Enter)";
+            sendButton.ToolTip = busy ? "排队发送 (Enter) · 换行 (Shift+Enter)" : "发送 (Enter) · 换行 (Shift+Enter)";
             stopButton.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
             SettingsButton.IsEnabled = !busy;
             ApprovalButton.IsEnabled = !busy;
@@ -1058,20 +1090,60 @@ namespace CollaborationChatPreview
             if (editableBubble != null) editableBubble.SetEditState(Data.EditDraft == null, !busy);
         }
 
-        public void RewindToDraft(int index, ChatMessage message)
+        private void RefreshEditState()
         {
-            var removed = new HashSet<ChatMessage>(Data.Messages.Skip(index));
-            foreach (MessageBubble bubble in messages.Children.OfType<MessageBubble>().Where(bubble => removed.Contains(bubble.Message)).ToList())
-                messages.Children.Remove(bubble);
-            Data.Messages.RemoveRange(index, Data.Messages.Count - index);
-            Data.EditDraft = message;
+            bool editing = Data.EditDraft != null;
+            editBanner.Visibility = editing ? Visibility.Visible : Visibility.Collapsed;
+            sendButton.Content = busy ? "排队" : editing ? "发送修改" : "发送";
+            foreach (MessageBubble bubble in messages.Children.OfType<MessageBubble>())
+                bubble.SetRetryEnabled(!busy && !editing);
             UpdateEditAction();
+        }
+
+        public void BeginEdit(ChatMessage message)
+        {
+            if (busy || Data.EditDraft != null || !Data.Messages.Contains(message)) return;
+            draftBeforeEdit = new ChatInput(Composer.Text, attachmentDraft.Snapshot());
+            Data.EditDraft = message;
+            RefreshEditState();
             SetDraft(new ChatInput(message.Text, message.Attachments));
-            autoFollow = true;
-            Refresh();
-            ScrollToEnd();
             Composer.Focus();
-            Composer.CaretIndex = Composer.Text.Length;
+            Composer.MoveToEnd();
+        }
+
+        public bool CancelEdit()
+        {
+            if (Data.EditDraft == null || busy) return false;
+            // Older versions already removed the original before saving the draft.
+            if (Data.EditIndex < 0) AddMessage(Data.EditDraft);
+            EndEdit();
+            if (EditCancelled != null) EditCancelled();
+            return true;
+        }
+
+        public void CommitEdit()
+        {
+            int index = Data.EditIndex;
+            if (index >= 0)
+            {
+                var removed = new HashSet<ChatMessage>(Data.Messages.Skip(index));
+                foreach (MessageBubble bubble in messages.Children.OfType<MessageBubble>().Where(bubble => removed.Contains(bubble.Message)).ToList())
+                    messages.Children.Remove(bubble);
+                Data.Messages.RemoveRange(index, Data.Messages.Count - index);
+            }
+            Data.SessionId = null;
+            Data.SessionBinding = null;
+            EndEdit();
+        }
+
+        private void EndEdit()
+        {
+            Data.EditDraft = null;
+            SetDraft(draftBeforeEdit);
+            draftBeforeEdit = null;
+            RefreshEditState();
+            Composer.Focus();
+            Composer.MoveToEnd();
         }
 
         public void ShowAgentQuestion(AgentQuestionCard card)
@@ -1508,6 +1580,8 @@ namespace CollaborationChatPreview
             placeholder.Margin = new Thickness(editorPadding.Left + 2, editorPadding.Top, editorPadding.Right, editorPadding.Bottom);
             sendButton.MinWidth = roomy ? 64 : 54;
             sendButton.MinHeight = compact ? 26 : roomy ? 36 : 30;
+            sendActions.Orientation = Container.ActualWidth < 340 ? Orientation.Vertical : Orientation.Horizontal;
+            steerButton.MinHeight = sendButton.MinHeight;
             bool narrow = Container.ActualWidth > 0 && Container.ActualWidth < 240;
             stopButton.Content = narrow ? (object)UiIcons.Icon("stop", 11, null, 2.0) : "停止";
             stopButton.MinWidth = narrow ? 28 : 46;

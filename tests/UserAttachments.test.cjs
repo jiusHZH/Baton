@@ -145,7 +145,7 @@ test('an attached follow-up waits for its own turn instead of steering with text
     });
     const first = host.fromUser({ workspace, pane: 'main', id: 'first', text: 'first' });
     await firstStarted;
-    await host.fromUser({ workspace, pane: 'main', id: 'second', text: '', attachments: [file] });
+    await host.fromUser({ workspace, pane: 'main', id: 'second', text: '', attachments: [file], steer: true });
     assert.deepEqual(steered, []);
     assert.equal(calls.length, 1);
     releaseFirst();

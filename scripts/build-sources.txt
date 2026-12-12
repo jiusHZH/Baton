@@ -13,6 +13,7 @@ src/LaunchPathEditor.cs
 src/LiveBridge.cs
 src/MarkdownFlow.cs
 src/MessageBubble.cs
+src/MessageComposer.cs
 src/NativeAgentPrograms.cs
 src/NativeFolderPicker.cs
 src/NodeCanvasWorkspace.cs

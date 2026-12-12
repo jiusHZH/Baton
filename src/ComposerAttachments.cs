@@ -23,11 +23,13 @@ namespace CollaborationChatPreview
     {
         public readonly string Text;
         public readonly ChatAttachment[] Attachments;
+        public readonly bool Steer;
 
-        public ChatInput(string text, ChatAttachment[] attachments = null)
+        public ChatInput(string text, ChatAttachment[] attachments = null, bool steer = false)
         {
             Text = text ?? "";
             Attachments = attachments ?? new ChatAttachment[0];
+            Steer = steer;
         }
 
         public bool HasContent
@@ -47,7 +49,7 @@ namespace CollaborationChatPreview
         private readonly Action changed;
         private readonly Action<string> reportError;
 
-        public ComposerAttachments(TextBox composer, Border inputArea, ScrollViewer tray, WrapPanel chips, Button picker,
+        public ComposerAttachments(MessageComposer composer, Border inputArea, ScrollViewer tray, WrapPanel chips, Button picker,
             string directory, Action changed, Action<string> reportError)
         {
             this.directory = directory;

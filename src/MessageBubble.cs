@@ -273,17 +273,8 @@ namespace CollaborationChatPreview
                 (msg.Speaker != null && msg.Speaker.IndexOf(" → ", StringComparison.Ordinal) > 0)))
                 return BubbleKind.DispatchCard;
             if (msg.FromUser) return BubbleKind.Standard;
-            if (!string.IsNullOrEmpty(msg.Kind))
-            {
-                if (msg.Kind == "system") return BubbleKind.SystemEvent;
-                if (msg.Kind == "progress") return BubbleKind.Progress;
-                if (msg.Kind == "assistant" || msg.Kind == "user") return BubbleKind.Standard;
-            }
-            string sp = msg.Speaker ?? "";
-            if (sp == "协作工具" || sp == "协作工具 · 自动唤醒" || sp == "连接状态" || sp == "审批记录" || sp == "主 Agent 审批" || sp == "安全规则")
-                return BubbleKind.SystemEvent;
-            if (sp.EndsWith(" · 进展", StringComparison.Ordinal))
-                return BubbleKind.Progress;
+            if (msg.EffectiveKind == "system") return BubbleKind.SystemEvent;
+            if (msg.EffectiveKind == "progress") return BubbleKind.Progress;
             return BubbleKind.Standard;
         }
 
@@ -510,23 +501,24 @@ namespace CollaborationChatPreview
                 HorizontalAlignment = HorizontalAlignment.Left,
                 Margin = new Thickness(0, 3, 0, 0)
             };
+            actions.Children.Add(BuildCopyButton(inActionBar: true));
             if (onRetry != null)
             {
                 retryBtn = new Button
                 {
-                    Content = UiIcons.Label("refresh", "重试", 11.5),
+                    Content = UiIcons.Icon("refresh", 14, "MutedBrush", 1.8),
+                    MinWidth = 28,
                     Padding = new Thickness(6, 1, 6, 1),
                     MinHeight = 24,
                     FontSize = 11.5,
-                    ToolTip = "在此窗格重新发送原消息"
+                    ToolTip = "重新生成回答"
                 };
                 retryBtn.SetResourceReference(Button.StyleProperty, "QuietButton");
                 retryBtn.SetResourceReference(Control.ForegroundProperty, "MutedBrush");
-                System.Windows.Automation.AutomationProperties.SetName(retryBtn, "重试");
+                System.Windows.Automation.AutomationProperties.SetName(retryBtn, "重新生成回答");
                 retryBtn.Click += (sender, args) => onRetry();
                 actions.Children.Add(retryBtn);
             }
-            actions.Children.Add(BuildCopyButton(true));
             Children.Add(actions);
         }
 
@@ -543,7 +535,7 @@ namespace CollaborationChatPreview
                 HorizontalAlignment = HorizontalAlignment.Right,
                 Margin = new Thickness(0, 3, 0, 0)
             };
-            if (!string.IsNullOrWhiteSpace(message.Text)) actions.Children.Add(BuildCopyButton(true));
+            if (!string.IsNullOrWhiteSpace(message.Text)) actions.Children.Add(BuildCopyButton(inActionBar: true));
             if (onEdit != null)
             {
                 editBtn = new Button
@@ -552,11 +544,11 @@ namespace CollaborationChatPreview
                     MinWidth = 28,
                     MinHeight = 24,
                     Padding = new Thickness(6, 1, 6, 1),
-                    ToolTip = "回退并编辑此条消息",
+                    ToolTip = "编辑此条消息",
                     Visibility = Visibility.Collapsed
                 };
                 editBtn.SetResourceReference(Button.StyleProperty, "QuietButton");
-                System.Windows.Automation.AutomationProperties.SetName(editBtn, "回退并编辑消息");
+                System.Windows.Automation.AutomationProperties.SetName(editBtn, "编辑消息");
                 editBtn.Click += (sender, args) => onEdit();
                 actions.Children.Add(editBtn);
             }
@@ -570,31 +562,30 @@ namespace CollaborationChatPreview
             editBtn.IsEnabled = enabled;
         }
 
-        private Button BuildCopyButton(bool labeled = false)
+        private Button BuildCopyButton(bool inActionBar = false)
         {
-            object copy = labeled ? UiIcons.Label("copy", "复制", 11.5, "MutedBrush")
-                : UiIcons.Icon("copy", 11.5, "MutedBrush", 1.8);
+            double iconSize = inActionBar ? 14 : 11.5;
+            var copy = UiIcons.Icon("copy", iconSize, "MutedBrush", 1.8);
             var btn = new Button
             {
                 Content = copy,
-                MinWidth = 22,
-                MinHeight = labeled ? 24 : 20,
-                Padding = new Thickness(labeled ? 6 : 3, 1, labeled ? 6 : 3, 1),
-                Margin = new Thickness(labeled ? 0 : 6, 0, 0, 0),
+                MinWidth = inActionBar ? 28 : 22,
+                MinHeight = inActionBar ? 24 : 20,
+                Padding = new Thickness(inActionBar ? 6 : 3, 1, inActionBar ? 6 : 3, 1),
+                Margin = new Thickness(inActionBar ? 0 : 6, 0, 0, 0),
                 FontSize = 11.5,
                 ToolTip = "复制此条消息",
-                Opacity = labeled ? 1 : 0,
-                IsHitTestVisible = labeled,
+                Opacity = inActionBar ? 1 : 0,
+                IsHitTestVisible = inActionBar,
                 VerticalAlignment = VerticalAlignment.Center
             };
             btn.SetResourceReference(Button.StyleProperty, "QuietButton");
-            if (labeled) btn.SetResourceReference(Control.ForegroundProperty, "MutedBrush");
+            if (inActionBar) btn.SetResourceReference(Control.ForegroundProperty, "MutedBrush");
             System.Windows.Automation.AutomationProperties.SetName(btn, "复制");
             btn.Click += (sender, args) =>
             {
                 if (!ChatClipboard.CopyMessage(message.Text, presentation)) return;
-                btn.Content = labeled ? UiIcons.Label("check", "已复制", 11.5, "CompleteBrush")
-                    : UiIcons.Icon("check", 11.5, "CompleteBrush", 2.0);
+                btn.Content = UiIcons.Icon("check", iconSize, "CompleteBrush", 2.0);
                 if (copyResetTimer == null)
                 {
                     copyResetTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };

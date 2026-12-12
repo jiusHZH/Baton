@@ -60,7 +60,7 @@ namespace CollaborationChatPreview
             return head;
         }
 
-        public static void AddEditorMenu(TextBox editor, bool readOnly = false)
+        public static void AddEditorMenu(TextBoxBase editor, bool readOnly = false)
         {
             var menu = new ContextMenu();
             menu.Opened += (sender, args) => Apply(menu, editor);
@@ -72,7 +72,7 @@ namespace CollaborationChatPreview
             editor.ContextMenu = menu;
         }
 
-        private static MenuItem EditorCommand(TextBox editor, string text, string shortcut, ICommand command)
+        private static MenuItem EditorCommand(TextBoxBase editor, string text, string shortcut, ICommand command)
         {
             return new MenuItem { Header = text, InputGestureText = shortcut, Command = command, CommandTarget = editor };
         }

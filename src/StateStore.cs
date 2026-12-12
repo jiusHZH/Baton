@@ -284,6 +284,15 @@ namespace CollaborationChatPreview
         [DataMember(EmitDefaultValue = false)] public CanvasNodeState CanvasNode;
         [DataMember(EmitDefaultValue = false)] public string PendingContextHandoff;
         [DataMember(EmitDefaultValue = false)] public ChatMessage EditDraft;
+        public int EditIndex
+        {
+            get
+            {
+                if (EditDraft == null) return -1;
+                // After a restart the serialized draft is a copy of the original message.
+                return Messages.FindLastIndex(m => m == EditDraft || (m.CanEdit && m.CreatedAt == EditDraft.CreatedAt && m.Text == EditDraft.Text));
+            }
+        }
         [DataMember(EmitDefaultValue = false)] public string SessionId;
         [DataMember(EmitDefaultValue = false)] public SessionBinding SessionBinding;
         [DataMember(EmitDefaultValue = false)] public string MainCapabilityVersion;
@@ -319,6 +328,7 @@ namespace CollaborationChatPreview
         // Pending peer Q&A reuses RetryText and Text. Only accepted in-turn follow-ups need extra text.
         [DataMember(EmitDefaultValue = false)] public string PendingDialogRun;
         [DataMember(EmitDefaultValue = false)] public string[] PendingDialogSteers;
+        [DataMember(EmitDefaultValue = false)] public bool PeerDialogDelivered;
         [DataMember(EmitDefaultValue = false)] public ChatAttachment[] Attachments;
         [DataMember(EmitDefaultValue = false)] public ChatAttachment[] RetryAttachments;
 
@@ -331,12 +341,28 @@ namespace CollaborationChatPreview
             }
         }
 
+        public string EffectiveKind
+        {
+            get
+            {
+                if (!string.IsNullOrEmpty(Kind)) return Kind;
+                if (FromUser) return "user";
+                // Early transcripts only recorded the speaker.
+                string sp = Speaker ?? "";
+                if (sp == "协作工具" || sp == "协作工具 · 自动唤醒" || sp == "连接状态" || sp == "审批记录" ||
+                    sp == "主 Agent 审批" || sp == "安全规则") return "system";
+                if (sp.EndsWith(" · 进展", StringComparison.Ordinal)) return "progress";
+                if (sp.Contains(" → ")) return "dispatch";
+                return "assistant";
+            }
+        }
+
         public bool HasReplyActions
         {
             get
             {
                 return !FromUser && string.IsNullOrEmpty(ImageId) && string.IsNullOrEmpty(TargetPaneId)
-                    && !string.IsNullOrWhiteSpace(Text) && (IsFinalReply || Kind == "assistant" || RetryText != null);
+                    && !string.IsNullOrWhiteSpace(Text) && (IsFinalReply || EffectiveKind == "assistant" || RetryText != null);
             }
         }
     }

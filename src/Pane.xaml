@@ -179,29 +179,30 @@
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <ScrollViewer x:Name="AttachmentTray" Grid.ColumnSpan="5" Visibility="Collapsed" MaxHeight="82"
-                              Margin="5,3,5,0" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
-                    <WrapPanel x:Name="AttachmentChips" />
-                </ScrollViewer>
-                <TextBox x:Name="Composer" Grid.Row="1" AutomationProperties.Name="写消息" Style="{DynamicResource EditorTextBox}" MinHeight="36" MaxHeight="116" Padding="9,8,4,8"
-                         FontSize="13" VerticalContentAlignment="Top"
-                         BorderThickness="0" Background="Transparent" Foreground="{DynamicResource TextBrush}" CaretBrush="{DynamicResource TextBrush}"
-                         AcceptsReturn="True" TextWrapping="Wrap" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
-                    <TextBox.Template>
-                        <ControlTemplate TargetType="TextBox">
-                            <ScrollViewer x:Name="PART_ContentHost" Focusable="False" Background="{TemplateBinding Background}"
-                                          HorizontalScrollBarVisibility="{TemplateBinding HorizontalScrollBarVisibility}"
-                                          VerticalScrollBarVisibility="{TemplateBinding VerticalScrollBarVisibility}" />
-                        </ControlTemplate>
-                    </TextBox.Template>
-                </TextBox>
+                <StackPanel Grid.ColumnSpan="5">
+                    <DockPanel x:Name="EditBanner" Visibility="Collapsed" Margin="6,1,2,4">
+                        <Button x:Name="CancelEditButton" DockPanel.Dock="Right" Content="取消编辑" ToolTip="取消编辑 (Esc)"
+                                Style="{DynamicResource QuietButton}" Padding="6,2" Margin="5,0,0,0" />
+                        <TextBlock Text="编辑中 · 发送后替换原消息及后文" TextWrapping="Wrap" FontSize="12"
+                                   VerticalAlignment="Center" Foreground="{DynamicResource TransferBrush}" />
+                    </DockPanel>
+                    <ScrollViewer x:Name="AttachmentTray" Visibility="Collapsed" MaxHeight="82"
+                                  Margin="5,3,5,0" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                        <WrapPanel x:Name="AttachmentChips" />
+                    </ScrollViewer>
+                </StackPanel>
+                <Border x:Name="ComposerHost" Grid.Row="1" />
                 <TextBlock x:Name="Placeholder" Grid.Row="1" Text="写消息…" FontSize="13" Foreground="{DynamicResource MutedBrush}" Margin="11,8,4,8" VerticalAlignment="Top" IsHitTestVisible="False" TextTrimming="CharacterEllipsis" />
                 <Button x:Name="AttachButton" Grid.Row="1" Grid.Column="1" Style="{DynamicResource QuietButton}" MinWidth="29" MinHeight="30"
                         Padding="4,0" VerticalAlignment="Bottom" AutomationProperties.Name="添加附件" ToolTip="添加附件，也可以拖入或粘贴文件和图片" />
                 <TextBlock x:Name="CharCounter" Grid.Row="1" Grid.Column="2" Visibility="Collapsed" FontFamily="Cascadia Code, Consolas" FontSize="10.5"
                            Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Bottom" Margin="4,0,4,8" />
-                <Button x:Name="SendButton" Grid.Row="1" Grid.Column="3" Style="{DynamicResource AccentButton}" Content="发送" IsEnabled="False"
-                        VerticalAlignment="Bottom" MinWidth="54" MinHeight="30" Margin="4,1,1,1" ToolTip="发送 (Enter) · 换行 (Shift+Enter)" />
+                <StackPanel x:Name="SendActions" Grid.Row="1" Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Bottom">
+                    <Button x:Name="SteerButton" Style="{DynamicResource QuietButton}" Content="立即插话" Visibility="Collapsed"
+                            Padding="6,0" MinHeight="30" Margin="4,1,1,1" ToolTip="在当前回合补充文字 (Ctrl+Enter) · 若不支持则排队" />
+                    <Button x:Name="SendButton" Style="{DynamicResource AccentButton}" Content="发送" IsEnabled="False"
+                            MinWidth="54" MinHeight="30" Margin="4,1,1,1" ToolTip="发送 (Enter) · 换行 (Shift+Enter)" />
+                </StackPanel>
                 <Button x:Name="StopButton" Grid.Row="1" Grid.Column="4" Style="{DynamicResource DangerButton}" Content="停止" Visibility="Collapsed" AutomationProperties.Name="停止请求"
                         VerticalAlignment="Bottom" MinWidth="46" MinHeight="30" Margin="4,1,1,1" ToolTip="停止本轮并取消排队消息" />
             </Grid>

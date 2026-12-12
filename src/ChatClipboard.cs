@@ -90,24 +90,21 @@ namespace CollaborationChatPreview
 
         public static void PasteOriginal(object sender, DataObjectPastingEventArgs args)
         {
-            if (args == null || args.IsDragDrop) return;
-            var composer = sender as TextBox;
-            if (composer == null || composer.IsReadOnly) return;
-            string original = null;
+            if (args == null) return;
             try
             {
-                if (!args.DataObject.GetDataPresent(OriginalFormat, false)) return;
-                original = args.DataObject.GetData(OriginalFormat, false) as string;
+                var data = args.DataObject;
+                string text = data.GetDataPresent(OriginalFormat, false) ? data.GetData(OriginalFormat, false) as string : null;
+                if (text == null) text = data.GetData(DataFormats.UnicodeText) as string;
+                if (text == null) { args.CancelCommand(); return; }
+                // Do not import RTF/XAML styles, images or embedded objects.
+                args.DataObject = new DataObject(DataFormats.UnicodeText, text);
+                args.FormatToApply = DataFormats.UnicodeText;
             }
             catch (ExternalException)
             {
-                return;
+                args.CancelCommand();
             }
-            if (original == null) return;
-            args.CancelCommand();
-            composer.SelectedText = original;
-            composer.CaretIndex = composer.SelectionStart + composer.SelectionLength;
-            composer.SelectionLength = 0;
         }
     }
 }

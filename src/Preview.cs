@@ -609,6 +609,12 @@ namespace CollaborationChatPreview
         {
             var pane = new PaneView(data, SendLive, StopLive, () => Persist(), store.ImageDirectory, RetryLive, EditLatestMessage,
                 store.AttachmentDirectory, error => { SetStatus(error); ShowToast(error, "warn"); });
+            pane.EditCancelled += () =>
+            {
+                Persist();
+                SyncVisibleAgents();
+                SetStatus("已取消编辑。");
+            };
             if (data.IsMain)
             {
                 PopulateWelcomeChoices(pane);
@@ -986,6 +992,8 @@ namespace CollaborationChatPreview
         {
             if (args.Key == Key.Escape)
             {
+                if (!historyLayer.IsVisible && views.Values.Any(p => p.Composer.IsKeyboardFocusWithin && p.Data.EditDraft != null))
+                    return; // Let the composer close a mention popup or cancel its edit first.
                 if (focusedPane != null)
                 {
                     focusedPane = null;
@@ -1631,7 +1639,7 @@ namespace CollaborationChatPreview
             if (pane.Data.IsMain && pane.Data.Agent != AgentKind.None)
             {
                 var waitItem = AddMenuItem(menu, mainManualWaiting ? "取消手动等待" : "等待副 Agent 完成", ToggleMainWaiting);
-                waitItem.ToolTip = "等副 Agent 完成运行和排队任务，再把尚未同步的用户提问和最终回复交给主控审阅。若都已空闲且有待同步的问答，立即同步。";
+                waitItem.ToolTip = "副 Agent 空闲时立即唤醒主控审阅已有对话。有任务在运行或排队时，等全部结束后再审阅。";
             }
             if (!IsCanvasMode() && !pane.Data.IsMain)
             {

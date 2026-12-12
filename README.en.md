@@ -67,11 +67,29 @@ With Windows interop enabled in WSL2, you can also run `bash ./scripts/build-wsl
 
 ## Common workflows
 
+### Send a message while an agent is replying
+
+Press **Enter** or click **Queue** (`排队`) in the current pane to send messages in order after the active turn. **Shift+Enter** adds a newline. Each pane holds up to 12 queued messages. **Stop** also cancels queued messages.
+
+While Codex is replying, click **Steer now** (`立即插话`) or press **Ctrl+Enter** to send a text message into the active turn. Earlier queued messages keep their order. Attachments and other CLI panes use the queue. If the turn rejects the message, Baton queues it. If a connection error leaves delivery uncertain, Baton asks you to check before resending.
+
+### Edit a message or regenerate a reply
+
+Click the pencil under your latest editable message. The conversation stays visible. Click **Cancel edit** (`取消编辑`) or press **Esc** in the composer to restore your previous draft. **Send changes** (`发送修改`) replaces the message and everything after it in that pane, starting a fresh session with the preceding conversation. Baton asks for confirmation if this would remove multiple replies. Editing leaves previously executed actions in place.
+
+Click the circular arrow to the right of **Copy** to regenerate a reply. Baton resends the original question and attachments when available. For wake reports and older replies without a matching question, it asks the agent to rewrite the answer using the existing conversation. The original reply stays visible.
+
 ### Bring the lead up to date on a peer discussion
 
-Open the lead pane menu and choose **Wait for peers to finish** (`等待副 Agent 完成`). If all peers are idle, the lead receives pending exchanges immediately. Otherwise, it waits for running and queued tasks to finish. Background tasks also deliver pending exchanges when they wake the lead. Switching panes or sending a normal message to the lead does not trigger a sync.
+Open the lead pane menu and choose **Wait for peers to finish** (`等待副 Agent 完成`). If all peers are idle, the lead starts a review immediately. It uses new results and pending exchanges first. If nothing is pending, it revisits recent exchanges in open peer panes. If there are no peers or available exchanges, it continues from its own conversation.
 
-The lead receives your questions and the corresponding final replies from open peer panes in this conversation, including messages sent using `@`. Baton skips previously delivered exchanges, reasoning, progress updates, tool calls, and attachment contents. Long discussions share the task report’s size limits. When possible, Baton saves the full text and includes a path to it.
+If tasks are running or queued, the lead waits for them to finish. Automatic background wakes include only pending exchanges. Switching panes or sending a normal message to the lead does not trigger a sync.
+
+The lead receives your questions and the corresponding final replies, including messages sent using `@`. Baton skips reasoning, progress updates, tool calls, and attachment contents. New exchanges share the task report’s size limits. When possible, Baton saves the full text and includes a path to it. Manual history reviews prioritize recent exchanges.
+
+You can also ask the lead to review your earlier discussion with a peer. The lead can call `read_agent_history` with the name or ID of an open peer pane in this conversation. It reads the latest 10 exchanges by default and can page back. Reading leaves the peer idle and preserves pending syncs.
+
+After upgrading to 1.2, a resumed lead session gets the tool instructions on its next turn or wake. A successful turn acknowledges the update. Older chats include only final replies that can be matched to user questions. Baton skips ambiguous dispatches and queued messages it cannot pair.
 
 ### Configure the model policy
 
